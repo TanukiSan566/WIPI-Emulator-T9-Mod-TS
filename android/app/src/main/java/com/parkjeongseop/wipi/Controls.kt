@@ -6,7 +6,9 @@ package com.parkjeongseop.wipi
 
 import android.view.KeyEvent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -129,6 +131,7 @@ fun phoneKeyLabel(key: String): String = when (key) {
     else -> key
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ControlsPage(settings: Settings, onBack: () -> Unit) {
     var capturing by remember { mutableStateOf<String?>(null) }
@@ -154,7 +157,11 @@ fun ControlsPage(settings: Settings, onBack: () -> Unit) {
                         supportingContent = {
                             Text(if (buttons.isEmpty()) stringResource(R.string.controls_none) else buttons.joinToString(", "))
                         },
-                        modifier = Modifier.clickable { capturing = key },
+                        modifier = Modifier.combinedClickable(
+                            onClick = { capturing = key },
+                            // 长按这一行：清除该键的所有映射
+                            onLongClick = { settings.buttonMap = settings.buttonMap.filterValues { it != key } },
+                        ),
                     )
                 }
                 item {

@@ -69,10 +69,18 @@ impl TextHook for TranslateHook {
         if let Some(t) = self.svc.cache.get(text) {
             return Some(t);
         }
-        if self.streaming(text) {
+        // 翻译还没到时画空白而不是韩文原文（译文一到就替换）；只有确实翻不了（断网/引擎失败）才回退显示原文
+        if self.svc.unavailable(text) {
             return None;
         }
-        self.svc.request(text)
+        if self.streaming(text) {
+            return Some(String::new());
+        }
+        match self.svc.request(text) {
+            Some(t) => Some(t),
+            None if self.svc.unavailable(text) => None,
+            None => Some(String::new()),
+        }
     }
 
     fn replacement_font(&self) -> Option<Font> {

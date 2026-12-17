@@ -177,6 +177,13 @@ impl Service {
         self.cache.get(text)
     }
 
+    /// 这句现在翻不了（引擎连续失败、刚失败过、已关闭）——此时只能显示原文
+    pub fn unavailable(&self, text: &str) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+            || self.breaker_open()
+            || self.failed.lock().unwrap().get(text).is_some_and(|t| t.elapsed() < FAIL_BACKOFF)
+    }
+
     fn finish(&self, text: &str) {
         if let Some(slot) = self.pending.lock().unwrap().remove(text) {
             *slot.done.lock().unwrap() = true;
