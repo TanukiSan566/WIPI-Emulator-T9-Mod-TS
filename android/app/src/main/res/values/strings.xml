@@ -111,4 +111,17 @@
     <string name="screen_scale_fill">Fill</string>
     <string name="screen_scale_sharp">Sharp</string>
     <string name="screen_scale_small">Smaller</string>
+    <string name="settings_share_header">Shared folder (SD card)</string>
+    <string name="settings_share_location">Folder location</string>
+    <string name="settings_share_access_ok">Storage access granted</string>
+    <string name="settings_share_access_need">Storage access needed. Tap to grant.</string>
+    <string name="settings_save_txt">Save source text</string>
+    <string name="settings_save_txt_desc">Saves each game\'s source text to the txt folder and loads your translated file from there.</string>
+    <string name="settings_save_log">Save logs</string>
+    <string name="settings_save_log_desc">Writes a log for each play session, plus crash reports, to the log folder.</string>
+    <string name="settings_share_footer">txt/GameName.txt holds the original text, one sentence per line. Translate it into txt/GameName.zh-CN.txt (same number of lines; write line breaks inside a sentence as \\n). Your lines replace machine translation the next time you start the game.</string>
+    <string name="storage_dialog_title">Allow storage access</string>
+    <string name="storage_dialog_message">To save logs and source text to the %1$s folder on your SD card, the app needs permission to manage files. The app still works without it, but nothing will be saved there.</string>
+    <string name="storage_dialog_grant">Grant</string>
+    <string name="storage_dialog_later">Not now</string>
 </resources>

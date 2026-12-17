@@ -48,8 +48,18 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 
-/** 시스템 언어가 중국어면 중국어, 아니면 영어 */
-fun tr(zh: String, en: String): String = if (Locale.getDefault().language == "zh") zh else en
+/** 跟随系统语言：简体中文 → zh；繁体中文 → zh 转繁体；其他语言（含不在支持列表内的）→ 默认英文 */
+fun tr(zh: String, en: String): String {
+    val locale = Locale.getDefault()
+    return when {
+        locale.language != "zh" -> en
+        isTraditionalChinese(locale) -> toTraditional(zh)
+        else -> zh
+    }
+}
+
+/** 默认目标语言：系统是繁体中文就用繁体，其余用简体 */
+fun defaultTargetLanguage(): String = if (isTraditionalChinese()) "zh-TW" else "zh-CN"
 
 val TARGET_LANGUAGES = listOf("zh-CN", "zh-TW", "en", "ja", "ko", "ru", "es", "fr", "de", "pt", "it", "vi", "th", "id", "ar", "tr")
 
@@ -100,7 +110,7 @@ class TranslationPrefs(private val prefs: SharedPreferences) {
 
     // 공통
     var enabled by mutableStateOf0(flag("enabled", false)) { putFlag("enabled", it) }
-    var target by mutableStateOf0(str("target", "zh-CN")) { put("target", it) }
+    var target by mutableStateOf0(str("target", defaultTargetLanguage())) { put("target", it) }
     /** "machine" | "ai" */
     var translator by mutableStateOf0(str("translator", "machine")) { put("translator", it) }
     var fallback by mutableStateOf0(flag("fallback", true)) { putFlag("fallback", it) }

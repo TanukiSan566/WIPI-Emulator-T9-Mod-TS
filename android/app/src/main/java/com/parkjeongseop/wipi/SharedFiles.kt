@@ -1,0 +1,216 @@
+// SD 卡根目录的共享文件夹：<SD卡>/WIPI模拟器/{log, txt}
+//   log/  每次玩游戏的日志、崩溃记录
+//   txt/  游戏原文（游戏名.txt）和用户译文（游戏名.<语言>.txt，行号与原文一一对应）
+// 游戏启动前导入用户译文（优先于机器翻译），游戏结束后导出原文和当前译文。
+// 读写都用普通 java.io.File：Android 11+ 需要「管理所有文件」权限，Android 10 及以下需要存储权限。
+
+package com.parkjeongseop.wipi
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import java.io.File
+import android.provider.Settings as AndroidSettings
+
+fun Context.findActivity(): Activity? {
+    var c: Context? = this
+    while (c is ContextWrapper) {
+        if (c is Activity) return c
+        c = c.baseContext
+    }
+    return null
+}
+
+object SharedFiles {
+    /** 程序名：SD 卡根目录下的文件夹名（不随系统语言变化，避免换语言后找不到文件） */
+    const val ROOT_NAME = "WIPI模拟器"
+
+    private const val PERMISSION_REQUEST = 1001
+
+    fun root(): File = File(Environment.getExternalStorageDirectory(), ROOT_NAME)
+
+    fun txtDir(): File = File(root(), "txt")
+
+    fun logDir(): File = File(root(), "log")
+
+    fun hasAccess(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+
+    /** 打开系统授权页（Android 11+：管理所有文件；更低版本：弹出存储权限请求） */
+    fun requestAccess(context: Context) {
+        val activity = context.findActivity()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val uri = Uri.parse("package:" + context.packageName)
+            val intents = listOf(
+                Intent(AndroidSettings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, uri),
+                Intent(AndroidSettings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+            )
+            for (intent in intents) {
+                try {
+                    if (activity == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    (activity ?: context).startActivity(intent)
+                    return
+                } catch (e: Exception) {
+                    AppLog.w("requestAccess failed: " + e)
+                }
+            }
+        } else {
+            activity?.requestPermissions(
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE, Manifest.permission.READ_EXTERNAL_STORAGE),
+                PERMISSION_REQUEST,
+            )
+        }
+    }
+
+    /** log/ 和 txt/ 就绪返回 true；没有权限或创建失败返回 false */
+    fun ensureDirs(context: Context): Boolean {
+        if (!hasAccess(context)) return false
+        return try {
+            val txt = txtDir()
+            val log = logDir()
+            val ok = (txt.isDirectory || txt.mkdirs()) && (log.isDirectory || log.mkdirs())
+            if (ok) writeReadme()
+            ok
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun writeReadme() {
+        val file = File(root(), "README.txt")
+        if (file.exists()) return
+        file.writeText(
+            tr(
+                "WIPI 模拟器 共享文件夹\n\n" +
+                    "log/  每次玩游戏的日志和崩溃记录。出问题时，把里面最新的文件发给开发者。\n" +
+                    "txt/  游戏原文和译文：\n" +
+                    "  游戏名.txt          游戏运行中出现过的原文，每行一句（句内换行写成 \\n），程序自动追加。\n" +
+                    "  游戏名.zh-CN.txt    译文，行号与原文一一对应，行数必须一致；空行表示还没有译文。\n" +
+                    "编辑译文文件后，下次启动该游戏时会自动导入，并优先于机器翻译。\n" +
+                    "请不要在译文文件里增删行，否则译文会错位。\n",
+                "WIPI Emulator shared folder\n\n" +
+                    "log/  A log for every play session, plus crash reports. If something goes wrong, send the newest file to the developer.\n" +
+                    "txt/  Game source text and translations:\n" +
+                    "  GameName.txt          Source text seen while playing, one sentence per line (line breaks inside a sentence are written as \\n). Appended automatically.\n" +
+                    "  GameName.zh-CN.txt    Your translation. Line N is the translation of line N of the source, so the line counts must match; an empty line means not translated yet.\n" +
+                    "After you edit a translation file it is imported the next time you start that game and takes priority over machine translation.\n" +
+                    "Do not add or remove lines in the translation file, or the translations will shift out of place.\n",
+            ),
+        )
+    }
+
+    /** 文件名里不能出现的字符换成下划线 */
+    fun safeName(name: String): String {
+        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.')
+        return cleaned.take(60).ifEmpty { "game" }
+    }
+
+    /** 游戏在 txt/ 里的文件名（不含扩展名）；重名游戏加上 id 前四位区分 */
+    fun fileKey(entry: GameEntry, all: List<GameEntry>): String {
+        val base = safeName(entry.name)
+        val duplicated = all.any { it.id != entry.id && safeName(it.name) == base }
+        return if (duplicated) base + "-" + entry.id.take(4) else base
+    }
+
+    /**
+     * 游戏启动前调用：准备目录并导入用户译文。没开保存原文、没有权限或出错时返回 null（游戏照常运行）。
+     */
+    fun begin(context: Context, settings: Settings, entry: GameEntry, all: List<GameEntry>): ShareSession? {
+        if (!settings.saveTxt) return null
+        if (!ensureDirs(context)) {
+            AppLog.i("txt: shared folder not available (no storage access)")
+            return null
+        }
+        return try {
+            val session = ShareSession(entry, fileKey(entry, all), settings.translation.target, System.currentTimeMillis())
+            session.importUserTranslation()
+            session
+        } catch (e: Exception) {
+            AppLog.e("txt: begin failed", e)
+            null
+        }
+    }
+}
+
+/** 一局游戏里原文/译文和 SD 卡共享文件夹的同步 */
+class ShareSession internal constructor(
+    private val entry: GameEntry,
+    private val key: String,
+    private val target: String,
+    private val startedAt: Long,
+) {
+    private val translateDir = File(entry.dataDir, "translate")
+    private val privateSource = File(translateDir, "source.txt")
+    private val privateTranslated = File(translateDir, "translated.$target.txt")
+    private val sharedSource = File(SharedFiles.txtDir(), "$key.txt")
+    private val sharedTranslated = File(SharedFiles.txtDir(), "$key.$target.txt")
+
+    /**
+     * 把 txt/游戏名.<语言>.txt 导入翻译库（用户译文覆盖机器翻译）。
+     * 行数比原文少就用空行补齐（原文是启动后才新增的），比原文多则拒绝，避免错位。
+     */
+    fun importUserTranslation() {
+        // 应用数据被清掉时，用 SD 卡上的原文恢复，保证用户译文的行号仍然对得上
+        if (!privateSource.exists() && sharedSource.exists()) {
+            translateDir.mkdirs()
+            sharedSource.copyTo(privateSource, overwrite = false)
+            AppLog.i("txt: restored source.txt from shared folder")
+        }
+        if (!sharedTranslated.exists() || !privateSource.exists()) return
+
+        val sourceCount = privateSource.readLines().size
+        val lines = sharedTranslated.readLines().toMutableList()
+        if (lines.isNotEmpty()) lines[0] = lines[0].removePrefix("\uFEFF") // Windows 记事本的 BOM
+        if (lines.size > sourceCount) {
+            AppLog.w("txt: ${sharedTranslated.name} has ${lines.size} lines but source has $sourceCount; not imported")
+            return
+        }
+        while (lines.size < sourceCount) lines.add("")
+
+        translateDir.mkdirs()
+        privateTranslated.writeText(lines.joinToString("\n") + "\n")
+        val result = WipiNative.nativeTranslateImport(entry.dataDir.absolutePath, target)
+        AppLog.i("txt: import ${sharedTranslated.name} -> $result")
+    }
+
+    /** 把原文同步到 txt/游戏名.txt（应用切到后台时也调用，防止被系统杀掉后丢失） */
+    fun syncSource() {
+        try {
+            if (privateSource.exists()) copyIfChanged(privateSource, sharedSource)
+        } catch (e: Exception) {
+            AppLog.e("txt: sync source failed", e)
+        }
+    }
+
+    /** 游戏结束后：同步原文，并把当前译文（含用户译文和机器翻译，行号与原文一致）导出到 txt/ */
+    fun exportAll() {
+        try {
+            if (!privateSource.exists()) return
+            copyIfChanged(privateSource, sharedSource)
+            // 游戏运行期间用户在 SD 卡上改过译文：先并入，再整份导出，避免被覆盖掉
+            if (sharedTranslated.exists() && sharedTranslated.lastModified() > startedAt) importUserTranslation()
+            val result = WipiNative.nativeTranslateExport(entry.dataDir.absolutePath, target)
+            if (result.startsWith("ok:") && privateTranslated.exists()) {
+                privateTranslated.copyTo(sharedTranslated, overwrite = true)
+            }
+            AppLog.i("txt: export ${sharedTranslated.name} -> $result")
+        } catch (e: Exception) {
+            AppLog.e("txt: export failed", e)
+        }
+    }
+
+    private fun copyIfChanged(from: File, to: File) {
+        if (to.exists() && to.length() == from.length() && to.lastModified() >= from.lastModified()) return
+        from.copyTo(to, overwrite = true)
+    }
+}

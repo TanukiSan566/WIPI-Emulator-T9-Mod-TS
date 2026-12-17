@@ -97,12 +97,16 @@ class MainActivity : ComponentActivity() {
     private lateinit var settings: Settings
     private lateinit var haptics: Haptics
 
+    /** 当前这局游戏和 SD 卡共享文件夹（txt/）的同步；没开或没有权限时为 null */
+    private var share: ShareSession? = null
+
     /** 에뮬 화면에서만 하드웨어 키를 게임으로 전달 */
     private var emulatorActive = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        AppLog.init(this)
         WipiNative.init(this)
         library = GameLibrary(this)
         settings = Settings(this)
@@ -115,9 +119,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        // 被切到后台后可能被系统杀掉：先把已记录的原文同步到 SD 卡
+        share?.syncSource()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         WipiNative.nativeStop()
+        share?.exportAll()
+        share = null
+        AppLog.endSession("activity destroyed")
     }
 
     @Composable
@@ -129,9 +142,17 @@ class MainActivity : ComponentActivity() {
         // 실행 중인 게임의 치트 상태 (게임 한 판 동안 유지) + 치트 화면 오버레이
         var cheats by remember { mutableStateOf<CheatState?>(null) }
         var showCheats by remember { mutableStateOf(false) }
+        // 第一次启动时说明为什么需要存储权限（只问一次；之后可在设置里授权）
+        var askStorage by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) {
+            if (!SharedFiles.hasAccess(this@MainActivity) && !settings.storagePrompted) askStorage = true
+        }
 
         fun closeGame() {
             WipiNative.nativeStop()
+            share?.exportAll()
+            share = null
+            AppLog.endSession("game closed")
             cheats?.close()
             cheats = null
             showCheats = false
@@ -148,13 +169,17 @@ class MainActivity : ComponentActivity() {
                     onDismissError = { errorMessage = null },
                     onPlay = { entry ->
                         entry.dataDir.mkdirs()
-                        if (start(entry.gameFile.readBytes(), entry.filename, entry.dataDir, entry.screenMode)) {
+                        if (start(entry, games)) {
                             errorMessage = null
                             cheats = CheatState(this@MainActivity, entry.id)
                             screen = Screen.Emulator
                         } else {
                             // 동기 실패는 형식 문제가 아니라 시작 자체 실패 (형식 오류는 로드 후 kind로 안내됨)
-                            errorMessage = pendingError() ?: getString(R.string.error_start_failed)
+                            val message = pendingError() ?: getString(R.string.error_start_failed)
+                            AppLog.e("start failed: $message")
+                            AppLog.endSession("start failed")
+                            share = null
+                            errorMessage = message
                         }
                     },
                     onImport = { uri ->
@@ -177,6 +202,7 @@ class MainActivity : ComponentActivity() {
 
                 Screen.Emulator -> EmulatorScreen(
                     onError = { message ->
+                        AppLog.e("error: $message")
                         errorMessage = message
                         closeGame()
                     },
@@ -204,6 +230,30 @@ class MainActivity : ComponentActivity() {
             if (showCheats) {
                 cheats?.let { CheatScreen(state = it, onClose = { showCheats = false }) }
             }
+
+            if (askStorage) {
+                AlertDialog(
+                    onDismissRequest = {
+                        settings.storagePrompted = true
+                        askStorage = false
+                    },
+                    title = { Text(stringResource(R.string.storage_dialog_title)) },
+                    text = { Text(stringResource(R.string.storage_dialog_message, SharedFiles.ROOT_NAME)) },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            settings.storagePrompted = true
+                            askStorage = false
+                            SharedFiles.requestAccess(this@MainActivity)
+                        }) { Text(stringResource(R.string.storage_dialog_grant)) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            settings.storagePrompted = true
+                            askStorage = false
+                        }) { Text(stringResource(R.string.storage_dialog_later)) }
+                    },
+                )
+            }
         }
     }
 
@@ -218,18 +268,38 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 게임 로드 및 에뮬레이터 시작 + 사운드·속도 설정 적용 */
-    private fun start(bytes: ByteArray, filename: String, dataDir: File, screenMode: Int): Boolean {
+    private fun start(entry: GameEntry, all: List<GameEntry>): Boolean {
         heldSources.clear()
         keyHolds.clear()
-        val ok = WipiNative.nativeStart(bytes, filename, dataDir.absolutePath, soundfontPath(), screenMode)
+        val bytes = entry.gameFile.readBytes()
+        val dataDir = entry.dataDir
+
+        AppLog.startSession(entry.name, sessionDetails(entry))
+        // 用户在 SD 卡 txt/ 里放的译文，要在翻译库被打开之前导入（失败也不影响游戏）
+        share = SharedFiles.begin(this, settings, entry, all)
+
+        val ok = WipiNative.nativeStart(bytes, entry.filename, dataDir.absolutePath, soundfontPath(), entry.screenMode)
+        AppLog.i("nativeStart -> $ok")
         if (ok) {
             // 번역·원문 기록 (실패해도 게임은 그대로 실행)
-            WipiNative.nativeTranslateStart(dataDir.absolutePath, settings.translation.configJson())
+            val translating = WipiNative.nativeTranslateStart(dataDir.absolutePath, settings.translation.configJson())
+            AppLog.i("nativeTranslateStart -> $translating")
             val (pcm, midi) = settings.effectiveVolumes()
             WipiNative.nativeSetVolume(pcm, midi)
             WipiNative.nativeSetSpeed(settings.gameSpeed)
         }
         return ok
+    }
+
+    /** 日志开头记录的游戏与设置（不含任何密钥） */
+    private fun sessionDetails(entry: GameEntry): List<String> {
+        val t = settings.translation
+        return listOf(
+            "Game: ${entry.name} (${entry.filename}), id ${entry.id}, size ${entry.gameFile.length()} bytes, screenMode ${entry.screenMode}",
+            "Translation: enabled=${t.enabled}, target=${t.target}, translator=${t.translator}, engine=${t.engine}, aiProvider=${t.aiProvider}, recordSource=${t.recordSource}",
+            "Display: keypadLayout=${settings.keypadLayout}, keypadSize=${settings.keypadSize}, screenScale=${settings.screenScale}, speed=${settings.gameSpeed}%",
+            "Shared folder: ${SharedFiles.root().path}, access=${SharedFiles.hasAccess(this)}, saveTxt=${settings.saveTxt}, saveLog=${settings.saveLog}",
+        )
     }
 
     /** assets의 사운드폰트를 filesDir로 복사하고 경로 반환 (실패 시 빈 문자열 → MIDI 무음) */

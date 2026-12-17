@@ -37,17 +37,22 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.edit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 
 class Settings(context: Context) {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -80,6 +85,21 @@ class Settings(context: Context) {
     var showPerformance: Boolean
         get() = prefs.getBoolean("showPerformance", false)
         set(value) = prefs.edit { putBoolean("showPerformance", value) }
+
+    /** 游戏原文保存到 SD 卡 txt/，并从那里读取用户译文 */
+    var saveTxt: Boolean
+        get() = prefs.getBoolean("saveTxt", true)
+        set(value) = prefs.edit { putBoolean("saveTxt", value) }
+
+    /** 日志保存到 SD 卡 log/（AppLog 直接读同一个键） */
+    var saveLog: Boolean
+        get() = prefs.getBoolean("saveLog", true)
+        set(value) = prefs.edit { putBoolean("saveLog", value) }
+
+    /** 是否已经问过存储权限（只在第一次启动时问） */
+    var storagePrompted: Boolean
+        get() = prefs.getBoolean("storagePrompted", false)
+        set(value) = prefs.edit { putBoolean("storagePrompted", value) }
 
     // 아래 셋은 에뮬 화면이 뒤에 떠 있는 채로 바뀌므로 Compose 상태로 들고 있다 (바꾸면 바로 다시 그려짐)
 
@@ -300,6 +320,21 @@ private fun SettingsPage(
     var vibrationScale by remember { mutableStateOf(settings.vibrationScale) }
     var keypadHaptics by remember { mutableStateOf(settings.keypadHaptics) }
     var showPerformance by remember { mutableStateOf(settings.showPerformance) }
+    var saveTxt by remember { mutableStateOf(settings.saveTxt) }
+    var saveLog by remember { mutableStateOf(settings.saveLog) }
+
+    // 从系统授权页回来时刷新权限状态
+    val context = LocalContext.current
+    var accessTick by remember { mutableIntStateOf(0) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) accessTick++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val hasAccess = remember(accessTick) { SharedFiles.hasAccess(context) }
 
     SettingsScaffold(title = stringResource(R.string.settings_title), onBack = onBack) { modifier ->
         Column(modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -430,6 +465,47 @@ private fun SettingsPage(
                 supportingContent = { Text(tr("机器翻译、AI翻译（OpenAI / DeepSeek）、游戏原文与离线翻译", "Machine translation, AI translation (OpenAI / DeepSeek), game source text")) },
                 trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) },
                 modifier = Modifier.clickable(onClick = onShowTranslation),
+            )
+
+            CategoryHeader(stringResource(R.string.settings_share_header))
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.settings_share_location)) },
+                supportingContent = {
+                    Column {
+                        Text(SharedFiles.root().path)
+                        Text(
+                            stringResource(if (hasAccess) R.string.settings_share_access_ok else R.string.settings_share_access_need),
+                            color = if (hasAccess) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        )
+                    }
+                },
+                modifier = Modifier.clickable(enabled = !hasAccess) { SharedFiles.requestAccess(context) },
+            )
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.settings_save_txt)) },
+                supportingContent = { Text(stringResource(R.string.settings_save_txt_desc)) },
+                trailingContent = {
+                    Switch(checked = saveTxt, onCheckedChange = {
+                        saveTxt = it
+                        settings.saveTxt = it
+                    })
+                },
+            )
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.settings_save_log)) },
+                supportingContent = { Text(stringResource(R.string.settings_save_log_desc)) },
+                trailingContent = {
+                    Switch(checked = saveLog, onCheckedChange = {
+                        saveLog = it
+                        settings.saveLog = it
+                    })
+                },
+            )
+            Text(
+                stringResource(R.string.settings_share_footer),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
 
             CategoryHeader(stringResource(R.string.settings_performance_header))
