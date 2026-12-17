@@ -236,7 +236,12 @@ private fun Field(label: String, value: String, secret: Boolean = false, onChang
 private fun TranslationHome(p: TranslationPrefs, onBack: () -> Unit, go: (TrPage) -> Unit) {
     SettingsScaffold(title = tr("翻译", "Translation"), onBack = onBack) { modifier ->
         Column(modifier.verticalScroll(rememberScrollState())) {
-            SwitchItem(tr("实时翻译", "Live translation"), tr("把游戏画面里的韩文替换成目标语言。第一次遇到的句子会稍等译文再显示，译文保存后下次直接使用。", "Replace on-screen Korean text. Results are saved per game."), p.enabled) { p.enabled = it }
+            SwitchItem(
+                tr("实时翻译", "Live translation"),
+                tr("打开：遇到还没有译文的句子就现场翻译，译文保存后下次直接使用。关闭：不再请求任何翻译（不联网、不占用模型），但已有的译文（包括你导入的译文文件）照常显示；没有译文的句子显示韩文原文。",
+                    "On: translate sentences that have no translation yet. Off: no new requests (no network, no model), but existing translations - including imported ones - are still shown; sentences without one stay in Korean."),
+                p.enabled,
+            ) { p.enabled = it }
             ChoiceItem(tr("目标语言", "Target language"), null, TARGET_LANGUAGES, p.target, { languageLabel(it) }) { p.target = it }
 
             CategoryHeader(tr("翻译方式", "Translator"))

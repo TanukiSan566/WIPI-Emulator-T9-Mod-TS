@@ -11,6 +11,7 @@ pub mod export;
 pub mod hook;
 pub mod lang;
 pub mod offline;
+pub mod pieces;
 pub mod record;
 pub mod service;
 
@@ -35,16 +36,19 @@ use service::Service;
 
 static ACTIVE: Mutex<Option<(Arc<Service>, Arc<TranslateHook>)>> = Mutex::new(None);
 
-/// 게임 시작 때 부른다. `cfg_json`이 꺼져 있고 원문 기록도 꺼져 있으면 훅을 달지 않는다.
-/// 번역을 꺼도 `record_source`가 켜져 있으면 원문만 기록한다.
+/// 게임 시작 때 부른다.
+/// - 실시간 번역을 꺼도 `translate/<언어>.jsonl`에 이미 있는 번역(직접 가져온 번역·이전에 번역된 것)은 그대로 쓴다.
+///   꺼지는 것은 "새 번역 요청"뿐이다 (엔진·백그라운드 작업자를 만들지 않으니 네트워크·모델도 쓰지 않는다).
+/// - `record_source`가 켜져 있으면 원문도 계속 기록한다.
+/// - 번역 꺼짐 + 기록 꺼짐 + 저장된 번역 없음이면 훅을 달지 않는다.
 pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
     stop();
     let cfg = Config::from_json(cfg_json)?;
-    if !cfg.enabled && !cfg.record_source {
+    let cache = cache::Cache::open(data_dir, &cfg.target);
+    if !cfg.enabled && !cfg.record_source && cache.is_empty() {
         return Ok(());
     }
-    let cache = cache::Cache::open(data_dir, &cfg.target);
-    let engines = Service::engines_for(&cfg);
+    let engines = if cfg.enabled { Service::engines_for(&cfg) } else { Vec::new() };
     let svc = Service::new(cfg.clone(), cache, engines);
     if cfg.enabled {
         svc.spawn_workers();

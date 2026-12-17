@@ -70,6 +70,11 @@ impl Cache {
         self.map.lock().unwrap().contains_key(original)
     }
 
+    /// 全部 (原文, 译文)。折行片段匹配（`pieces`）用它建索引。
+    pub fn entries(&self) -> Vec<(String, String)> {
+        self.map.lock().unwrap().iter().map(|(o, t)| (o.clone(), t.clone())).collect()
+    }
+
     pub fn len(&self) -> usize {
         self.map.lock().unwrap().len()
     }

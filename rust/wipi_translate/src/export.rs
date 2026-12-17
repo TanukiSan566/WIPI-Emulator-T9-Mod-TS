@@ -167,6 +167,11 @@ fn parse_line(line: &str) -> Option<(usize, &str)> {
     Some((id, &value[value.chars().next()?.len_utf8()..]))
 }
 
+/// 译文写成 `<空>` / `[空]` / `（空）` 表示这一句不显示任何字
+fn is_hide_marker(t: &str) -> bool {
+    matches!(t.trim(), "<空>" | "<empty>" | "[空]" | "【空】" | "（空）" | "(空)")
+}
+
 /// 导入带编号的译文（可以只含一部分、顺序可打乱）。返回 (写入条数, 认出的条数)。
 pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(usize, usize)> {
     let index: Vec<String> = fs::read_to_string(index_path(data_dir)).map(|t| t.lines().map(unescape).collect()).unwrap_or_default();
@@ -181,6 +186,14 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
         matched += 1;
         let t = unescape(&value.replace("＼n", "\\n").replace("\\ n", "\\n"));
         let t = t.trim_end_matches('\r');
+        // `<空>`：这一行原文是上一行折下来的后半截，译文已并入上一行，这里要“不显示”，而不是“还没翻译”
+        if is_hide_marker(t) {
+            if cache.get(original).as_deref() != Some("") {
+                cache.put(original, "");
+                changed += 1;
+            }
+            continue;
+        }
         if t.trim().is_empty() || t == original || cache.get(original).as_deref() == Some(t) {
             continue;
         }

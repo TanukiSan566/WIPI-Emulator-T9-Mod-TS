@@ -7,7 +7,7 @@ use std::{
 
 use wie_backend::canvas::{Font, TextHook};
 
-use crate::{lang, record::Recorder, service::Service};
+use crate::{lang, pieces::Pieces, record::Recorder, service::Service};
 
 struct State {
     last: String,
@@ -20,11 +20,14 @@ pub struct TranslateHook {
     rec: Option<Recorder>,
     font: Font,
     state: Mutex<State>,
+    /// 已有译文的索引：折行的一行、`/` 分段的整页文字、带数字的模板。也用来认出“正在逐字打出的对白”，打完前先留空，不闪韩文
+    pieces: Pieces,
 }
 
 impl TranslateHook {
     pub fn new(svc: Arc<Service>, rec: Option<Recorder>, font: Font) -> Self {
-        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }) }
+        let pieces = Pieces::new(&svc.cache.entries());
+        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces }
     }
 
     pub fn recorder(&self) -> Option<&Recorder> {
@@ -57,17 +60,24 @@ impl TextHook for TranslateHook {
     fn translate(&self, text: &str) -> Option<String> {
         let cfg = &self.svc.cfg;
         if !lang::needs_translation(text, &cfg.target, cfg.translate_latin) {
-            return None;
+            // 句尾被折到下一行的符号残片（`.` `!!` `~`）：属于上一行译文的后半
+            return self.pieces.tail(text);
         }
         // 원문 기록은 실시간 번역을 꺼 두어도 계속한다 (나중에 통째로 번역하려고)
         if let Some(r) = &self.rec {
             r.record(text);
         }
-        if !cfg.enabled {
-            return None;
-        }
+        // 已有的译文（导入的、以前翻过的）不管实时翻译开没开都要用；实时翻译只决定“没有译文时要不要去请求”
         if let Some(t) = self.svc.cache.get(text) {
             return Some(t);
+        }
+        // 游戏自己折行后的一行：取整句译文里对应的那一段
+        if let Some(t) = self.pieces.resolve(text) {
+            return Some(t);
+        }
+        if !cfg.enabled {
+            // 没有译文：画原文。唯一的例外是逐字打出的对白（上一帧的延长、且是某条译文原文的前半段），打完之前先留空
+            return (self.streaming(text) && self.pieces.is_proper_prefix(text)).then(String::new);
         }
         // 翻译还没到时画空白而不是韩文原文（译文一到就替换）；只有确实翻不了（断网/引擎失败）才回退显示原文
         if self.svc.unavailable(text) {

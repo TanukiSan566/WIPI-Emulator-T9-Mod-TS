@@ -71,6 +71,8 @@ private const val WHEEL_SLOTS = 5
  * 底部 “< 第 x/y 页 共 n 个 >” 翻页栏。
  * 实体键：上下逐个移动，长按加速并跨页、首尾循环；左右整页翻；确认键启动；
  * 左软键/菜单键：轻按 = 当前游戏菜单，长按 = 主菜单（排序、跳页、导入、设置）。
+ * 确认键（中间键）：轻按 = 启动游戏，长按 = 当前游戏菜单（导出原文 / 导入翻译 / 画面大小 / 删除）。
+ * 启动位置：可选“上次玩的游戏”（默认）或“第一个”，在 ⋮ 菜单里切换。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -93,7 +95,16 @@ fun GameGrid(
             else -> games.sortedWith(compareBy({ LETTERS.indexOf(sortKey(it.name).first) }, { sortKey(it.name).second }))
         }
     }
-    var selected by remember(sort) { mutableIntStateOf(0) }
+    var startPos by remember { mutableStateOf(prefs.getString("libraryStartPos", "last") ?: "last") } // "last" | "first"
+    // 记住上次玩的/打开菜单的游戏（用 id，增删游戏或换排序后仍能找到）
+    fun markLast(game: GameEntry) = prefs.edit().putString("lastGameId", game.id).apply()
+    val play = { game: GameEntry -> markLast(game); onPlay(game) }
+    val openMenu = { game: GameEntry -> markLast(game); onMenu(game) }
+    // 进入列表（或换排序）时的初始位置：上次玩的游戏在当前排序里的位置；找不到就是第一个
+    var selected by remember(sort) {
+        val lastId = prefs.getString("lastGameId", null)
+        mutableIntStateOf(if (startPos == "last" && lastId != null) sorted.indexOfFirst { it.id == lastId }.coerceAtLeast(0) else 0)
+    }
     var mainMenu by remember { mutableStateOf(false) }
     var jumpDialog by remember { mutableStateOf(false) }
     val index = selected.coerceIn(0, (sorted.size - 1).coerceAtLeast(0))
@@ -110,6 +121,7 @@ fun GameGrid(
     }
 
     val softKey = remember { booleanArrayOf(false, false) } // [按下中, 已触发长按]
+    val centerKey = remember { booleanArrayOf(false, false) } // 确认键：[按下中, 已触发长按]
     val overlayOpen = mainMenu || jumpDialog
 
     DisposableEffect(keysEnabled, sorted, overlayOpen) {
@@ -141,7 +153,13 @@ fun GameGrid(
                     true
                 }
                 e.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || e.keyCode == KeyEvent.KEYCODE_ENTER -> {
-                    if (!down) onPlay(sorted[current])
+                    if (down) {
+                        if (e.repeatCount == 0) { centerKey[0] = true; centerKey[1] = false }
+                        else if (centerKey[0] && !centerKey[1]) { centerKey[1] = true; openMenu(sorted[current]) } // 长按 = 游戏菜单
+                    } else {
+                        if (centerKey[0] && !centerKey[1]) play(sorted[current]) // 轻按 = 启动游戏
+                        centerKey[0] = false; centerKey[1] = false
+                    }
                     true
                 }
                 e.keyCode == KeyEvent.KEYCODE_MENU || e.keyCode == KeyEvent.KEYCODE_SOFT_LEFT -> {
@@ -149,7 +167,7 @@ fun GameGrid(
                         if (e.repeatCount == 0) { softKey[0] = true; softKey[1] = false }
                         else if (softKey[0] && !softKey[1]) { softKey[1] = true; mainMenu = true } // 长按 = 主菜单
                     } else {
-                        if (softKey[0] && !softKey[1]) onMenu(sorted[current]) // 轻按 = 游戏菜单
+                        if (softKey[0] && !softKey[1]) openMenu(sorted[current]) // 轻按 = 游戏菜单
                         softKey[0] = false; softKey[1] = false
                     }
                     true
@@ -176,6 +194,12 @@ fun GameGrid(
                     listOf("date" to tr("按日期排序", "Sort by date"), "abc" to tr("按 ABC 排序", "Sort by ABC"), "size" to tr("按大小排序", "Sort by size")).forEach { (id, label) ->
                         DropdownMenuItem(text = { Text(if (sort == id) "● $label" else label) }, onClick = {
                             sort = id; prefs.edit().putString("librarySort", id).apply(); mainMenu = false
+                        })
+                    }
+                    HorizontalDivider()
+                    listOf("last" to tr("启动位置：上次玩的游戏", "Start at: last played"), "first" to tr("启动位置：第一个游戏", "Start at: first game")).forEach { (id, label) ->
+                        DropdownMenuItem(text = { Text(if (startPos == id) "● $label" else label) }, onClick = {
+                            startPos = id; prefs.edit().putString("libraryStartPos", id).apply(); mainMenu = false
                         })
                     }
                     HorizontalDivider()
@@ -212,7 +236,7 @@ fun GameGrid(
                                     if (isSelected) accent else MaterialTheme.colorScheme.outline,
                                     RoundedCornerShape(14.dp),
                                 )
-                                .combinedClickable(onClick = { selected = i; onPlay(game) }, onLongClick = { selected = i; onMenu(game) })
+                                .combinedClickable(onClick = { selected = i; play(game) }, onLongClick = { selected = i; openMenu(game) })
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                         ) {
                             Text(
