@@ -15,15 +15,44 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
+/** 下载状态放在页面之外：退出设置页再回来进度条还在，也不会同时开第二个下载 */
+private object ModelDownload {
+    var busy by mutableStateOf(false)
+        private set
+    var progress by mutableStateOf(-1f)
+        private set
+    var msg by mutableStateOf("")
+
+    @Synchronized
+    fun start(context: android.content.Context) {
+        if (busy) return
+        busy = true
+        progress = -1f
+        msg = tr("正在下载…", "Downloading…")
+        val ctx = context.applicationContext
+        Thread {
+            val err = try {
+                LocalMtBridge.downloadBlocking(ctx) { d, t -> progress = if (t > 0) d.toFloat() / t else -1f }
+            } catch (e: Throwable) {
+                "${e.javaClass.simpleName}: ${e.message}"
+            }
+            msg = if (err == null) tr("模型已就绪", "Model ready") else tr("下载失败：$err（可重试，会断点续传）", "Download failed: $err (retry resumes)")
+            busy = false
+        }.start()
+    }
+}
+
 /** 机器翻译页里「本地模型」的说明、下载、删除。 */
 @Composable
 internal fun LocalModelSection() {
     val ctx = LocalContext.current
     val model = remember { LocalMtBridge.pickModel(ctx) }
-    var installed by remember { mutableStateOf(LocalMtBridge.isInstalled(ctx)) }
-    var busy by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf(-1f) }
-    var msg by remember { mutableStateOf("") }
+    val busy = ModelDownload.busy
+    val progress = ModelDownload.progress
+    val msg = ModelDownload.msg
+    // busy 变化时重新检查文件是否已经下好
+    var installed by remember(busy) { mutableStateOf(LocalMtBridge.isInstalled(ctx)) }
+    val partMb = remember(busy) { java.io.File(LocalMtBridge.modelFile(ctx).path + ".part").length() / 1_000_000 }
     val mb = model.approxBytes / 1_000_000
 
     Column {
@@ -41,20 +70,17 @@ internal fun LocalModelSection() {
         if (!installed) {
             OutlinedButton(
                 enabled = !busy,
-                onClick = {
-                    busy = true
-                    msg = tr("正在下载…", "Downloading…")
-                    Thread {
-                        val err = LocalMtBridge.downloadBlocking(ctx) { d, t -> progress = if (t > 0) d.toFloat() / t else -1f }
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            busy = false
-                            installed = LocalMtBridge.isInstalled(ctx)
-                            msg = if (err == null) tr("模型已就绪", "Model ready") else tr("下载失败：$err（可重试，会断点续传）", "Download failed: $err (retry resumes)")
-                        }
-                    }.start()
-                },
+                onClick = { ModelDownload.start(ctx) },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            ) { Text(tr("下载模型（约 ${mb}MB，建议用 Wi-Fi）", "Download model (~${mb}MB, Wi-Fi recommended)")) }
+            ) {
+                Text(
+                    when {
+                        busy -> tr("正在下载 ${if (progress >= 0f) "${(progress * 100).toInt()}%" else "…"}", "Downloading ${if (progress >= 0f) "${(progress * 100).toInt()}%" else "…"}")
+                        partMb > 0 -> tr("继续下载（已下载 ${partMb}MB）", "Resume download (${partMb}MB done)")
+                        else -> tr("下载模型（约 ${mb}MB，建议用 Wi-Fi）", "Download model (~${mb}MB, Wi-Fi recommended)")
+                    },
+                )
+            }
             if (busy && progress in 0f..1f) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().padding(16.dp, 8.dp))
             Text(
                 tr("也可以手动把 ${model.file} 放进：${LocalMtBridge.modelFile(ctx).parent}", "Or place ${model.file} manually in: ${LocalMtBridge.modelFile(ctx).parent}"),
@@ -63,7 +89,7 @@ internal fun LocalModelSection() {
         } else {
             Text(tr("模型已下载。", "Model downloaded."), modifier = Modifier.padding(16.dp, 4.dp))
             OutlinedButton(
-                onClick = { LocalMtBridge.delete(ctx); installed = false; msg = "" },
+                onClick = { LocalMtBridge.delete(ctx); installed = false; ModelDownload.msg = "" },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             ) { Text(tr("删除模型", "Delete model")) }
         }

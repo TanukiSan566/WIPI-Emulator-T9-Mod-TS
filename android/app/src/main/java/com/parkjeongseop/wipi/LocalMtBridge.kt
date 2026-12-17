@@ -237,12 +237,22 @@ object LocalMtBridge {
         }
         val c = conn ?: error("no connection")
         val code = c.responseCode
+        if (code == 416 && have > 0) return // 上次其实已经下完，交给调用方校验文件头
         if (code != 200 && code != 206) error("HTTP $code")
-        val resumed = code == 206
-        val start = if (resumed) have else 0L
-        val total = c.contentLengthLong.let { if (it > 0) it + start else -1L }
-        FileOutputStream(part, resumed).use { os ->
+        // 服务器忽略 Range 返回整个文件（200）时，跳过已有部分接着写，而不是清空重来
+        val skip = if (code == 200) have else 0L
+        val start = have
+        val total = c.contentLengthLong.let { if (it <= 0) -1L else if (code == 206) it + have else it }
+        FileOutputStream(part, have > 0).use { os ->
             c.inputStream.use { ins ->
+                var left = skip
+                val drop = ByteArray(256 * 1024)
+                while (left > 0) {
+                    val n = ins.read(drop, 0, minOf(left, drop.size.toLong()).toInt())
+                    if (n < 0) error("server file is shorter than the partial download")
+                    left -= n
+                    onProgress(skip - left, total)
+                }
                 val buf = ByteArray(256 * 1024)
                 var done = start
                 var lastReport = 0L
