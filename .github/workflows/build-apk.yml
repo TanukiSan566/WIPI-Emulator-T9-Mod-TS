@@ -4,6 +4,9 @@ on:
   push:
     branches: [main, master]
 
+permissions:
+  contents: write   # 发布 Release 需要
+
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -95,11 +98,6 @@ jobs:
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           gradle assembleDebug --stacktrace 2>&1 | tee "$LOGDIR/05-gradle.log"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wipi-translate-apk
-          path: wipi-translate/android/app/build/outputs/apk/debug/app-debug.apk
-
       # 成功或失败都会执行：把日志整理成 build.log（前面错误，后面构建信息），打包成 build-logs.zip
       - name: Collect logs
         if: always()
@@ -113,9 +111,28 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY" || true
 
+      # APK 和日志发布到 Release（不占 Artifacts 存储配额）。成功/失败都会发布，失败时只有 build.log
+      - name: Publish APK and logs to Release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$GITHUB_WORKSPACE/wipi-translate"
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          cp "$LOGDIR/build.log" "$GITHUB_WORKSPACE/build.log" 2>/dev/null || echo "no build.log" > "$GITHUB_WORKSPACE/build.log"
+          files=("$GITHUB_WORKSPACE/build.log")
+          if [ -f "$APK" ]; then cp "$APK" "$GITHUB_WORKSPACE/wipi-translate.apk"; files+=("$GITHUB_WORKSPACE/wipi-translate.apk"); fi
+          gh release delete apk-latest --yes --cleanup-tag -R "${{ github.repository }}" 2>/dev/null || true
+          gh release create apk-latest "${files[@]}" -R "${{ github.repository }}" --prerelease \
+            --title "APK (run ${{ github.run_number }}, ${{ job.status }})" \
+            --notes "构建结果: ${{ job.status }}。wipi-translate.apk 是安装包，build.log 是日志（错误在前）。" \
+            --target "${{ github.sha }}"
+
+      # 附带上传一份日志到 Artifacts；配额满时会失败，但不影响整体结果
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: build-logs
           path: logs/
-          retention-days: 30
+          retention-days: 7
