@@ -10,7 +10,7 @@ object LocalMtNative {
     }
 
     @JvmStatic external fun load(path: String, threads: Int, nCtx: Int, lowMem: Boolean, errOut: Array<String?>): Long
-    @JvmStatic external fun generate(handle: Long, prompt: String, maxNew: Int, errOut: Array<String?>): String?
+    @JvmStatic external fun generate(handle: Long, prompt: String, maxNew: Int, errOut: Array<String?>): ByteArray?
     @JvmStatic external fun cancel()
     @JvmStatic external fun free(handle: Long)
 }

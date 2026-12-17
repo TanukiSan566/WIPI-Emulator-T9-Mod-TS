@@ -27,8 +27,8 @@ JNIEXPORT jlong JNICALL Java_com_parkjeongseop_wipi_LocalMtNative_load(JNIEnv *e
     return (jlong)(intptr_t)h;
 }
 
-// 成功返回译文；失败返回 null，错误说明写进 errOut[0]
-JNIEXPORT jstring JNICALL Java_com_parkjeongseop_wipi_LocalMtNative_generate(JNIEnv *env, jclass, jlong handle,
+// 成功返回译文的 UTF-8 字节（NewStringUTF 遇到表情符号或被截断的半个汉字会让整个进程崩溃）；失败返回 null，错误说明写进 errOut[0]
+JNIEXPORT jbyteArray JNICALL Java_com_parkjeongseop_wipi_LocalMtNative_generate(JNIEnv *env, jclass, jlong handle,
                                                                              jstring prompt, jint maxNew,
                                                                              jobjectArray errOut) {
     std::string out, err;
@@ -38,7 +38,9 @@ JNIEXPORT jstring JNICALL Java_com_parkjeongseop_wipi_LocalMtNative_generate(JNI
         if (errOut) env->SetObjectArrayElement(errOut, 0, env->NewStringUTF(err.c_str()));
         return nullptr;
     }
-    return env->NewStringUTF(out.c_str());
+    jbyteArray bytes = env->NewByteArray((jsize)out.size());
+    if (bytes) env->SetByteArrayRegion(bytes, 0, (jsize)out.size(), (const jbyte *)out.data());
+    return bytes;
 }
 
 JNIEXPORT void JNICALL Java_com_parkjeongseop_wipi_LocalMtNative_cancel(JNIEnv *, jclass) { g_cancel = true; }

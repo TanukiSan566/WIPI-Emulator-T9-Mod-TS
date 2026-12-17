@@ -1,5 +1,6 @@
 package com.parkjeongseop.wipi
 
+import androidx.compose.runtime.saveable.rememberSaveable
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.runtime.rememberCoroutineScope
@@ -171,7 +172,7 @@ class MainActivity : ComponentActivity() {
 
         fun closeGame() {
             WipiNative.nativeStop()
-            LocalMtBridge.release()
+            LocalMtBridge.releaseAsync()
             share?.exportAll()
             share = null
             AppLog.endSession("game closed")
@@ -809,7 +810,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         busy?.let {
-            AlertDialog(onDismissRequest = {}, confirmButton = {}, title = { Text(tr("正在导入游戏…", "Importing…")) }, text = { Text(it) })
+            AlertDialog(onDismissRequest = {}, confirmButton = {}, title = { Text(tr("正在处理…", "Working…")) }, text = { Text(it) })
         }
         var importError by remember { mutableStateOf<String?>(null) }
         val readError = stringResource(R.string.import_read_error)
@@ -817,6 +818,66 @@ class MainActivity : ComponentActivity() {
         // 길게 누른 게임의 메뉴. menuScreen은 그 게임이 선언한 화면 크기 (0이면 화면 크기 항목을 숨김)
         var menuTarget by remember { mutableStateOf<GameEntry?>(null) }
         var menuScreen by remember { mutableStateOf(0) }
+
+        fun toast(text: String) = Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
+
+        fun exportText(game: GameEntry) {
+            if (!SharedFiles.ensureDirs(this@MainActivity)) {
+                toast(tr("请先授权访问存储，再导出一次", "Grant storage access, then export again"))
+                SharedFiles.requestAccess(this@MainActivity)
+                return
+            }
+            busy = game.name
+            scope.launch {
+                val out = File(SharedFiles.txtDir(), SharedFiles.fileKey(game, games) + ".export.txt")
+                val r = withContext(Dispatchers.IO) {
+                    game.dataDir.mkdirs()
+                    WipiNative.nativeExportNumbered(game.dataDir.absolutePath, game.gameFile.absolutePath, out.absolutePath)
+                }
+                busy = null
+                AppLog.i("txt: numbered export ${out.name} -> $r")
+                toast(
+                    if (r.startsWith("ok:")) tr("已导出 ${r.removePrefix("ok:")} 条：${out.absolutePath}", "Exported ${r.removePrefix("ok:")} lines: ${out.absolutePath}")
+                    else tr("导出失败：${r.removePrefix("error:")}", "Export failed: ${r.removePrefix("error:")}"),
+                )
+            }
+        }
+
+        var importTextId by rememberSaveable { mutableStateOf<String?>(null) }
+        val textPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            val game = games.firstOrNull { it.id == importTextId }
+            if (uri != null && game != null) {
+                busy = game.name
+                scope.launch {
+                    val target = settings.translation.target
+                    val r = withContext(Dispatchers.IO) {
+                        try {
+                            val tmp = File(cacheDir, "import.txt")
+                            contentResolver.openInputStream(uri)!!.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                            val dir = game.dataDir.absolutePath
+                            val result = WipiNative.nativeImportNumbered(dir, target, tmp.absolutePath)
+                            tmp.delete()
+                            // 同步更新共享文件夹里的译文文件，否则下次开局会被里面的旧机器翻译盖回去
+                            val shared = File(SharedFiles.txtDir(), "${SharedFiles.fileKey(game, games)}.$target.txt")
+                            if (result.startsWith("ok:") && SharedFiles.hasAccess(this@MainActivity) && shared.exists() &&
+                                WipiNative.nativeTranslateExport(dir, target).startsWith("ok:")
+                            ) {
+                                File(game.dataDir, "translate/translated.$target.txt").copyTo(shared, overwrite = true)
+                            }
+                            result
+                        } catch (e: Exception) {
+                            "error:${e.message}"
+                        }
+                    }
+                    busy = null
+                    AppLog.i("txt: numbered import -> $r")
+                    toast(
+                        if (r.startsWith("ok:")) tr("导入完成（写入/认出）：${r.removePrefix("ok:")}", "Imported (changed/matched): ${r.removePrefix("ok:")}")
+                        else tr("导入失败：${r.removePrefix("error:")}", "Import failed: ${r.removePrefix("error:")}"),
+                    )
+                }
+            }
+        }
 
         // zip/jar만 (iOS allowedContentTypes 대응). octet-stream은 파일관리자가 타입을 모르는 경우 대비
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -891,6 +952,22 @@ class MainActivity : ComponentActivity() {
                                         }
                                         HorizontalDivider()
                                     }
+                                    DropdownMenuItem(
+                                        text = { Text(tr("导出原文", "Export source text")) },
+                                        onClick = {
+                                            menuTarget = null
+                                            exportText(game)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(tr("导入翻译", "Import translation")) },
+                                        onClick = {
+                                            menuTarget = null
+                                            importTextId = game.id
+                                            textPicker.launch(arrayOf("text/*", "application/octet-stream"))
+                                        },
+                                    )
+                                    HorizontalDivider()
                                     DropdownMenuItem(
                                         text = { Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error) },
                                         onClick = {

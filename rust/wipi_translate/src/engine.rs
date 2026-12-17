@@ -18,6 +18,10 @@ pub trait Engine: Send + Sync {
     fn name(&self) -> &'static str;
     /// `texts`를 `target`(zh-CN 같은 우리 코드)으로 번역. 결과 길이는 입력과 같아야 한다.
     fn translate(&self, texts: &[String], target: &str) -> Result<Vec<String>>;
+    /// 联网引擎：网络出错时等一下再试一次
+    fn online(&self) -> bool {
+        false
+    }
     /// 키 없이 쓸 수 있는가 (자동 전환 후보)
     fn keyless(&self) -> bool {
         false
@@ -91,12 +95,6 @@ fn salt() -> String {
     format!("{}", now_ms() % 1_000_000_007)
 }
 
-/// 줄 단위로 묶어 번역할 때: 줄 수가 어긋나면 `None`
-fn split_lines(joined: &str, expected: usize) -> Option<Vec<String>> {
-    let lines: Vec<String> = joined.split('\n').map(|s| s.trim_end_matches('\r').to_string()).collect();
-    (lines.len() == expected).then_some(lines)
-}
-
 /// 개행이 들어 있는 문장은 한 줄로 묶을 수 없으므로 개별 처리한다.
 fn batchable(texts: &[String]) -> bool {
     texts.iter().all(|t| !t.contains('\n') && !t.contains('\r'))
@@ -142,22 +140,73 @@ impl Google {
 }
 
 impl Engine for Google {
+    fn online(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "google"
     }
     fn keyless(&self) -> bool {
         true
     }
+    /// 一次尽量多发：接口单次约 5000 字符
+    fn batch_hint(&self) -> (usize, usize) {
+        (200, 4500)
+    }
     fn translate(&self, texts: &[String], target: &str) -> Result<Vec<String>> {
-        if texts.len() > 1 && batchable(texts) {
-            let joined = texts.join("\n");
-            if let Ok(out) = self.one(&joined, target)
-                && let Some(lines) = split_lines(&out, texts.len())
-            {
-                return Ok(lines);
-            }
-        }
-        texts.iter().map(|t| self.one(t, target)).collect()
+        google_batch(texts, &mut |joined| self.one(joined, target), Duration::from_millis(700))
+    }
+}
+
+/// 把多句（含句内换行）按行拼成一个请求，再按行数拆回去。
+/// 行数对不上时对半拆开重发，而不是一下子退回逐句请求（那样会立刻 429）。
+fn google_batch(texts: &[String], send: &mut dyn FnMut(&str) -> Result<String>, pause: Duration) -> Result<Vec<String>> {
+    if texts.len() == 1 {
+        return Ok(vec![send(&texts[0])?]);
+    }
+    let counts: Vec<usize> = texts.iter().map(|t| t.split('\n').count()).collect();
+    let joined = texts.join("\n").replace('\r', "");
+    let out = send(&joined)?;
+    let lines: Vec<&str> = out.trim_end_matches(['\n', '\r']).split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    if lines.len() == counts.iter().sum::<usize>() {
+        let mut rest = &lines[..];
+        return Ok(counts
+            .iter()
+            .map(|&n| {
+                let (head, tail) = rest.split_at(n);
+                rest = tail;
+                head.join("\n")
+            })
+            .collect());
+    }
+    let (left, right) = texts.split_at(texts.len() / 2);
+    std::thread::sleep(pause);
+    let mut result = google_batch(left, send, pause)?;
+    std::thread::sleep(pause);
+    result.extend(google_batch(right, send, pause)?);
+    Ok(result)
+}
+
+#[cfg(test)]
+mod google_batch_tests {
+    use super::*;
+
+    fn texts() -> Vec<String> {
+        vec!["a".into(), "b\nc".into(), "d".into()]
+    }
+
+    #[test]
+    fn sends_everything_at_once_and_splits_back() {
+        let mut calls = 0;
+        let out = google_batch(&texts(), &mut |s| { calls += 1; Ok(s.to_uppercase()) }, Duration::ZERO).unwrap();
+        assert_eq!(out, vec!["A", "B\nC", "D"]);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn halves_when_line_count_is_wrong() {
+        let out = google_batch(&texts(), &mut |s| Ok(if s.starts_with("a\n") { "merged".into() } else { s.to_uppercase() }), Duration::ZERO).unwrap();
+        assert_eq!(out, vec!["a".to_uppercase(), "B\nC".into(), "D".into()]);
     }
 }
 
@@ -214,6 +263,9 @@ impl DeeplFree {
 }
 
 impl Engine for DeeplFree {
+    fn online(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "deepl_free"
     }
@@ -274,6 +326,9 @@ impl Deepl {
 }
 
 impl Engine for Deepl {
+    fn online(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "deepl"
     }
@@ -336,6 +391,9 @@ impl Baidu {
 }
 
 impl Engine for Baidu {
+    fn online(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "baidu"
     }
@@ -399,6 +457,9 @@ impl Youdao {
 }
 
 impl Engine for Youdao {
+    fn online(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "youdao"
     }
@@ -485,6 +546,9 @@ impl Ai {
 }
 
 impl Engine for Ai {
+    fn online(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "ai"
     }
@@ -682,12 +746,5 @@ mod tests {
         assert!(Ai::parse_array(reply, 3).is_err());
         assert!(Ai::system_prompt("", "ru").contains("Russian"));
         assert!(Ai::system_prompt("Translate to {lang} pirate style", "en").contains("English pirate"));
-    }
-
-    #[test]
-    fn line_splitting() {
-        assert_eq!(split_lines("a\nb", 2).unwrap(), vec!["a", "b"]);
-        assert!(split_lines("a\nb\nc", 2).is_none());
-        assert!(!batchable(&["x\ny".to_string()]));
     }
 }

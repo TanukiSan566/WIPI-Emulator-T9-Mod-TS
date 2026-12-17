@@ -94,7 +94,6 @@ pub(crate) fn translate_source_with(
     if engines.is_empty() {
         bail!("no translation engine available");
     }
-    let (max_items, max_chars) = engines[0].batch_hint();
     let svc = Service::new(cfg.clone(), cache, engines);
     let todo: Vec<String> = record::read_source(data_dir)
         .into_iter()
@@ -105,16 +104,9 @@ pub(crate) fn translate_source_with(
     let mut i = 0;
     let mut failure = None;
     'batches: while i < todo.len() {
-        let mut batch = Vec::new();
-        let mut chars = 0;
-        while i < todo.len() && (batch.is_empty() || (batch.len() < max_items && chars + todo[i].chars().count() <= max_chars)) {
-            chars += todo[i].chars().count();
-            batch.push(todo[i].clone());
-            i += 1;
-        }
         let mut result = None;
         for attempt in 0..=BATCH_RETRIES {
-            match svc.translate_many(&batch) {
+            match svc.translate_prefix(&todo[i..], false) {
                 Ok(out) => {
                     result = Some(out);
                     break;
@@ -140,10 +132,11 @@ pub(crate) fn translate_source_with(
             }
         }
         let Some(out) = result else { break };
-        for (o, t) in batch.iter().zip(out) {
-            svc.cache.put(o, &t);
+        for (o, t) in todo[i..].iter().zip(&out) {
+            svc.cache.put(o, t);
         }
-        done += batch.len();
+        i += out.len();
+        done += out.len();
         if !progress(Progress { done, total }) {
             break;
         }

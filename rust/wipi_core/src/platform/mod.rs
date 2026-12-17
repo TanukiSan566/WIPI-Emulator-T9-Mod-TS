@@ -113,6 +113,10 @@ impl MobilePlatform {
         }
     }
 
+    pub fn speed_percent(&self) -> u64 {
+        self.game_clock.lock().unwrap().speed_percent
+    }
+
     /// 게임 속도 (퍼센트, 100 = 원래 속도, 10~1000으로 제한). 타이머·sleep이 그 배율로 흐른다.
     pub fn set_speed(&self, percent: u32) {
         self.game_clock.lock().unwrap().set_speed(real_now_ms(), percent);

@@ -18,8 +18,8 @@ use crate::{
 };
 
 const WORKERS: usize = 3;
-const BATCH_ITEMS: usize = 8;
-const BATCH_CHARS: usize = 1200;
+/// 联网引擎遇到网络错误时，等这么久再试一次，之后才换本地引擎
+const ONLINE_RETRY: Duration = Duration::from_secs(2);
 const FAIL_BACKOFF: Duration = Duration::from_secs(30);
 /// 一般失败（断网、404 等）后，这个引擎先歇一会儿
 const ENGINE_COOLDOWN: Duration = Duration::from_secs(20);
@@ -79,14 +79,21 @@ impl Service {
         let primary = if cfg.use_ai() { "ai" } else { cfg.engine.as_str() };
         // 旧设置里的 microsoft 等同于 google（见 engine::build）
         let primary = if primary == "microsoft" { "google" } else { primary };
+        // 在线优先，本地兜底（本地模型优先于 ML Kit）。关掉“自动改用备用翻译”则只用所选引擎
         let mut names = vec![primary];
         if cfg.fallback {
+            let offline = matches!(primary, "local" | "mlkit");
+            if offline {
+                names.insert(0, "google");
+            } else if primary != "google" {
+                names.push("google");
+            }
             // DeepL 非官方接口不放进自动备用：它会把“请更新版本”之类的提示当成译文返回
+            if engine::local_available() && !names.contains(&"local") {
+                names.push("local");
+            }
             if engine::native_available() && !names.contains(&"mlkit") {
                 names.push("mlkit");
-            }
-            if !names.contains(&"google") {
-                names.push("google");
             }
         }
         names.into_iter().filter_map(|n| engine::build(n, cfg)).collect()
@@ -155,33 +162,75 @@ impl Service {
         self.engine_down.lock().unwrap().insert(name, (Instant::now(), rest));
     }
 
-    /// 한 묶음을 번역한다. 엔진을 차례로 시도하고 처음 성공한 결과를 돌려준다.
-    /// 쉬는 중인 엔진은 건너뛴다. 전부 쉬는 중이면 네트워크 요청 없이 바로 실패한다
-    /// （以前“最后一个引擎一定要试”会在被 429 时继续猛敲谷歌，让封禁更久）。
+    /// 当前会用到的引擎一次最多能收多少（条数, 字符数）
+    pub fn batch_hint(&self) -> (usize, usize) {
+        let awake = self.engines.iter().find(|(e, _)| !self.is_down(e.name()));
+        awake.or(self.engines.first()).map(|(e, _)| e.batch_hint()).unwrap_or((8, 1200))
+    }
+
+    pub fn has_online(&self) -> bool {
+        self.engines.iter().any(|(e, _)| e.online())
+    }
+
+    /// 全部翻完（按引擎的单次上限分几次）
     pub fn translate_many(&self, texts: &[String]) -> Result<Vec<String>> {
+        let mut out = Vec::with_capacity(texts.len());
+        while out.len() < texts.len() {
+            let part = self.translate_prefix(&texts[out.len()..], false)?;
+            out.extend(part);
+        }
+        Ok(out)
+    }
+
+    /// 从头翻译尽可能多的句子（不超过所用引擎的单次上限），返回翻好的那一段。
+    /// 按顺序尝试引擎；歇息中的跳过，全部在歇息时不发请求直接失败。
+    pub fn translate_prefix(&self, texts: &[String], online_only: bool) -> Result<Vec<String>> {
         let mut last_err = None;
         for (engine, last_call) in self.engines.iter() {
-            if self.is_down(engine.name()) {
+            if self.shutdown.load(Ordering::SeqCst) {
+                bail!("translation stopped");
+            }
+            if self.is_down(engine.name()) || (online_only && !engine.online()) {
                 continue;
             }
-            let wait = {
-                let mut last = last_call.lock().unwrap();
-                let wait = last.map(|t| min_interval(engine.name()).saturating_sub(t.elapsed())).unwrap_or_default();
-                *last = Some(Instant::now() + wait);
-                wait
-            };
-            if !wait.is_zero() {
-                std::thread::sleep(wait);
+            let (max_items, max_chars) = engine.batch_hint();
+            let mut n = 0;
+            let mut chars = 0;
+            while n < texts.len() && (n == 0 || (n < max_items && chars + texts[n].chars().count() <= max_chars)) {
+                chars += texts[n].chars().count();
+                n += 1;
             }
-            match engine.translate(texts, &self.cfg.target) {
-                Ok(out) if out.len() == texts.len() && out.iter().zip(texts).any(|(t, o)| crate::cache::is_junk(o, t)) => {
+            let part = &texts[..n];
+            let call = || {
+                let wait = {
+                    let mut last = last_call.lock().unwrap();
+                    let wait = last.map(|t| min_interval(engine.name()).saturating_sub(t.elapsed())).unwrap_or_default();
+                    *last = Some(Instant::now() + wait);
+                    wait
+                };
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+                engine.translate(part, &self.cfg.target)
+            };
+            let mut result = call();
+            if let Err(e) = &result
+                && engine.online()
+                && e.downcast_ref::<engine::RateLimited>().is_none()
+            {
+                tracing::warn!("translate engine {} failed: {e}; retrying once", engine.name());
+                std::thread::sleep(ONLINE_RETRY);
+                result = call();
+            }
+            match result {
+                Ok(out) if out.len() == part.len() && out.iter().zip(part).any(|(t, o)| crate::cache::is_junk(o, t)) => {
                     tracing::warn!("translate engine {} returned an error page/notice instead of a translation", engine.name());
                     self.mark_down(engine.name(), &anyhow::anyhow!("junk result"));
                     last_err = Some(anyhow::anyhow!("{}: junk result", engine.name()));
                 }
-                Ok(out) if out.len() == texts.len() => {
+                Ok(out) if out.len() == part.len() => {
                     self.mark_up(engine.name());
-                    return Ok(out.into_iter().zip(texts).map(|(t, original)| if t.trim().is_empty() { original.clone() } else { t }).collect());
+                    return Ok(out.into_iter().zip(part).map(|(t, original)| if t.trim().is_empty() { original.clone() } else { t }).collect());
                 }
                 Ok(_) => last_err = Some(anyhow::anyhow!("{}: result count mismatch", engine.name())),
                 Err(e) => {
@@ -194,6 +243,35 @@ impl Service {
         match last_err {
             Some(e) => Err(e),
             None => bail!("no translation engine available (all resting after recent failures)"),
+        }
+    }
+
+    /// 开局后在后台把以前记录过、还没翻的原文用联网引擎大批量补齐（不占用本地模型）
+    pub fn translate_backlog(&self, todo: Vec<String>) {
+        let mut todo = todo;
+        let mut failures = 0;
+        while !todo.is_empty() && failures < 5 && !self.shutdown.load(Ordering::SeqCst) {
+            todo.retain(|t| !self.cache.contains(t));
+            if todo.is_empty() {
+                break;
+            }
+            let rest = match self.translate_prefix(&todo, true) {
+                Ok(out) => {
+                    failures = 0;
+                    for (o, t) in todo.drain(..out.len()).zip(&out) {
+                        self.cache.put(&o, t);
+                    }
+                    Duration::from_secs(2)
+                }
+                Err(_) => {
+                    failures += 1;
+                    self.next_wake().unwrap_or_default().max(Duration::from_secs(20))
+                }
+            };
+            let until = Instant::now() + rest;
+            while Instant::now() < until && !self.shutdown.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
     }
 
@@ -272,10 +350,11 @@ impl Service {
                     }
                     q = self.queue_cv.wait(q).unwrap();
                 }
+                let (max_items, max_chars) = self.batch_hint();
                 let mut batch = Vec::new();
                 let mut chars = 0;
                 while let Some(front) = q.front() {
-                    if !batch.is_empty() && (batch.len() >= BATCH_ITEMS || chars + front.chars().count() > BATCH_CHARS) {
+                    if !batch.is_empty() && (batch.len() >= max_items || chars + front.chars().count() > max_chars) {
                         break;
                     }
                     chars += front.chars().count();

@@ -248,7 +248,7 @@ private fun TranslationHome(p: TranslationPrefs, onBack: () -> Unit, go: (TrPage
             ) { p.translator = it }
             NavItem(tr("机器翻译设置", "Machine translation"), engineLabel(p.engine)) { go(TrPage.Machine) }
             NavItem(tr("AI 翻译设置", "AI translation"), providerLabel(p.aiProvider)) { go(TrPage.Ai) }
-            SwitchItem(tr("失败时自动改用备用翻译", "Fall back automatically"), tr("主翻译失败（没网、Key 错误、被限流）时，依次换本机离线翻译、谷歌在线翻译。被限流的引擎会先歇一会儿（20 秒起，越来越长），不会一直被拒绝。", "On failure try on-device translation, then Google online. A rate-limited engine rests for a while (20s, growing)."), p.fallback) { p.fallback = it }
+            SwitchItem(tr("失败时自动改用备用翻译", "Fall back automatically"), tr("打开后总是优先在线翻译（即使引擎选的是本地），联不上时等 2 秒重试，再失败换本地模型 / ML Kit；约 20 秒后自动回到在线。被限流时歇得更久。", "Online first (even if a local engine is selected), retry after 2s, then fall back to on-device; goes back online after ~20s."), p.fallback) { p.fallback = it }
             SwitchItem(tr("先等译文再显示（可能卡顿）", "Wait for translation (may stutter)"), tr("打开后新句子最多让游戏停顿约 1 秒等译文；默认关闭：译文没到时先留空，到了立刻换上，游戏不卡。", "Pauses the game up to ~1s per new line. Off by default: text stays blank until the translation arrives."), p.waitOnMiss) { p.waitOnMiss = it }
 
             CategoryHeader(tr("游戏原文", "Game source text"))

@@ -1,0 +1,232 @@
+//! 带编号的原文导出 / 译文导入。格式每行 `0.0001=原文`（句内换行写成 `\n`）。
+//! 编号记在 `translate/export_index.txt`（第 N 行 = 编号 N），只追加不重排，所以多次导出编号不变。
+//! 原文来源：① 玩游戏时记录的 source.txt ② 直接从游戏包里扫描出的韩文。
+
+use std::{
+    collections::HashSet,
+    fs,
+    io::{Cursor, Read},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Result, bail};
+use encoding_rs::EUC_KR;
+
+use crate::{
+    cache::{Cache, cache_dir},
+    record::{self, escape, unescape},
+};
+
+fn index_path(data_dir: &Path) -> PathBuf {
+    cache_dir(data_dir).join("export_index.txt")
+}
+
+fn is_hangul(c: char) -> bool {
+    ('가'..='힣').contains(&c)
+}
+
+/// 扫描任意二进制里的 CP949(EUC-KR) 字符串。只认常用 2350 字为主的片段，避免把随机字节当韩文。
+fn scan_euckr(data: &[u8], out: &mut Vec<String>) {
+    let mut start = 0;
+    let mut i = 0;
+    let (mut common, mut rare) = (0usize, 0usize);
+    let flush = |from: usize, to: usize, common: usize, rare: usize, out: &mut Vec<String>| {
+        if common >= 2 && rare * 10 <= common {
+            let (text, _, bad) = EUC_KR.decode(&data[from..to]);
+            let text = text.trim();
+            if !bad && !text.is_empty() && !text.contains('|') {
+                out.push(text.to_string());
+            }
+        }
+    };
+    while i < data.len() {
+        let b = data[i];
+        if (0x20..0x7f).contains(&b) || b == b'\n' || b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if (0x81..=0xfe).contains(&b) && i + 1 < data.len() {
+            let t = data[i + 1];
+            let (ch, _, bad) = EUC_KR.decode(&data[i..i + 2]);
+            if !bad && ch.chars().count() == 1 {
+                let c = ch.chars().next().unwrap();
+                if (0xb0..=0xc8).contains(&b) && t >= 0xa1 {
+                    common += 1;
+                } else if is_hangul(c) || !((0xa1..=0xac).contains(&b) && t >= 0xa1) {
+                    rare += 1;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        flush(start, i, common, rare, out);
+        (common, rare) = (0, 0);
+        i += 1;
+        start = i;
+    }
+    flush(start, data.len(), common, rare, out);
+}
+
+/// Java class 文件：从常量池取带韩文的 UTF-8 字符串。不是合法 class 时返回 false。
+fn scan_class(data: &[u8], out: &mut Vec<String>) -> bool {
+    let u16at = |p: usize| data.get(p..p + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    if !data.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
+        return false;
+    }
+    let Some(count) = u16at(8) else { return false };
+    let mut p = 10;
+    let mut i = 1;
+    while i < count {
+        let Some(&tag) = data.get(p) else { return false };
+        p += 1;
+        match tag {
+            1 => {
+                let Some(len) = u16at(p) else { return false };
+                let Some(bytes) = data.get(p + 2..p + 2 + len) else { return false };
+                match std::str::from_utf8(bytes) {
+                    Ok(s) if s.chars().any(is_hangul) => out.push(s.to_string()),
+                    Ok(_) => {}
+                    Err(_) => scan_euckr(bytes, out),
+                }
+                p += 2 + len;
+            }
+            7 | 8 | 16 | 19 | 20 => p += 2,
+            15 => p += 3,
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => p += 4,
+            5 | 6 => {
+                p += 8;
+                i += 1;
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+    if data.starts_with(b"PK\x03\x04") && depth < 3 {
+        if let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(data)) {
+            for i in 0..zip.len() {
+                let Ok(file) = zip.by_index(i) else { continue };
+                let mut buf = Vec::new();
+                if file.take(16 << 20).read_to_end(&mut buf).is_ok() {
+                    scan_entry(&buf, depth + 1, out);
+                }
+            }
+            return;
+        }
+    }
+    if !scan_class(data, out) {
+        scan_euckr(data, out);
+    }
+}
+
+/// 游戏包里能直接读到的韩文（压缩/加密过的自定义资源读不到）
+pub fn game_strings(game: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    scan_entry(game, 0, &mut out);
+    let mut seen = HashSet::new();
+    out.retain(|s| seen.insert(s.clone()));
+    out
+}
+
+/// 写出 `0.NNNN=原文` 文件。返回总条数。
+pub fn export_numbered(data_dir: &Path, game: &[u8], out_path: &Path) -> Result<usize> {
+    let mut index: Vec<String> = fs::read_to_string(index_path(data_dir)).map(|t| t.lines().map(unescape).collect()).unwrap_or_default();
+    let mut seen: HashSet<String> = index.iter().cloned().collect();
+    for s in record::read_source(data_dir).into_iter().chain(game_strings(game)) {
+        if s.chars().any(is_hangul) && seen.insert(s.clone()) {
+            index.push(s);
+        }
+    }
+    if index.is_empty() {
+        bail!("no Korean text found");
+    }
+    fs::create_dir_all(cache_dir(data_dir))?;
+    let lines: Vec<String> = index.iter().map(|s| escape(s)).collect();
+    fs::write(index_path(data_dir), lines.join("\n") + "\n")?;
+    let numbered: String = lines.iter().enumerate().map(|(i, s)| format!("0.{:04}={s}\n", i + 1)).collect();
+    fs::write(out_path, numbered)?;
+    Ok(index.len())
+}
+
+/// 解析一行 `0.0001=译文`。机器翻译常把符号换成全角或插入空格，这些都认。
+fn parse_line(line: &str) -> Option<(usize, &str)> {
+    let rest = line.trim_start_matches(['\u{feff}', ' ', '\t']);
+    let rest = rest.strip_prefix('0').or_else(|| rest.strip_prefix('０'))?.trim_start();
+    let rest = rest.strip_prefix(['.', '．', '。'])?;
+    let sep = rest.find(['=', '＝'])?;
+    let digits: String = rest[..sep]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| if ('０'..='９').contains(&c) { char::from(b'0' + (c as u32 - '０' as u32) as u8) } else { c })
+        .collect();
+    let id = digits.parse().ok()?;
+    let value = &rest[sep..];
+    Some((id, &value[value.chars().next()?.len_utf8()..]))
+}
+
+/// 导入带编号的译文（可以只含一部分、顺序可打乱）。返回 (写入条数, 认出的条数)。
+pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(usize, usize)> {
+    let index: Vec<String> = fs::read_to_string(index_path(data_dir)).map(|t| t.lines().map(unescape).collect()).unwrap_or_default();
+    if index.is_empty() {
+        bail!("export the source text of this game first");
+    }
+    let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+    let cache = Cache::open(data_dir, target);
+    let (mut changed, mut matched) = (0, 0);
+    for (id, value) in text.lines().filter_map(parse_line) {
+        let Some(original) = id.checked_sub(1).and_then(|i| index.get(i)) else { continue };
+        matched += 1;
+        let t = unescape(&value.replace("＼n", "\\n").replace("\\ n", "\\n"));
+        let t = t.trim_end_matches('\r');
+        if t.trim().is_empty() || t == original || cache.get(original).as_deref() == Some(t) {
+            continue;
+        }
+        cache.put(original, t);
+        changed += 1;
+    }
+    if matched == 0 {
+        bail!("no line like 0.0001=text found in this file");
+    }
+    Ok((changed, matched))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::Recorder;
+
+    fn zip_with(name: &str, data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(data).unwrap();
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn export_is_stable_and_import_tolerates_translator_noise() {
+        let dir = std::env::temp_dir().join(format!("wipi_num_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let r = Recorder::open(&dir);
+            r.record("종료\n확인");
+        }
+        let mut bin = vec![0u8, 1, 2];
+        bin.extend_from_slice(&EUC_KR.encode("게임 시작").0);
+        bin.push(0);
+        let game = zip_with("inner.jar", &zip_with("data.bin", &bin));
+        let out = dir.join("out.txt");
+        assert_eq!(export_numbered(&dir, &game, &out).unwrap(), 2);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "0.0001=종료\\n확인\n0.0002=게임 시작\n");
+        assert_eq!(export_numbered(&dir, &game, &out).unwrap(), 2);
+        fs::write(&out, "\u{feff}0. 0002 ＝开始游戏\nnoise\n0.0001=结束\\n确认\n0.9999=x\n").unwrap();
+        assert_eq!(import_numbered(&dir, "zh-CN", &out).unwrap(), (2, 2));
+        let cache = Cache::open(&dir, "zh-CN");
+        assert_eq!(cache.get("종료\n확인").as_deref(), Some("结束\n确认"));
+        assert_eq!(cache.get("게임 시작").as_deref(), Some("开始游戏"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

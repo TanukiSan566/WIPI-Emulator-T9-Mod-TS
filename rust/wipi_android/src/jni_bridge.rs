@@ -527,6 +527,43 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateImp
 }
 
 /// 번역 저장소 삭제(모든 언어). 원문 기록(source.txt)은 남긴다.
+/// 导出带编号的原文（含从游戏包扫描到的韩文）。返回 "ok:<条数>" | "error:..."
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeExportNumbered<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    data_dir: JString,
+    game_path: JString,
+    out_path: JString,
+) -> JString<'a> {
+    let (d, g, o) = (jstr(&mut env, &data_dir), jstr(&mut env, &game_path), jstr(&mut env, &out_path));
+    let result = std::fs::read(g)
+        .map_err(anyhow::Error::from)
+        .and_then(|game| wipi_translate::export::export_numbered(std::path::Path::new(&d), &game, std::path::Path::new(&o)));
+    let msg = match result {
+        Ok(n) => format!("ok:{n}"),
+        Err(e) => format!("error:{e}"),
+    };
+    to_jstring(&mut env, &msg)
+}
+
+/// 导入带编号的译文。返回 "ok:<写入>/<认出>" | "error:..."
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeImportNumbered<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    data_dir: JString,
+    target: JString,
+    in_path: JString,
+) -> JString<'a> {
+    let (d, t, p) = (jstr(&mut env, &data_dir), jstr(&mut env, &target), jstr(&mut env, &in_path));
+    let msg = match wipi_translate::export::import_numbered(std::path::Path::new(&d), &t, std::path::Path::new(&p)) {
+        Ok((changed, matched)) => format!("ok:{changed}/{matched}"),
+        Err(e) => format!("error:{e}"),
+    };
+    to_jstring(&mut env, &msg)
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateClear(mut env: JNIEnv, _class: JClass, data_dir: JString) -> jint {
     let d = jstr(&mut env, &data_dir);

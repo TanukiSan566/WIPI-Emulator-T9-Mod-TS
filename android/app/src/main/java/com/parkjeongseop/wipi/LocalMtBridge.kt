@@ -32,6 +32,8 @@ object LocalMtBridge {
     private var handle = 0L
     private var loadedId = ""
     private var loadedThreads = 0
+    /** 每次 release() 加一：正在进行中的一批翻译看到它变了就立刻停 */
+    @Volatile private var generation = 0
     @Volatile private var lastUse = 0L
     @Volatile private var threads = 3
     @Volatile var lastError: String = ""
@@ -59,8 +61,17 @@ object LocalMtBridge {
 
     /** 释放模型内存（游戏结束、预翻译结束、应用退出时调用）。 */
     fun release() {
-        LocalMtNative.cancel()
+        generation++
+        if (LocalMtNative.available) LocalMtNative.cancel()
         synchronized(lock) { unloadLocked() }
+    }
+
+    /** 界面线程用这个：release() 要等当前这句生成完，直接调用会让界面卡住 */
+    fun releaseAsync() {
+        generation++
+        if (LocalMtNative.available) LocalMtNative.cancel()
+        val mine = generation
+        Thread { synchronized(lock) { if (generation == mine) unloadLocked() } }.start()
     }
 
     private fun unloadLocked() {
@@ -142,10 +153,12 @@ object LocalMtBridge {
             lastError = "native library missing"
             return null
         }
+        val started = generation
         synchronized(lock) {
-            if (!ensureLoadedLocked(ctx)) return null
+            if (generation != started || !ensureLoadedLocked(ctx)) return null
             val out = Array(texts.size) { "" }
             for ((i, text) in texts.withIndex()) {
+                if (generation != started) return null
                 if (text.isBlank()) {
                     out[i] = text
                     continue
@@ -158,7 +171,7 @@ object LocalMtBridge {
                     lastError = err[0] ?: "generate failed"
                     return null
                 }
-                out[i] = r.trim()
+                out[i] = String(r, Charsets.UTF_8).trim()
             }
             lastUse = System.currentTimeMillis()
             return out

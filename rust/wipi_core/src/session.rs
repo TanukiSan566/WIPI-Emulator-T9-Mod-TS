@@ -260,6 +260,12 @@ fn emulator_thread(
             std::thread::sleep(IDLE_SLEEP);
         } else {
             busy += tick_time;
+            // 降速时只放慢时钟不够：很多游戏不 sleep，全速连续绘制。把执行本身也按比例拉长
+            let speed = platform.speed_percent();
+            if speed < 100 {
+                let extra = tick_time.mul_f64((100 - speed) as f64 / speed as f64);
+                std::thread::sleep(extra.min(Duration::from_millis(100)));
+            }
         }
         let window = load_window.elapsed();
         if window >= Duration::from_secs(1) {

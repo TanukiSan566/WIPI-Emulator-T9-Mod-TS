@@ -7,6 +7,7 @@
 pub mod cache;
 pub mod config;
 pub mod engine;
+pub mod export;
 pub mod hook;
 pub mod lang;
 pub mod offline;
@@ -47,6 +48,16 @@ pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
     let svc = Service::new(cfg.clone(), cache, engines);
     if cfg.enabled {
         svc.spawn_workers();
+        if svc.has_online() {
+            let todo: Vec<String> = record::read_source(data_dir)
+                .into_iter()
+                .filter(|s| lang::needs_translation(s, &cfg.target, cfg.translate_latin) && !svc.cache.contains(s))
+                .collect();
+            if !todo.is_empty() {
+                let svc = svc.clone();
+                let _ = std::thread::Builder::new().name("translate-backlog".into()).spawn(move || svc.translate_backlog(todo));
+            }
+        }
     }
     let rec = cfg.record_source.then(|| Recorder::open(data_dir));
     let hook = Arc::new(TranslateHook::new(svc.clone(), rec, font));
