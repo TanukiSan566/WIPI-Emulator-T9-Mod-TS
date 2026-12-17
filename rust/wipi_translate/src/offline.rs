@@ -95,8 +95,12 @@ pub(crate) fn translate_source_with(
         bail!("no translation engine available");
     }
     let svc = Service::new(cfg.clone(), cache, engines);
+    // 玩游戏时记录的原文在前（按出现顺序），再接上从游戏包里扫出来的全部韩文（“翻译全文”先导出过清单时才有）
+    let mut seen = std::collections::HashSet::new();
     let todo: Vec<String> = record::read_source(data_dir)
         .into_iter()
+        .chain(crate::export::indexed_sentences(data_dir))
+        .filter(|s| seen.insert(s.clone()))
         .filter(|s| lang::needs_translation(s, &cfg.target, cfg.translate_latin) && !svc.cache.contains(s))
         .collect();
     let total = todo.len();

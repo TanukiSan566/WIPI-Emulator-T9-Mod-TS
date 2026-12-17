@@ -5,6 +5,8 @@ import android.content.Context
 import android.icu.text.Transliterator
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.DocumentsContract
 import android.view.KeyEvent
 import androidx.compose.foundation.*
@@ -34,6 +36,14 @@ import java.util.zip.ZipInputStream
 /** 实体按键转给当前的游戏列表（MainActivity.dispatchKeyEvent 调用） */
 object LibraryKeys {
     var listener: ((KeyEvent) -> Boolean)? = null
+
+    /** 长按确认键弹出菜单后，这次按键剩下的事件（重复按下、松开）不能再传给菜单，否则会误点菜单项 */
+    @Volatile var swallowCenterUntilUp = false
+
+    /** 按住多久算长按 */
+    const val LONG_PRESS_MS = 450L
+
+    fun isCenter(code: Int) = code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER
 }
 
 private const val PAGE_SIZE = 5
@@ -122,6 +132,8 @@ fun GameGrid(
 
     val softKey = remember { booleanArrayOf(false, false) } // [按下中, 已触发长按]
     val centerKey = remember { booleanArrayOf(false, false) } // 确认键：[按下中, 已触发长按]
+    val centerTimer = remember { Handler(Looper.getMainLooper()) }
+    val centerTask = remember { arrayOfNulls<Runnable>(1) }
     val overlayOpen = mainMenu || jumpDialog
 
     DisposableEffect(keysEnabled, sorted, overlayOpen) {
@@ -152,12 +164,31 @@ fun GameGrid(
                     if (down) selected = move(delta)
                     true
                 }
-                e.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || e.keyCode == KeyEvent.KEYCODE_ENTER -> {
+                LibraryKeys.isCenter(e.keyCode) -> {
+                    // 有的机器的确认键按住时不发“重复按下”事件，所以不能只靠 repeatCount：
+                    // 按下时起一个计时器，到点就自动弹出菜单（不用等松手）；松手时再按按住的时长兜底判断一次
+                    val game = sorted[current]
+                    fun fire() {
+                        if (centerKey[0] && !centerKey[1]) {
+                            centerKey[1] = true
+                            LibraryKeys.swallowCenterUntilUp = true
+                            openMenu(game) // 长按 = 游戏菜单
+                        }
+                    }
                     if (down) {
-                        if (e.repeatCount == 0) { centerKey[0] = true; centerKey[1] = false }
-                        else if (centerKey[0] && !centerKey[1]) { centerKey[1] = true; openMenu(sorted[current]) } // 长按 = 游戏菜单
+                        if (e.repeatCount == 0) {
+                            centerKey[0] = true; centerKey[1] = false
+                            centerTask[0]?.let { centerTimer.removeCallbacks(it) }
+                            val task = Runnable { fire() }
+                            centerTask[0] = task
+                            centerTimer.postDelayed(task, LibraryKeys.LONG_PRESS_MS)
+                        } else if (e.isLongPress || e.eventTime - e.downTime >= LibraryKeys.LONG_PRESS_MS) fire()
                     } else {
-                        if (centerKey[0] && !centerKey[1]) play(sorted[current]) // 轻按 = 启动游戏
+                        centerTask[0]?.let { centerTimer.removeCallbacks(it) }
+                        if (centerKey[0] && !centerKey[1]) {
+                            if (e.eventTime - e.downTime >= LibraryKeys.LONG_PRESS_MS) { LibraryKeys.swallowCenterUntilUp = false; openMenu(game) } // 长按 = 游戏菜单
+                            else play(game) // 轻按 = 启动游戏
+                        }
                         centerKey[0] = false; centerKey[1] = false
                     }
                     true

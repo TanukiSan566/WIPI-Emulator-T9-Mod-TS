@@ -131,6 +131,23 @@ pub fn game_strings(game: &[u8]) -> Vec<String> {
     out
 }
 
+/// 扫描出来的文字里夹着不少二进制误识别的乱码（图片、数据表）。这里把明显不是人话的挡掉，省得白白去翻译
+fn looks_like_text(s: &str) -> bool {
+    if s.chars().any(|c| matches!(c, '`' | '\\' | '$' | '|' | '{' | '}' | '@' | '^')) && !s.contains('/') {
+        return false;
+    }
+    let cs: Vec<char> = s.chars().collect();
+    // 韩文 - 单个英文字母/符号 - 韩文，夹在中间的，基本是乱码（“혜륜A릭”）；真句子里英文前后会有空格或数字
+    !cs.windows(3).any(|w| is_hangul(w[0]) && (w[1].is_ascii_alphabetic() || matches!(w[1], '?' | '_' | '*' | '+' | '=')) && is_hangul(w[2]))
+}
+
+/// `export_index.txt` 里已列出的全部原文（先 `export_numbered` 才有），只留像人话的韩文句子。整篇翻译用。
+pub fn indexed_sentences(data_dir: &Path) -> Vec<String> {
+    fs::read_to_string(index_path(data_dir))
+        .map(|t| t.lines().map(unescape).filter(|s| s.chars().any(is_hangul) && looks_like_text(s)).collect())
+        .unwrap_or_default()
+}
+
 /// 写出 `0.NNNN=原文` 文件。返回总条数。
 pub fn export_numbered(data_dir: &Path, game: &[u8], out_path: &Path) -> Result<usize> {
     let mut index: Vec<String> = fs::read_to_string(index_path(data_dir)).map(|t| t.lines().map(unescape).collect()).unwrap_or_default();
@@ -217,6 +234,22 @@ mod tests {
         w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
         w.write_all(data).unwrap();
         w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn scan_noise_is_filtered_before_full_translation() {
+        for good in ["게임 시작", "HP 소량 회복", "활력 드링크(소)", "3D로 펼쳐지는", "조작법/^좌우이동 : 4,6 키/b기본콤보"] {
+            assert!(looks_like_text(good), "{good}");
+        }
+        for bad in ["혜륜A릭", "딕뇌$", "`굿o굿?", "빛뇜?릭"] {
+            assert!(!looks_like_text(bad), "{bad}");
+        }
+        let dir = std::env::temp_dir().join(format!("wipi_idx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(cache_dir(&dir)).unwrap();
+        fs::write(index_path(&dir), "게임 시작\n딕뇌$\nOK\n").unwrap();
+        assert_eq!(indexed_sentences(&dir), vec!["게임 시작".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

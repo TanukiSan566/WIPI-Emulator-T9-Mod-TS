@@ -189,6 +189,7 @@ class MainActivity : ComponentActivity() {
         var pretrProgress by remember { mutableStateOf(0f) }
         var pretrText by remember { mutableStateOf("") }
         var pretrNever by remember { mutableStateOf(false) }
+        var pretrFull by remember { mutableStateOf(false) } // 长按菜单里的“翻译全文”：先把游戏里的全部文字翻完再玩
         val pretrScope = rememberCoroutineScope()
 
         fun launchGame(entry: GameEntry) {
@@ -231,6 +232,13 @@ class MainActivity : ComponentActivity() {
             pretrProgress = 0f
             val dir = entry.dataDir.absolutePath
             pretrScope.launch {
+                if (pretrFull) {
+                    // 先把游戏包里能读到的全部韩文列成清单（和原文一起翻），再翻
+                    pretrText = tr("正在读取游戏里的全部文字…", "Reading all text in the game…")
+                    withContext(Dispatchers.IO) {
+                        WipiNative.nativeExportNumbered(dir, entry.gameFile.absolutePath, File(cacheDir, "full_export.txt").absolutePath)
+                    }
+                }
                 val poll = launch {
                     while (isActive) {
                         val pr = WipiNative.nativeTranslateProgress()
@@ -260,11 +268,23 @@ class MainActivity : ComponentActivity() {
                 poll.cancel()
                 pretrRunning = false
                 pretr = null
+                pretrFull = false
                 if (r.startsWith("error:")) {
                     Toast.makeText(this@MainActivity, tr("预翻译失败，直接开始游戏：${r.removePrefix("error:")}", "Pre-translation failed, starting anyway: ${r.removePrefix("error:")}"), Toast.LENGTH_LONG).show()
                 }
                 launchGame(entry)
             }
+        }
+
+        /** 长按菜单“翻译全文”：用当前设置的翻译方式（在线 / 本机离线 / 本地模型 / AI）把全部文字翻完，再启动游戏 */
+        fun translateFull(entry: GameEntry) {
+            if (pretrRunning) return
+            pretrFull = true
+            pretrNever = false
+            pretrStats = longArrayOf(0, 0)
+            pretrText = ""
+            pretr = entry
+            runPretranslate(entry, 100)
         }
 
         emulatorActive = screen == Screen.Emulator
@@ -293,8 +313,9 @@ class MainActivity : ComponentActivity() {
                         games = library.list()
                     },
                     onSettings = { showSettings = true },
-                    keysEnabled = !showSettings && !askStorage,
+                    keysEnabled = !showSettings && !askStorage && pretr == null,
                     onRefresh = { games = library.list() },
+                    onTranslateFull = { entry -> translateFull(entry) },
                 )
 
                 Screen.Emulator -> EmulatorScreen(
@@ -332,14 +353,17 @@ class MainActivity : ComponentActivity() {
                 val untranslated = pretrStats[0] - pretrStats[1]
                 AlertDialog(
                     onDismissRequest = { if (!pretrRunning) pretr = null },
-                    title = { Text(tr("先预翻译再开始？", "Pre-translate first?")) },
+                    title = { Text(if (pretrFull) tr("翻译全文", "Translate all text") else tr("先预翻译再开始？", "Pre-translate first?")) },
                     text = {
                         Column {
-                            Text(tr(
+                            if (pretrFull) Text(tr(
+                                "正在用当前设置的翻译方式翻译这个游戏里的全部文字，翻完会自动开始游戏。已有译文的句子会跳过。想停就点下面的按钮，已翻好的会保留。",
+                                "Translating all text in this game with the current engine; the game starts when done. Already translated lines are skipped.",
+                            )) else Text(tr(
                                 "这个游戏已记录 ${pretrStats[0]} 句原文，还有 $untranslated 句没翻译。游戏里第一次遇到的句子要现翻，会有点卡；先翻一部分，开头会更流畅。按句子在游戏里出现的顺序翻，先翻开头的内容。",
                                 "$untranslated of ${pretrStats[0]} recorded lines are not translated yet. Translating some first avoids stutter at the start.",
                             ))
-                            if (pretrRunning) {
+                            if (pretrRunning || pretrFull) {
                                 androidx.compose.material3.LinearProgressIndicator(progress = { pretrProgress }, modifier = Modifier.fillMaxWidth().padding(top = 12.dp))
                                 Text(pretrText, modifier = Modifier.padding(top = 4.dp))
                             } else {
@@ -356,7 +380,7 @@ class MainActivity : ComponentActivity() {
                     confirmButton = {
                         Column(horizontalAlignment = Alignment.End) {
                             if (pretrRunning) {
-                                TextButton(onClick = { WipiNative.nativeTranslateCancel() }) { Text(tr("现在就开始游戏", "Start now")) }
+                                TextButton(onClick = { WipiNative.nativeTranslateCancel() }) { Text(if (pretrFull) tr("停止翻译并开始游戏", "Stop and start the game") else tr("现在就开始游戏", "Start now")) }
                             } else {
                                 TextButton(onClick = { runPretranslate(entry, 100) }) { Text(tr("全部翻译完再开始（推荐）", "Translate all, then start (recommended)")) }
                                 TextButton(onClick = { runPretranslate(entry, 20) }) { Text(tr("翻译约 20% 后开始", "Translate ~20%, then start")) }
@@ -493,6 +517,11 @@ class MainActivity : ComponentActivity() {
         val capture = KeyCapture.listener
         if (capture != null && ButtonMap.assignable(event.keyCode)) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) capture(event.keyCode)
+            return true
+        }
+        // 长按确认键弹出菜单后，这次按键剩下的事件吞掉（松手不能点中菜单项、也不能启动游戏）
+        if (!emulatorActive && LibraryKeys.swallowCenterUntilUp && LibraryKeys.isCenter(event.keyCode)) {
+            if (event.action == KeyEvent.ACTION_UP) LibraryKeys.swallowCenterUntilUp = false
             return true
         }
         if (!emulatorActive && LibraryKeys.listener?.invoke(event) == true) return true
@@ -795,6 +824,7 @@ class MainActivity : ComponentActivity() {
         onSettings: () -> Unit,
         keysEnabled: Boolean,
         onRefresh: () -> Unit,
+        onTranslateFull: (GameEntry) -> Unit = {},
     ) {
         var busy by remember { mutableStateOf<String?>(null) }
         val scope = rememberCoroutineScope()
@@ -952,6 +982,13 @@ class MainActivity : ComponentActivity() {
                                         }
                                         HorizontalDivider()
                                     }
+                                    DropdownMenuItem(
+                                        text = { Text(tr("翻译全文（翻完再玩）", "Translate all text, then play")) },
+                                        onClick = {
+                                            menuTarget = null
+                                            onTranslateFull(game)
+                                        },
+                                    )
                                     DropdownMenuItem(
                                         text = { Text(tr("导出原文", "Export source text")) },
                                         onClick = {
