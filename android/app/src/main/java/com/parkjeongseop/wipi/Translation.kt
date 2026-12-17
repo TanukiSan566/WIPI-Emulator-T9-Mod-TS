@@ -86,7 +86,7 @@ val MACHINE_ENGINES = listOf("google", "microsoft", "deepl_free", "deepl", "baid
 
 fun engineLabel(e: String): String = when (e) {
     "google" -> tr("谷歌翻译（免 Key，默认）", "Google (no key, default)")
-    "microsoft" -> tr("微软翻译（免 Key）", "Microsoft (no key)")
+    "microsoft" -> tr("微软翻译（免 Key，目前常报 404）", "Microsoft (no key, currently 404)")
     "deepl_free" -> tr("DeepL 网页版（免 Key，易被限流）", "DeepL web (no key, rate-limited)")
     "deepl" -> tr("DeepL 官方 API（需 Key）", "DeepL API (key)")
     "baidu" -> tr("百度翻译（需 AppID + 密钥）", "Baidu (appid + key)")
@@ -103,6 +103,16 @@ fun providerLabel(p: String): String = when (p) {
 
 /** 번역 설정 저장소 (Settings와 같은 SharedPreferences). 값은 Rust `wipi_translate::Config` JSON으로 넘어간다. */
 class TranslationPrefs(private val prefs: SharedPreferences) {
+    init {
+        // 微软免 Key 接口现在会返回 404、DeepL 容易被限速：旧的默认值（微软）迁移成谷歌，只做一次
+        if (!prefs.getBoolean("tr_engineV2", false)) {
+            prefs.edit {
+                putBoolean("tr_engineV2", true)
+                val old = prefs.getString("tr_engine", null)
+                if (old == null || old == "microsoft" || old == "deepl_free") putString("tr_engine", "google")
+            }
+        }
+    }
     private fun str(key: String, def: String = "") = prefs.getString("tr_$key", def) ?: def
     private fun put(key: String, v: String) = prefs.edit { putString("tr_$key", v) }
     private fun flag(key: String, def: Boolean) = prefs.getBoolean("tr_$key", def)
@@ -114,13 +124,13 @@ class TranslationPrefs(private val prefs: SharedPreferences) {
     /** "machine" | "ai" */
     var translator by mutableStateOf0(str("translator", "machine")) { put("translator", it) }
     var fallback by mutableStateOf0(flag("fallback", true)) { putFlag("fallback", it) }
-    var waitOnMiss by mutableStateOf0(flag("waitOnMiss", true)) { putFlag("waitOnMiss", it) }
+    var waitOnMiss by mutableStateOf0(flag("waitOnMiss", false)) { putFlag("waitOnMiss", it) }
     var recordSource by mutableStateOf0(flag("recordSource", true)) { putFlag("recordSource", it) }
     /** 开始游戏前询问是否先预翻译已记录的原文 */
     var askPretranslate by mutableStateOf0(flag("askPretranslate", true)) { putFlag("askPretranslate", it) }
 
     // 기계 번역
-    var engine by mutableStateOf0(str("engine", if (Locale.getDefault().country == "CN") "microsoft" else "google")) { put("engine", it) }
+    var engine by mutableStateOf0(str("engine", "google")) { put("engine", it) }
     var deeplKey by mutableStateOf0(str("deeplKey")) { put("deeplKey", it) }
     var baiduAppid by mutableStateOf0(str("baiduAppid")) { put("baiduAppid", it) }
     var baiduKey by mutableStateOf0(str("baiduKey")) { put("baiduKey", it) }
@@ -227,7 +237,7 @@ private fun TranslationHome(p: TranslationPrefs, onBack: () -> Unit, go: (TrPage
             NavItem(tr("机器翻译设置", "Machine translation"), engineLabel(p.engine)) { go(TrPage.Machine) }
             NavItem(tr("AI 翻译设置", "AI translation"), providerLabel(p.aiProvider)) { go(TrPage.Ai) }
             SwitchItem(tr("失败时自动改用免 Key 机器翻译", "Fall back to keyless machine translation"), tr("主翻译失败（没网、Key 错误、被限流）时自动换谷歌/微软。", "On failure switch to Google/Microsoft."), p.fallback) { p.fallback = it }
-            SwitchItem(tr("先等译文再显示", "Wait for translation"), tr("新句子最多等约 1 秒，避免闪一下原文。", "Wait up to ~1s on first sight to avoid flashing the original."), p.waitOnMiss) { p.waitOnMiss = it }
+            SwitchItem(tr("先等译文再显示（可能卡顿）", "Wait for translation (may stutter)"), tr("打开后新句子最多让游戏停顿约 1 秒等译文；默认关闭：译文没到时先留空，到了立刻换上，游戏不卡。", "Pauses the game up to ~1s per new line. Off by default: text stays blank until the translation arrives."), p.waitOnMiss) { p.waitOnMiss = it }
 
             CategoryHeader(tr("游戏原文", "Game source text"))
             SwitchItem(tr("开始游戏前询问预翻译", "Ask to pre-translate before playing"), tr("还有未翻译的原文时，开始游戏前问你要不要先翻一部分（约 20% 或全部），避免进游戏后卡顿。", "Offer to pre-translate recorded text before starting a game."), p.askPretranslate) { p.askPretranslate = it }

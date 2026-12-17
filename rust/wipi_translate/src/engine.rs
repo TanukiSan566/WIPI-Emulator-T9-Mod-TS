@@ -158,7 +158,7 @@ impl Microsoft {
         {
             return Ok(t.clone());
         }
-        let t = self.agent.get("https://edge.microsoft.com/translate/auth").call().map_err(http_err)?.into_string()?;
+        let t = self.agent.get("https://edge.microsoft.com/translate/auth").call().map_err(|e| anyhow!("microsoft auth: {}", http_err(e)))?.into_string()?;
         let t = t.trim().to_string();
         if t.is_empty() {
             bail!("microsoft: empty token");
@@ -204,7 +204,7 @@ impl Engine for Microsoft {
             .map_err(|e| {
                 // 토큰이 만료됐을 수 있으니 다음 호출에서 새로 받는다
                 *self.token.lock().unwrap() = None;
-                http_err(e)
+                anyhow!("microsoft translate: {}", http_err(e))
             })?
             .into_string()?;
         Self::parse(&body, texts.len())

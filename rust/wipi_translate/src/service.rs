@@ -21,7 +21,7 @@ const WORKERS: usize = 3;
 const BATCH_ITEMS: usize = 8;
 const BATCH_CHARS: usize = 1200;
 const FAIL_BACKOFF: Duration = Duration::from_secs(30);
-const ENGINE_COOLDOWN: Duration = Duration::from_secs(300);
+const ENGINE_COOLDOWN: Duration = Duration::from_secs(60);
 const BREAKER_THRESHOLD: u32 = 3;
 
 struct Slot {
@@ -52,6 +52,8 @@ pub struct Service {
 fn min_interval(engine: &str) -> Duration {
     match engine {
         "baidu" => Duration::from_millis(1100),
+        // 谷歌免 Key 接口请求太密会 429：两次请求之间至少隔一点时间
+        "google" => Duration::from_millis(350),
         "deepl_free" => Duration::from_millis(800),
         _ => Duration::ZERO,
     }
@@ -63,7 +65,8 @@ impl Service {
         // AI 번역과 기계 번역은 별개 기능: 선택한 쪽이 주 엔진, 실패 시에만 키 없는 기계 번역으로 넘어간다
         let mut names = vec![if cfg.use_ai() { "ai" } else { cfg.engine.as_str() }];
         if cfg.fallback {
-            for n in ["google", "microsoft", "deepl_free"] {
+            // DeepL 非官方接口不放进自动备用：它会把“请更新版本”之类的提示当成译文返回
+            for n in ["google", "microsoft"] {
                 if !names.contains(&n) {
                     names.push(n);
                 }
@@ -121,6 +124,11 @@ impl Service {
                 std::thread::sleep(wait);
             }
             match engine.translate(texts, &self.cfg.target) {
+                Ok(out) if out.len() == texts.len() && out.iter().zip(texts).any(|(t, o)| crate::cache::is_junk(o, t)) => {
+                    tracing::warn!("translate engine {} returned an error page/notice instead of a translation", engine.name());
+                    self.engine_down.lock().unwrap().insert(engine.name(), Instant::now());
+                    last_err = Some(anyhow::anyhow!("{}: junk result", engine.name()));
+                }
                 Ok(out) if out.len() == texts.len() => {
                     self.engine_down.lock().unwrap().remove(engine.name());
                     return Ok(out.into_iter().zip(texts).map(|(t, original)| if t.trim().is_empty() { original.clone() } else { t }).collect());
@@ -292,7 +300,7 @@ pub mod tests {
 
     #[test]
     fn miss_waits_then_hits_cache() {
-        let (svc, calls, dir) = service("wait", false, 30, Config::default());
+        let (svc, calls, dir) = service("wait", false, 30, Config { wait_on_miss: true, ..Config::default() });
         assert_eq!(svc.request("게임").as_deref(), Some("译:게임"));
         assert_eq!(svc.request("게임").as_deref(), Some("译:게임"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -302,7 +310,7 @@ pub mod tests {
 
     #[test]
     fn timeout_returns_none_but_result_arrives_later() {
-        let cfg = Config { wait_ms: 20, ..Config::default() };
+        let cfg = Config { wait_ms: 20, wait_on_miss: true, ..Config::default() };
         let (svc, _calls, dir) = service("timeout", false, 200, cfg);
         assert_eq!(svc.request("느림"), None);
         std::thread::sleep(Duration::from_millis(400));
@@ -313,7 +321,7 @@ pub mod tests {
 
     #[test]
     fn failing_engine_returns_none_and_is_not_retried_immediately() {
-        let (svc, calls, dir) = service("fail", true, 0, Config::default());
+        let (svc, calls, dir) = service("fail", true, 0, Config { wait_on_miss: true, ..Config::default() });
         assert_eq!(svc.request("실패"), None);
         assert_eq!(svc.request("실패"), None);
         assert_eq!(calls.load(Ordering::SeqCst), 1);

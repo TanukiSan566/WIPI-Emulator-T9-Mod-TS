@@ -53,7 +53,7 @@ impl Default for Config {
             translator: "machine".into(),
             engine: "google".into(),
             fallback: true,
-            wait_on_miss: true,
+            wait_on_miss: false,
             wait_ms: 1200,
             translate_latin: false,
             baidu_appid: String::new(),
@@ -113,7 +113,7 @@ mod tests {
         assert_eq!(c.target, "ru");
         assert_eq!(c.engine, "baidu");
         assert_eq!(c.wait_ms, 500);
-        assert!(c.enabled && c.fallback && c.wait_on_miss);
+        assert!(c.enabled && c.fallback && !c.wait_on_miss);
         assert!(!c.use_ai());
     }
 

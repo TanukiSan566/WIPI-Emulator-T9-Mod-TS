@@ -23,6 +23,16 @@ pub struct Cache {
     file: Mutex<Option<File>>,
 }
 
+/// 译文其实是引擎的错误提示/网页（比如 DeepL 非官方接口的“请更新版本”），不能当译文用
+pub fn is_junk(original: &str, translated: &str) -> bool {
+    let t = translated.to_lowercase();
+    let o = original.to_lowercase();
+    (t.contains("deepl") && !o.contains("deepl"))
+        || t.contains("<html")
+        || t.contains("<!doctype")
+        || (t.contains("older version of") && t.contains("continue using"))
+}
+
 pub fn cache_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("translate")
 }
@@ -36,7 +46,12 @@ impl Cache {
         if let Ok(file) = File::open(&path) {
             for line in BufReader::new(file).lines().map_while(Result::ok) {
                 if let Ok(Line { o, t }) = serde_json::from_str::<Line>(&line) {
-                    map.insert(o, t);
+                    // 以前被污染的缓存（错误提示当成了译文）读入时直接丢掉，之后重新翻译
+                    if is_junk(&o, &t) {
+                        map.remove(&o);
+                    } else {
+                        map.insert(o, t);
+                    }
                 }
             }
         }
@@ -64,6 +79,9 @@ impl Cache {
     }
 
     pub fn put(&self, original: &str, translated: &str) {
+        if is_junk(original, translated) {
+            return;
+        }
         {
             let mut map = self.map.lock().unwrap();
             if map.get(original).map(String::as_str) == Some(translated) {
@@ -115,6 +133,19 @@ mod tests {
         let p = std::env::temp_dir().join(format!("wipi_tr_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         p
+    }
+
+    #[test]
+    fn junk_translations_are_rejected_and_dropped() {
+        assert!(is_junk("게임 시작", "You're using an older version of DeepL. To continue using it"));
+        assert!(!is_junk("게임 시작", "开始游戏"));
+        let dir = tmp("junk");
+        {
+            let c = Cache::open(&dir, "zh-CN");
+            c.put("a", "DeepL says no");
+            assert!(c.get("a").is_none());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
