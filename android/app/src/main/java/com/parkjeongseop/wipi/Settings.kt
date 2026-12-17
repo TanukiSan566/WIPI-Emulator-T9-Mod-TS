@@ -436,18 +436,17 @@ private fun SettingsPage(
             )
 
             CategoryHeader(stringResource(R.string.settings_keypad_header))
-            ListItem(
-                headlineContent = { Text(tr("显示虚拟按键", "Show on-screen keypad")) },
-                supportingContent = { Text(tr("关闭时游戏画面按比例放到最大", "When off, the game is scaled as large as fits")) },
-                trailingContent = { Switch(checked = settings.showKeypad, onCheckedChange = { settings.showKeypad = it }) },
-            )
-            ChoiceItem(
+            // “隐藏”是默认项：不显示虚拟按键，游戏画面放到最大
+            ChoiceItem<KeypadLayout?>(
                 title = stringResource(R.string.settings_keypad_layout),
                 description = stringResource(R.string.settings_keypad_layout_footer),
-                options = KeypadLayout.entries,
-                selected = settings.keypadLayout,
-                label = { stringResource(it.labelRes) },
-                onSelect = { settings.keypadLayout = it },
+                options = listOf<KeypadLayout?>(null) + KeypadLayout.entries,
+                selected = if (settings.showKeypad) settings.keypadLayout else null,
+                label = { option -> if (option == null) tr("隐藏", "Hidden") else stringResource(option.labelRes) },
+                onSelect = { option ->
+                    if (option != null) settings.keypadLayout = option
+                    settings.showKeypad = option != null
+                },
             )
             ChoiceItem(
                 title = stringResource(R.string.settings_screen_scale),
