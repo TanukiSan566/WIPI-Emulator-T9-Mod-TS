@@ -37,7 +37,7 @@ object ButtonMap {
     /** 지정할 수 있는 휴대폰 키 (화면 순서) */
     val phoneKeys = listOf(
         "UP", "DOWN", "LEFT", "RIGHT", "OK", "CLR", "SOFT_L", "SOFT_R", "CALL", "HANGUP",
-        "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#",
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#", "PAUSE",
     )
 
     /** 기본 배치: 키보드는 wie_cli 배치, 게임패드는 iOS GCController 매핑과 같다 */
@@ -80,6 +80,7 @@ object ButtonMap {
         KeyEvent.KEYCODE_SHIFT_RIGHT to "SOFT_R",
         KeyEvent.KEYCODE_F1 to "CALL",
         KeyEvent.KEYCODE_F2 to "HANGUP",
+        KeyEvent.KEYCODE_F3 to "PAUSE",
         KeyEvent.KEYCODE_BUTTON_A to "OK",
         KeyEvent.KEYCODE_BUTTON_B to "CLR",
         KeyEvent.KEYCODE_BUTTON_X to "*",
@@ -98,7 +99,10 @@ object ButtonMap {
     fun decode(text: String?): Map<Int, String> = text?.split(';')?.mapNotNull { entry ->
         val (code, key) = entry.split('=', limit = 2).takeIf { it.size == 2 } ?: return@mapNotNull null
         code.toIntOrNull()?.takeIf { key in phoneKeys }?.let { it to key }
-    }?.toMap() ?: defaults
+    }?.toMap()?.let { m ->
+        // 旧版本保存的映射没有暂停键：F3 空着就补上
+        if ("PAUSE" !in m.values && KeyEvent.KEYCODE_F3 !in m) m + (KeyEvent.KEYCODE_F3 to "PAUSE") else m
+    } ?: defaults
 
     fun encode(map: Map<Int, String>): String = map.entries.joinToString(";") { "${it.key}=${it.value}" }
 
@@ -119,6 +123,7 @@ fun phoneKeyLabel(key: String): String = when (key) {
     "RIGHT" -> "▶"
     "SOFT_L" -> stringResource(R.string.phone_key_soft_left)
     "SOFT_R" -> stringResource(R.string.phone_key_soft_right)
+    "PAUSE" -> tr("暂停（不发给游戏）", "Pause (not sent to game)")
     "CALL" -> stringResource(R.string.phone_key_call)
     "HANGUP" -> stringResource(R.string.phone_key_hangup)
     else -> key

@@ -1,4 +1,4 @@
-// 5 列游戏列表：排序（日期/ABC/大小）、实体方向键、A-Z 触摸定位、文件夹批量导入
+// Doja 风格分页游戏列表（每页 5 行）：排序（日期/ABC/大小）、实体方向键、A-Z 触摸定位、文件夹批量导入
 package com.parkjeongseop.wipi
 
 import android.content.Context
@@ -11,15 +11,17 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -31,7 +33,7 @@ object LibraryKeys {
     var listener: ((KeyEvent) -> Boolean)? = null
 }
 
-private const val COLS = 5
+private const val PAGE_SIZE = 5
 private val LETTERS = ('A'..'Z').toList() + '#'
 
 private val pinyin: Transliterator? by lazy {
@@ -54,6 +56,14 @@ private fun sortKey(name: String): Pair<Char, String> {
     return (if (initial in 'A'..'Z') initial else '#') to s.lowercase()
 }
 
+private fun formatSize(bytes: Long): String =
+    if (bytes >= 1024 * 1024) String.format("%.1f MB", bytes / 1048576.0) else "${(bytes + 1023) / 1024} KB"
+
+/**
+ * Doja 风格的分页列表：每页 5 行（编号 + 图标 + 名称 + 大小），选中项高亮边框，
+ * 右侧字母条（ABC 排序时可触摸滑动定位），底部 “< 第 x/y 页 共 n 个 >” 翻页栏。
+ * 实体键：上下逐个移动（长按加速），左右整页翻（长按连续翻），确认键启动，菜单键打开菜单。
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GameGrid(games: List<GameEntry>, keysEnabled: Boolean, onPlay: (GameEntry) -> Unit, onMenu: (GameEntry) -> Unit, menu: @Composable (GameEntry) -> Unit) {
@@ -67,35 +77,28 @@ fun GameGrid(games: List<GameEntry>, keysEnabled: Boolean, onPlay: (GameEntry) -
         }
     }
     var selected by remember(sort) { mutableIntStateOf(0) }
-    val state = rememberLazyGridState()
     val index = selected.coerceIn(0, (sorted.size - 1).coerceAtLeast(0))
+    val pageCount = ((sorted.size + PAGE_SIZE - 1) / PAGE_SIZE).coerceAtLeast(1)
+    val page = index / PAGE_SIZE
+    val currentLetter = sorted.getOrNull(index)?.let { sortKey(it.name).first }
 
-    // 选中项移出屏幕时跟着滚动
-    LaunchedEffect(index, sorted) {
-        val visible = state.layoutInfo.visibleItemsInfo
-        val end = state.layoutInfo.viewportEndOffset
-        val shown = visible.any { it.index == index && it.offset.y >= 0 && it.offset.y + it.size.height <= end }
-        if (!shown) {
-            val below = visible.isNotEmpty() && index > visible.first().index
-            val rows = (visible.size / COLS - 1).coerceAtLeast(0)
-            state.scrollToItem((if (below) index - rows * COLS else index).coerceAtLeast(0))
-        }
+    fun movePage(delta: Int) {
+        selected = (index + delta * PAGE_SIZE).coerceIn(0, sorted.lastIndex.coerceAtLeast(0))
     }
 
     DisposableEffect(keysEnabled, sorted) {
         val handler: (KeyEvent) -> Boolean = { e ->
             val down = e.action == KeyEvent.ACTION_DOWN
             val current = selected.coerceIn(0, sorted.lastIndex)
-            val page = (state.layoutInfo.visibleItemsInfo.size / COLS).coerceAtLeast(1) * COLS
-            // 长按上下逐渐加速；左右短按移动一格，长按翻页
-            val speed = 1 + (e.repeatCount / 8).coerceAtMost(3)
+            // 长按上下逐渐加速（最多 10 倍）；左右短按翻一页，长按加速连翻
+            val speed = 1 + (e.repeatCount / 6).coerceAtMost(9)
             val delta = when (e.keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP -> -COLS * speed
-                KeyEvent.KEYCODE_DPAD_DOWN -> COLS * speed
-                KeyEvent.KEYCODE_DPAD_LEFT -> if (e.repeatCount > 0) -page else -1
-                KeyEvent.KEYCODE_DPAD_RIGHT -> if (e.repeatCount > 0) page else 1
-                KeyEvent.KEYCODE_PAGE_UP -> -page
-                KeyEvent.KEYCODE_PAGE_DOWN -> page
+                KeyEvent.KEYCODE_DPAD_UP -> -speed
+                KeyEvent.KEYCODE_DPAD_DOWN -> speed
+                KeyEvent.KEYCODE_DPAD_LEFT -> -PAGE_SIZE * (1 + (e.repeatCount / 6).coerceAtMost(5))
+                KeyEvent.KEYCODE_DPAD_RIGHT -> PAGE_SIZE * (1 + (e.repeatCount / 6).coerceAtMost(5))
+                KeyEvent.KEYCODE_PAGE_UP -> -PAGE_SIZE
+                KeyEvent.KEYCODE_PAGE_DOWN -> PAGE_SIZE
                 else -> null
             }
             when {
@@ -118,6 +121,7 @@ fun GameGrid(games: List<GameEntry>, keysEnabled: Boolean, onPlay: (GameEntry) -
         onDispose { LibraryKeys.listener = null }
     }
 
+    val accent = MaterialTheme.colorScheme.primary
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
             listOf("date" to tr("日期", "Date"), "abc" to "ABC", "size" to tr("大小", "Size")).forEach { (id, label) ->
@@ -127,43 +131,74 @@ fun GameGrid(games: List<GameEntry>, keysEnabled: Boolean, onPlay: (GameEntry) -
                 }) { Text(if (sort == id) "● $label" else label) }
             }
         }
-        Row(Modifier.fillMaxSize()) {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(COLS),
-                state = state,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.weight(1f).fillMaxHeight().padding(horizontal = 3.dp),
+        Row(Modifier.weight(1f).fillMaxWidth()) {
+            // 当前页的 5 行
+            Column(
+                Modifier.weight(1f).fillMaxHeight().padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                itemsIndexed(sorted, key = { _, g -> g.id }) { i, game ->
-                    Box {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
+                for (slot in 0 until PAGE_SIZE) {
+                    val i = page * PAGE_SIZE + slot
+                    val game = sorted.getOrNull(i)
+                    if (game == null) {
+                        Spacer(Modifier.weight(1f))
+                        continue
+                    }
+                    val isSelected = i == index
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
-                                .background(if (i == index) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)
+                                .border(
+                                    if (isSelected) 3.dp else 1.dp,
+                                    if (isSelected) accent else MaterialTheme.colorScheme.outline,
+                                    RoundedCornerShape(14.dp),
+                                )
                                 .combinedClickable(onClick = { selected = i; onPlay(game) }, onLongClick = { selected = i; onMenu(game) })
-                                .padding(2.dp),
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
                         ) {
-                            Box(Modifier.fillMaxWidth().aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceVariant), Alignment.Center) {
+                            Text(
+                                "${i + 1}.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.width(34.dp),
+                                maxLines = 1,
+                            )
+                            Box(
+                                Modifier.fillMaxHeight().aspectRatio(1f).padding(vertical = 2.dp)
+                                    .clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
+                                Alignment.Center,
+                            ) {
                                 game.cover?.let {
                                     Image(it.asImageBitmap(), null, Modifier.fillMaxSize().padding(3.dp), filterQuality = FilterQuality.None)
                                 } ?: Text(sortKey(game.name).first.toString())
                             }
-                            Text(game.name, fontSize = 9.sp, lineHeight = 11.sp, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                            Text(
+                                game.name,
+                                fontSize = 14.sp,
+                                lineHeight = 17.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                            )
+                            Text(formatSize(game.gameFile.length()), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                         }
                         menu(game)
                     }
                 }
             }
             if (sort == "abc") {
-                // 按住上下滑动即可定位到字母
+                // 右侧字母条：当前字母放大高亮；按住上下滑动即可定位
                 Column(
-                    Modifier.width(20.dp).fillMaxHeight().pointerInput(sorted) {
+                    Modifier.width(26.dp).fillMaxHeight().pointerInput(sorted) {
                         fun jump(y: Float) {
                             val letter = (y / size.height * LETTERS.size).toInt().coerceIn(0, LETTERS.lastIndex)
                             val target = sorted.indexOfFirst { LETTERS.indexOf(sortKey(it.name).first) >= letter }
                             selected = if (target < 0) sorted.lastIndex else target
-                            state.requestScrollToItem(selected)
                         }
                         awaitEachGesture {
                             jump(awaitFirstDown().position.y)
@@ -177,10 +212,33 @@ fun GameGrid(games: List<GameEntry>, keysEnabled: Boolean, onPlay: (GameEntry) -
                     },
                 ) {
                     LETTERS.forEach {
-                        Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) { Text(it.toString(), fontSize = 8.sp, lineHeight = 9.sp) }
+                        val on = it == currentLetter
+                        Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
+                            Text(
+                                it.toString(),
+                                fontSize = if (on) 15.sp else 9.sp,
+                                lineHeight = if (on) 16.sp else 10.sp,
+                                fontWeight = if (on) FontWeight.ExtraBold else FontWeight.Normal,
+                                color = if (on) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
+        }
+        // 底部翻页栏：< 第 x/y 页 共 n 个 >
+        Row(
+            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = { movePage(-1) }, enabled = page > 0) { Text("◀", fontSize = 18.sp, color = accent) }
+            Text(
+                tr("第${page + 1}/${pageCount}页 共${sorted.size}个", "Page ${page + 1}/$pageCount · ${sorted.size} games"),
+                modifier = Modifier.weight(1f),
+                textAlign = TextAlign.Center,
+                fontSize = 14.sp,
+            )
+            TextButton(onClick = { movePage(1) }, enabled = page < pageCount - 1) { Text("▶", fontSize = 18.sp, color = accent) }
         }
     }
 }

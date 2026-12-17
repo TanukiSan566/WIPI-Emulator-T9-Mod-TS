@@ -100,6 +100,12 @@ const val SOUNDFONT_NAME = "GeneralUser-GS.sf2"
 
 private enum class Screen { Library, Emulator }
 
+/** 实体按键触发的暂停开关（由 EmulatorScreen 注册） */
+object EmulatorHooks {
+    var togglePause: (() -> Unit)? = null
+    var paused = false
+}
+
 class MainActivity : ComponentActivity() {
     private lateinit var library: GameLibrary
     private lateinit var settings: Settings
@@ -360,12 +366,29 @@ class MainActivity : ComponentActivity() {
             return true
         }
         if (!emulatorActive && LibraryKeys.listener?.invoke(event) == true) return true
+        if (emulatorActive && !EmulatorHooks.paused) {
+            // 返回键 → 游戏的 CLR（不再触发暂停；手势返回和暂停按钮仍可暂停）
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_DOWN) { if (event.repeatCount == 0) pressSource(event.keyCode, "CLR") }
+                else releaseSource(event.keyCode)
+                return true
+            }
+            // 已映射的按键（含中间键、右键）直接交给游戏，不经过界面焦点，避免点到暂停按钮
+            if (settings.buttonMap.containsKey(event.keyCode)) {
+                if (event.action == KeyEvent.ACTION_DOWN) onKeyDown(event.keyCode, event) else onKeyUp(event.keyCode, event)
+                return true
+            }
+        }
         return super.dispatchKeyEvent(event)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (!emulatorActive) return super.onKeyDown(keyCode, event)
         val key = settings.buttonMap[keyCode] ?: return super.onKeyDown(keyCode, event)
+        if (key == "PAUSE") {
+            if (event.repeatCount == 0) EmulatorHooks.togglePause?.invoke()
+            return true
+        }
         pressSource(keyCode, key)
         return true
     }
@@ -417,6 +440,16 @@ class MainActivity : ComponentActivity() {
                 paused = true
                 WipiNative.nativeSetPaused(true)
             }
+        }
+
+        // 实体“暂停”键（默认 F3）
+        androidx.compose.runtime.SideEffect { EmulatorHooks.paused = paused }
+        DisposableEffect(Unit) {
+            EmulatorHooks.togglePause = {
+                paused = !paused
+                WipiNative.nativeSetPaused(paused)
+            }
+            onDispose { EmulatorHooks.togglePause = null; EmulatorHooks.paused = false }
         }
 
         // 게임 중 화면 자동꺼짐 방지
