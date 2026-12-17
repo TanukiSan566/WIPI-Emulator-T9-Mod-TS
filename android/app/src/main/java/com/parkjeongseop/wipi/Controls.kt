@@ -42,6 +42,11 @@ object ButtonMap {
 
     /** 기본 배치: 키보드는 wie_cli 배치, 게임패드는 iOS GCController 매핑과 같다 */
     val defaults: Map<Int, String> = mapOf(
+        KeyEvent.KEYCODE_SOFT_LEFT to "SOFT_L",
+        KeyEvent.KEYCODE_SOFT_RIGHT to "SOFT_R",
+        KeyEvent.KEYCODE_MENU to "SOFT_L",
+        KeyEvent.KEYCODE_CALL to "CALL",
+        KeyEvent.KEYCODE_ENDCALL to "HANGUP",
         KeyEvent.KEYCODE_DPAD_UP to "UP",
         KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
         KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",

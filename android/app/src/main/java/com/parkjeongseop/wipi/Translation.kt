@@ -109,7 +109,7 @@ class TranslationPrefs(private val prefs: SharedPreferences) {
     private fun putFlag(key: String, v: Boolean) = prefs.edit { putBoolean("tr_$key", v) }
 
     // 공통
-    var enabled by mutableStateOf0(flag("enabled", false)) { putFlag("enabled", it) }
+    var enabled by mutableStateOf0(flag("enabled", true)) { putFlag("enabled", it) }
     var target by mutableStateOf0(str("target", defaultTargetLanguage())) { put("target", it) }
     /** "machine" | "ai" */
     var translator by mutableStateOf0(str("translator", "machine")) { put("translator", it) }
@@ -118,7 +118,7 @@ class TranslationPrefs(private val prefs: SharedPreferences) {
     var recordSource by mutableStateOf0(flag("recordSource", true)) { putFlag("recordSource", it) }
 
     // 기계 번역
-    var engine by mutableStateOf0(str("engine", "google")) { put("engine", it) }
+    var engine by mutableStateOf0(str("engine", if (Locale.getDefault().country == "CN") "microsoft" else "google")) { put("engine", it) }
     var deeplKey by mutableStateOf0(str("deeplKey")) { put("deeplKey", it) }
     var baiduAppid by mutableStateOf0(str("baiduAppid")) { put("baiduAppid", it) }
     var baiduKey by mutableStateOf0(str("baiduKey")) { put("baiduKey", it) }

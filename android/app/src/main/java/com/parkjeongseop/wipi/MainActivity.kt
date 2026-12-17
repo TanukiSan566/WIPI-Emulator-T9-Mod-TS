@@ -1,6 +1,14 @@
 package com.parkjeongseop.wipi
 
 import android.graphics.Bitmap
+import android.widget.Toast
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import android.net.Uri
 import android.os.Bundle
 import android.view.InputDevice
@@ -198,6 +206,8 @@ class MainActivity : ComponentActivity() {
                         games = library.list()
                     },
                     onSettings = { showSettings = true },
+                    keysEnabled = !showSettings && !askStorage,
+                    onRefresh = { games = library.list() },
                 )
 
                 Screen.Emulator -> EmulatorScreen(
@@ -349,6 +359,7 @@ class MainActivity : ComponentActivity() {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) capture(event.keyCode)
             return true
         }
+        if (!emulatorActive && LibraryKeys.listener?.invoke(event) == true) return true
         return super.dispatchKeyEvent(event)
     }
 
@@ -469,6 +480,13 @@ class MainActivity : ComponentActivity() {
 
         // targetSdk 35+는 edge-to-edge가 강제라, 시스템 바 영역을 비워 두지 않으면 게임 화면 윗줄이
         // 상태바 밑으로, 키패드 아랫줄이 제스처 바 밑으로 들어간다.
+        val hideBars = !settings.showKeypad
+        DisposableEffect(hideBars) {
+            val bars = WindowCompat.getInsetsController(window, window.decorView)
+            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (hideBars) bars.hide(WindowInsetsCompat.Type.systemBars())
+            onDispose { bars.show(WindowInsetsCompat.Type.systemBars()) }
+        }
         Box(modifier = Modifier.fillMaxSize().background(Color(0xFF202020)).systemBarsPadding()) {
             val density = LocalDensity.current
             // 게임 화면 — 게임 픽셀 하나를 pixel(px) 크기로, 영역 가운데에 (ScreenScale.pixelSize)
@@ -495,7 +513,10 @@ class MainActivity : ComponentActivity() {
                 val sidePixel = settings.screenScale.pixelSize(constraints.maxWidth.toFloat(), constraints.maxHeight.toFloat(), large)
                 val screenWidth = with(density) { (SCREEN_WIDTH * sidePixel).toDp() }
                 val sideWidth = (maxWidth - screenWidth) / 2
-                if (sideWidth >= MIN_SIDE_PANEL_WIDTH) {
+                if (!settings.showKeypad) {
+                    val fit = minOf(constraints.maxWidth.toFloat() / SCREEN_WIDTH, constraints.maxHeight.toFloat() / SCREEN_HEIGHT)
+                    screen(Modifier.fillMaxSize(), fit)
+                } else if (sideWidth >= MIN_SIDE_PANEL_WIDTH) {
                     // 가로: 게임 화면을 가운데 최대 높이로, 방향키와 숫자키를 양옆에
                     Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                         SideKeypad(
@@ -615,7 +636,25 @@ class MainActivity : ComponentActivity() {
         declaredScreen: (GameEntry) -> Int,
         onScreenMode: (GameEntry, Int) -> Unit,
         onSettings: () -> Unit,
+        keysEnabled: Boolean,
+        onRefresh: () -> Unit,
     ) {
+        var busy by remember { mutableStateOf<String?>(null) }
+        val scope = rememberCoroutineScope()
+        val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+            if (tree != null) {
+                busy = ""
+                scope.launch {
+                    val r = withContext(Dispatchers.IO) { importFolder(this@MainActivity, tree, library) { busy = it } }
+                    busy = null
+                    onRefresh()
+                    Toast.makeText(this@MainActivity, tr("导入 ${r.first} 个，跳过 ${r.second} 个，失败 ${r.third} 个", "Imported ${r.first}, skipped ${r.second}, failed ${r.third}"), Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        busy?.let {
+            AlertDialog(onDismissRequest = {}, confirmButton = {}, title = { Text(tr("正在导入游戏…", "Importing…")) }, text = { Text(it) })
+        }
         var importError by remember { mutableStateOf<String?>(null) }
         val readError = stringResource(R.string.import_read_error)
         var deleteTarget by remember { mutableStateOf<GameEntry?>(null) }
@@ -634,6 +673,7 @@ class MainActivity : ComponentActivity() {
                 TopAppBar(
                     title = { Text(stringResource(R.string.app_name)) },
                     actions = {
+                        TextButton(onClick = { folderPicker.launch(null) }) { Text(tr("批量导入", "Folder")) }
                         IconButton(onClick = {
                             picker.launch(arrayOf("application/zip", "application/java-archive", "application/octet-stream"))
                         }) { Icon(Icons.Filled.Add, stringResource(R.string.action_add_game)) }
@@ -643,7 +683,7 @@ class MainActivity : ComponentActivity() {
             },
         ) { innerPadding ->
             Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+                Column(modifier = Modifier.fillMaxSize()) {
                 if (games.isEmpty()) {
                     Column(
                         modifier = Modifier.fillMaxSize(),
@@ -664,51 +704,12 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 100.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier.padding(top = 16.dp),
-                    ) {
-                        items(games, key = { it.id }) { game ->
-                            Box {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier.combinedClickable(
-                                        onClick = { onPlay(game) },
-                                        onLongClick = {
-                                            menuScreen = declaredScreen(game)
-                                            menuTarget = game
-                                        },
-                                    ),
-                                ) {
-                                    Box(
-                                        modifier = Modifier.size(100.dp).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(12.dp)),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        game.cover?.let {
-                                            Image(
-                                                bitmap = it.asImageBitmap(),
-                                                contentDescription = null,
-                                                filterQuality = FilterQuality.None, // 저해상도 아이콘을 nearest로 확대
-                                                modifier = Modifier.fillMaxSize().padding(8.dp),
-                                            )
-                                        } ?: Icon(
-                                            Icons.Filled.SportsEsports, null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(32.dp),
-                                        )
-                                    }
-                                    Text(
-                                        game.name,
-                                        fontSize = 12.sp,
-                                        maxLines = 2,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier.padding(top = 4.dp).height(34.dp),
-                                    )
-                                }
-
-                                // 길게 누르기 메뉴 (iOS contextMenu 대응): 화면 크기 설정 + 삭제
+                    GameGrid(
+                        games = games,
+                        keysEnabled = keysEnabled && menuTarget == null && deleteTarget == null && importError == null && busy == null,
+                        onPlay = onPlay,
+                        onMenu = { menuScreen = declaredScreen(it); menuTarget = it },
+                    ) { game ->
                                 DropdownMenu(expanded = menuTarget?.id == game.id, onDismissRequest = { menuTarget = null }) {
                                     if (menuScreen != 0) {
                                         val modes = listOf(
@@ -739,8 +740,6 @@ class MainActivity : ComponentActivity() {
                                         },
                                     )
                                 }
-                            }
-                        }
                     }
                 }
             }

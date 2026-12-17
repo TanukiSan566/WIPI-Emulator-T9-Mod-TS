@@ -82,6 +82,15 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("keypadHaptics", true)
         set(value) = prefs.edit { putBoolean("keypadHaptics", value) }
 
+    /** 屏幕虚拟按键，默认隐藏（有实体键盘的手机） */
+    private val showKeypadState = mutableStateOf(prefs.getBoolean("showKeypad", false))
+    var showKeypad: Boolean
+        get() = showKeypadState.value
+        set(value) {
+            showKeypadState.value = value
+            prefs.edit { putBoolean("showKeypad", value) }
+        }
+
     var showPerformance: Boolean
         get() = prefs.getBoolean("showPerformance", false)
         set(value) = prefs.edit { putBoolean("showPerformance", value) }
@@ -427,6 +436,11 @@ private fun SettingsPage(
             )
 
             CategoryHeader(stringResource(R.string.settings_keypad_header))
+            ListItem(
+                headlineContent = { Text(tr("显示虚拟按键", "Show on-screen keypad")) },
+                supportingContent = { Text(tr("关闭时游戏画面按比例放到最大", "When off, the game is scaled as large as fits")) },
+                trailingContent = { Switch(checked = settings.showKeypad, onCheckedChange = { settings.showKeypad = it }) },
+            )
             ChoiceItem(
                 title = stringResource(R.string.settings_keypad_layout),
                 description = stringResource(R.string.settings_keypad_layout_footer),

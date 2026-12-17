@@ -32,3 +32,7 @@ Workflow 会自动克隆 wie 核心（rev 2290ffff）并应用 `patches/wie-text
 - **权限**：Android 11+ 需要「管理所有文件」，第一次启动会说明并跳转授权；以后可在 设置 → 共享文件夹 里授权。不授权也能玩，只是不保存这些文件。
 - 设置里可分别关闭「保存游戏原文」和「保存日志」。
 - 不要在译文文件里增删行，否则译文会错位；行数比原文多时会拒绝导入（日志里有记录）。
+
+## 0.3.8-stage1 修复
+- 补上 `INTERNET` 权限：之前翻译一直失败（日志里 `Dns Failed ... No address associated with hostname`），就是因为清单里没有联网权限。
+- 固定签名：`android/app/wipi-fixed.jks`（别名 wipi，密码 wipi123456）同时用于 debug 和 release 构建，以后每次 Actions 打出的 APK 签名一致，可以直接覆盖安装。**从这一版起才能覆盖安装；已安装的旧版（签名不同）需要卸载一次。** 这个密钥库在仓库里是公开可见的，仅适合自己侧载使用；要保密请改用 keystore.properties。

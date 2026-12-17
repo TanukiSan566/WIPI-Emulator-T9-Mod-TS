@@ -21,8 +21,8 @@ android {
         applicationId = "com.parkjeongseop.wipi"
         minSdk = 26
         targetSdk = 36
-        versionCode = 11  // 매 업로드 증가 필요
-        versionName = "0.3.7-stage1"
+        versionCode = 13  // 매 업로드 증가 필요
+        versionName = "0.4.0"
         // AAB는 ABI별로 자동 분할되므로 실기기(arm64-v8a) 슬라이스만 배포됨.
         // x86_64는 에뮬레이터용이라 Play 배포 AAB엔 불필요하지만, 둘 다 넣어도 무방(APK로 뽑을 때 편함).
         ndk {
@@ -31,6 +31,14 @@ android {
     }
 
     signingConfigs {
+        // 固定签名：debug 构建也用仓库里的 wipi-fixed.jks，这样每次 GitHub Actions 打出来的 APK
+        // 签名都相同，可以直接覆盖安装（否则每次随机生成 debug 密钥，会报 INSTALL_FAILED_UPDATE_INCOMPATIBLE）
+        getByName("debug") {
+            storeFile = file("wipi-fixed.jks")
+            storePassword = "wipi123456"
+            keyAlias = "wipi"
+            keyPassword = "wipi123456"
+        }
         if (keystorePropsFile.exists()) {
             create("release") {
                 storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
