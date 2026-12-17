@@ -97,6 +97,15 @@ fn parse_key(key: &str) -> Option<KeyCode> {
     })
 }
 
+const KEY_NAMES: [&str; 22] = [
+    "UP", "DOWN", "LEFT", "RIGHT", "OK", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "#", "*", "CLR", "SOFT_L", "SOFT_R", "CALL", "HANGUP",
+];
+
+/// 按键日志用的名字（和 parse_key 互为反函数）
+fn key_name(key: KeyCode) -> &'static str {
+    KEY_NAMES.iter().copied().find(|n| parse_key(n) == Some(key)).unwrap_or("?")
+}
+
 fn emulator_thread(
     platform: Arc<MobilePlatform>,
     filename: String,
@@ -123,6 +132,14 @@ fn emulator_thread(
     };
 
     let mut pressed: HashMap<KeyCode, Instant> = HashMap::new();
+    // 按下的起点（连发会刷新 pressed 里的时间，所以单独记）；以及“已松开但还没满最短按住时间”的键。
+    // 手指轻点只有几十毫秒，若 Down/Up 在同一个 tick 里一起处理，靠“每帧查询按键状态”的游戏会漏掉这次按键，
+    // 表现为软键/确认键偶尔没反应、菜单退不回去。
+    let mut down_at: HashMap<KeyCode, Instant> = HashMap::new();
+    let mut pending_up: Vec<KeyCode> = Vec::new();
+    const MIN_HOLD: Duration = Duration::from_millis(80);
+    // 按键日志：每个键交给游戏时记一行；松开后 400ms 内画面有没有刷新也记一行，用来判断“游戏收到了但没反应”
+    let mut watch: Option<(&'static str, Instant, bool)> = None;
     let mut cheats = Cheats::default();
     let mut load_window = Instant::now();
     let mut busy = Duration::ZERO;
@@ -157,21 +174,62 @@ fn emulator_thread(
             while let Ok(event) = key_rx.try_recv() {
                 match event {
                     KeyEvent::Down(key) => {
+                        // 上一次轻点还没来得及松开就又按了：先松开旧的，再按新的
+                        if let Some(i) = pending_up.iter().position(|k| *k == key) {
+                            pending_up.remove(i);
+                            if pressed.remove(&key).is_some() {
+                                emulator.handle_event(Event::Keyup(key));
+                                tracing::info!("KEYLOG up {} -> game (re-pressed before release)", key_name(key));
+                            }
+                            down_at.remove(&key);
+                        }
                         if let std::collections::hash_map::Entry::Vacant(e) = pressed.entry(key) {
                             emulator.handle_event(Event::Keydown(key));
+                            tracing::info!("KEYLOG down {} -> game", key_name(key));
                             e.insert(Instant::now());
+                            down_at.insert(key, Instant::now());
                         }
                     }
                     KeyEvent::Up(key) => {
-                        if pressed.remove(&key).is_some() {
-                            emulator.handle_event(Event::Keyup(key));
+                        if pressed.contains_key(&key) {
+                            let held = down_at.get(&key).map(|t| t.elapsed()).unwrap_or(MIN_HOLD);
+                            if held >= MIN_HOLD {
+                                pressed.remove(&key);
+                                down_at.remove(&key);
+                                emulator.handle_event(Event::Keyup(key));
+                                tracing::info!("KEYLOG up {} -> game (held {}ms)", key_name(key), held.as_millis());
+                                watch = Some((key_name(key), Instant::now(), false));
+                            } else if !pending_up.contains(&key) {
+                                tracing::info!("KEYLOG up {} deferred (held only {}ms)", key_name(key), held.as_millis());
+                                pending_up.push(key); // 够时间了再松开
+                            }
+                        } else {
+                            tracing::info!("KEYLOG up {} ignored (game never saw it pressed)", key_name(key));
                         }
                     }
                 }
             }
 
+            // 满了最短按住时间的待松开键，此刻松开
+            pending_up.retain(|key| {
+                let held = down_at.get(key).map(|t| t.elapsed()).unwrap_or(MIN_HOLD);
+                if held >= MIN_HOLD {
+                    pressed.remove(key);
+                    down_at.remove(key);
+                    emulator.handle_event(Event::Keyup(*key));
+                    tracing::info!("KEYLOG up {} -> game (deferred release, held {}ms)", key_name(*key), held.as_millis());
+                    watch = Some((key_name(*key), Instant::now(), false));
+                    false
+                } else {
+                    true
+                }
+            });
+
             let now = Instant::now();
             for (key, time) in pressed.iter_mut() {
+                if pending_up.contains(key) {
+                    continue; // 已经松手的轻点不再连发
+                }
                 if now.duration_since(*time).as_millis() > 100 {
                     emulator.handle_event(Event::Keyrepeat(*key));
                     *time = now;
@@ -180,6 +238,18 @@ fn emulator_thread(
 
             if platform.screen_capture().take_redraw_request() {
                 emulator.handle_event(Event::Redraw);
+                if let Some(w) = watch.as_mut() {
+                    w.2 = true;
+                }
+            }
+            if let Some((name, at, redrawn)) = watch {
+                if redrawn {
+                    tracing::info!("KEYLOG {} -> screen redrawn {}ms after release", name, at.elapsed().as_millis());
+                    watch = None;
+                } else if at.elapsed() > Duration::from_millis(400) {
+                    tracing::info!("KEYLOG {} -> NO screen redraw within 400ms (game ignored it, or redrew without a request)", name);
+                    watch = None;
+                }
             }
 
             emulator.tick()
@@ -460,6 +530,8 @@ fn send_key(key: &str, make: fn(KeyCode) -> KeyEvent) {
     let session = SESSION.lock().unwrap();
     if let Some(session) = session.as_ref() {
         let _ = session.key_tx.send(make(keycode));
+    } else {
+        tracing::info!("KEYLOG {key} dropped: no running game session");
     }
 }
 

@@ -264,7 +264,6 @@ private fun MachinePage(p: TranslationPrefs, onBack: () -> Unit) {
     SettingsScaffold(title = tr("机器翻译", "Machine translation"), onBack = onBack) { modifier ->
         Column(modifier.verticalScroll(rememberScrollState())) {
             val ctx = LocalContext.current
-            var mlMsg by remember { mutableStateOf("") }
             ChoiceItem(tr("翻译引擎", "Engine"), tr("在线的免 Key 引擎用的是非官方接口，可能被限流或失效；本机离线翻译没有这个问题。", "Online keyless engines use unofficial endpoints; on-device translation has no such limits."), MACHINE_ENGINES, p.engine, { engineLabel(it) }) { p.engine = it }
             when (p.engine) {
                 "mlkit" -> {
@@ -279,19 +278,35 @@ private fun MachinePage(p: TranslationPrefs, onBack: () -> Unit) {
                         ),
                         modifier = Modifier.padding(16.dp, 8.dp),
                     )
+                    val dl = MlKitBridge.dlState
+                    LaunchedEffect(p.target) { MlKitBridge.refresh(p.target) }
+                    val notifPerm = androidx.activity.compose.rememberLauncherForActivityResult(
+                        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+                    ) { MlKitBridge.prepare(p.target) { _, _ -> } }
                     OutlinedButton(
-                        enabled = hasGms,
+                        enabled = hasGms && dl != MlDl.Downloading && dl != MlDl.Ready,
                         onClick = {
-                            mlMsg = tr("正在下载语言包…", "Downloading language packs…")
-                            MlKitBridge.prepare(p.target) { ok, info ->
-                                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                    mlMsg = if (ok) tr("语言包已就绪", "Language packs ready") else tr("下载失败：$info", "Download failed: $info")
-                                }
-                            }
+                            if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                                androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                            ) notifPerm.launch(android.Manifest.permission.POST_NOTIFICATIONS) // 为了在状态栏显示下载进度
+                            else MlKitBridge.prepare(p.target) { _, _ -> }
                         },
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                    ) { Text(tr("现在下载离线语言包（建议用 Wi-Fi）", "Download language packs now (Wi-Fi recommended)")) }
-                    if (mlMsg.isNotEmpty()) Text(mlMsg, modifier = Modifier.padding(16.dp, 8.dp))
+                    ) {
+                        Text(
+                            when (dl) {
+                                MlDl.Downloading -> tr("正在下载（${MlKitBridge.dlDetail}）…", "Downloading (${MlKitBridge.dlDetail})…")
+                                MlDl.Ready -> tr("离线语言包已就绪 ✓", "Language packs ready ✓")
+                                MlDl.Failed -> tr("下载失败，点此重试", "Failed - tap to retry")
+                                else -> tr("现在下载离线语言包（建议用 Wi-Fi）", "Download language packs now (Wi-Fi recommended)")
+                            },
+                        )
+                    }
+                    if (dl == MlDl.Downloading) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(16.dp, 8.dp))
+                        Text(tr("下载在后台继续，可以退出本页；完成后状态栏会提示。", "Keeps downloading in the background; a notification shows when done."), modifier = Modifier.padding(16.dp, 0.dp))
+                    }
+                    if (dl == MlDl.Failed) Text(tr("原因：${MlKitBridge.dlDetail}", "Reason: ${MlKitBridge.dlDetail}"), modifier = Modifier.padding(16.dp, 8.dp))
                     Text(tr("离线翻译由 Google ML Kit 提供。", "On-device translation powered by Google ML Kit."), modifier = Modifier.padding(16.dp, 0.dp))
                 }
                 "local" -> LocalModelSection()

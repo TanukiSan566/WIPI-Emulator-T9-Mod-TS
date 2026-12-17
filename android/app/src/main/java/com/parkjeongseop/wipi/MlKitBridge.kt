@@ -4,7 +4,16 @@
 
 package com.parkjeongseop.wipi
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
+import android.os.Build
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.app.NotificationCompat
+import com.google.mlkit.common.model.RemoteModelManager
+import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
@@ -14,7 +23,62 @@ import com.google.mlkit.common.model.DownloadConditions
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
+enum class MlDl { Unknown, Idle, Downloading, Ready, Failed }
+
 object MlKitBridge {
+    // ── 下载状态：放在全局，退出设置页再回来仍然看得到；同时发状态栏通知 ──
+    var dlState by mutableStateOf(MlDl.Unknown)
+        private set
+    var dlDetail by mutableStateOf("")
+        private set
+    private var appCtx: Context? = null
+    private const val CH = "mlkit_download"
+    private const val NID = 7001
+
+    fun init(context: Context) {
+        appCtx = context.applicationContext
+    }
+
+    private fun notify(title: String, text: String, ongoing: Boolean) {
+        val c = appCtx ?: return
+        try {
+            val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel(CH, "Translation language packs", NotificationManager.IMPORTANCE_LOW))
+            val b = NotificationCompat.Builder(c, CH)
+                .setSmallIcon(if (ongoing) android.R.drawable.stat_sys_download else android.R.drawable.stat_sys_download_done)
+                .setContentTitle(title).setContentText(text)
+                .setOngoing(ongoing).setOnlyAlertOnce(true).setAutoCancel(!ongoing)
+            if (ongoing) b.setProgress(0, 0, true) // ML Kit 不提供下载百分比，只能显示“进行中”
+            nm.notify(NID, b.build())
+        } catch (_: Exception) {
+            // 没有通知权限就算了，界面里仍有状态
+        }
+    }
+
+    private fun models(target: String): List<Pair<String, TranslateRemoteModel>>? {
+        val tgt = mlLang(target) ?: return null
+        return listOf(
+            "Korean" to TranslateRemoteModel.Builder(TranslateLanguage.KOREAN).build(),
+            target to TranslateRemoteModel.Builder(tgt).build(),
+        )
+    }
+
+    /** 查磁盘上的真实状态（不只看内存标记，重启 App 后也准确）。页面打开时调用。 */
+    fun refresh(target: String) {
+        if (dlState == MlDl.Downloading) return
+        val ms = models(target)
+        if (ms == null) { dlState = MlDl.Idle; return }
+        Thread {
+            try {
+                val mgr = RemoteModelManager.getInstance()
+                val ok = ms.all { Tasks.await(mgr.isModelDownloaded(it.second), 10, TimeUnit.SECONDS) }
+                if (ok) ready.add("${TranslateLanguage.KOREAN}>${mlLang(target)}")
+                if (dlState != MlDl.Downloading) dlState = if (ok) MlDl.Ready else MlDl.Idle
+            } catch (_: Exception) {
+                if (dlState != MlDl.Downloading) dlState = MlDl.Idle
+            }
+        }.start()
+    }
     private val translators = ConcurrentHashMap<String, Translator>()
     private val ready = ConcurrentHashMap.newKeySet<String>()
 
@@ -87,14 +151,27 @@ object MlKitBridge {
      * 成功返回 null，失败返回错误说明（没有 Play 服务、没网、目标语言不支持…）。
      */
     fun prepareBlocking(target: String): String? {
-        val tgt = mlLang(target) ?: return "unsupported language: $target"
+        val ms = models(target) ?: return "unsupported language: $target"
+        if (dlState == MlDl.Downloading) return "already downloading"
+        dlState = MlDl.Downloading
         return try {
-            val tr = translator(TranslateLanguage.KOREAN, tgt)
-            Tasks.await(tr.downloadModelIfNeeded(DownloadConditions.Builder().build()), 10, TimeUnit.MINUTES)
-            ready.add("${TranslateLanguage.KOREAN}>$tgt")
+            val mgr = RemoteModelManager.getInstance()
+            for ((i, m) in ms.withIndex()) {
+                val label = "${i + 1}/${ms.size}"
+                dlDetail = label
+                notify("语言包下载中 / Downloading", "$label · ${m.first}", true)
+                Tasks.await(mgr.download(m.second, DownloadConditions.Builder().build()), 10, TimeUnit.MINUTES)
+            }
+            ready.add("${TranslateLanguage.KOREAN}>${mlLang(target)}")
+            dlState = MlDl.Ready
+            notify("语言包已下载完成 / Language packs ready", "离线翻译可以使用了", false)
             null
         } catch (e: Exception) {
-            e.message ?: e.javaClass.simpleName
+            val msg = e.message ?: e.javaClass.simpleName
+            dlState = MlDl.Failed
+            dlDetail = msg
+            notify("语言包下载失败 / Download failed", msg, false)
+            msg
         }
     }
 

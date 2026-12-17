@@ -127,6 +127,7 @@ class MainActivity : ComponentActivity() {
         AppLog.init(this)
         WipiNative.init(this)
         LocalMtBridge.init(this)
+        MlKitBridge.init(this)
         library = GameLibrary(this)
         settings = Settings(this)
         haptics = Haptics(this)
@@ -461,17 +462,23 @@ class MainActivity : ComponentActivity() {
     /** 휴대폰 키마다 누르고 있는 입력 수 — 두 입력이 같은 키를 누르면 둘 다 놓을 때 키를 뗀다 */
     private val keyHolds = mutableMapOf<String, Int>()
 
+    /** 日志里显示的输入来源：硬件键码名 / 摇杆 */
+    private fun describeSource(source: Any): String =
+        if (source is Int) KeyEvent.keyCodeToString(source) else source.toString()
+
     private fun pressSource(source: Any, key: String) {
         if (source in heldSources) return
         heldSources[source] = key
         val count = keyHolds[key] ?: 0
         keyHolds[key] = count + 1
+        AppLog.i("key down $key (from ${describeSource(source)})")
         if (count == 0) WipiNative.nativeKeyDown(key) // 키 반복은 Rust 쪽에서 처리
     }
 
     private fun releaseSource(source: Any): Boolean {
         val key = heldSources.remove(source) ?: return false
         val count = keyHolds[key] ?: 1
+        AppLog.i("key up $key (from ${describeSource(source)})")
         if (count <= 1) {
             keyHolds.remove(key)
             WipiNative.nativeKeyUp(key)
@@ -1055,11 +1062,13 @@ fun KeyButton(key: String, label: String, hapticsEnabled: Boolean, modifier: Mod
                         pressed = true
                         // 키 다운 시 가벼운 탭 — 하드웨어 키/게임패드에는 적용하지 않음 (물리 피드백 존재)
                         if (hapticsEnabled) view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                        AppLog.i("key down $key (from touch button)")
                         WipiNative.nativeKeyDown(key)
                         try {
                             awaitRelease()
                         } finally {
                             pressed = false
+                            AppLog.i("key up $key (from touch button)")
                             WipiNative.nativeKeyUp(key)
                         }
                     },
