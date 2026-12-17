@@ -29,6 +29,19 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
+        // 本地翻译模型的原生库（llama.cpp）只编 arm64（真机）；Rust 库也只出 arm64
+        externalNativeBuild {
+            cmake {
+                abiFilters += listOf("arm64-v8a")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     signingConfigs {
@@ -131,4 +144,6 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended") // SF Symbols 대응 아이콘 (이모지 대체)
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    // 本机离线翻译（韩→中等，语言包每个约 30MB，首次使用时下载）。需要 Google Play 服务；没有时自动改用在线翻译。
+    implementation("com.google.mlkit:translate:17.0.3")
 }

@@ -3,9 +3,11 @@
 
 use std::path::PathBuf;
 
+use std::sync::{Arc, OnceLock};
+
 use jni::{
-    JNIEnv,
-    objects::{JByteArray, JClass, JIntArray, JObject, JString},
+    JNIEnv, JavaVM,
+    objects::{GlobalRef, JByteArray, JClass, JIntArray, JObject, JObjectArray, JString, JValue},
     sys::{jboolean, jint, jlong, jlongArray, jstring},
 };
 
@@ -303,7 +305,7 @@ fn extract_blob(env: &mut JNIEnv, game_data: JByteArray, pick: fn(wipi_core::Gam
 /// Initializes logcat tracing and the ndk-context (required by cpal's AAudio
 /// backend). Must be called once with the application Context before nativeStart.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeInit(env: JNIEnv, _class: JClass, context: JObject) {
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeInit(mut env: JNIEnv, _class: JClass, context: JObject) {
     if let Ok(vm) = env.get_java_vm()
         && let Ok(context_ref) = env.new_global_ref(&context)
     {
@@ -324,6 +326,8 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeInit(env: JN
     std::panic::set_hook(Box::new(|info| {
         tracing::error!("panic: {info}");
     }));
+
+    register_mlkit(&mut env);
 }
 
 // ── 번역 ──────────────────────────────────────────────────────────────
@@ -338,6 +342,88 @@ fn to_jstring<'a>(env: &mut JNIEnv<'a>, s: &str) -> JString<'a> {
     env.new_string(s).unwrap_or_default()
 }
 
+// ── 기기 안 번역 (Kotlin 브리지 → Google ML Kit / 로컬 Hy-MT 모델) ───────────────────
+
+/// 브리지 클래스 전역 참조. 번역 스레드는 Rust가 만든 스레드라 `FindClass`로 앱 클래스를 못 찾으므로,
+/// 앱 스레드(nativeInit 등)에서 미리 찾아 전역 참조로 쥐고 있어야 한다.
+static MLKIT_BRIDGE: OnceLock<GlobalRef> = OnceLock::new();
+static LOCAL_BRIDGE: OnceLock<GlobalRef> = OnceLock::new();
+
+/// 두 브리지(`MlKitBridge`, `LocalMtBridge`)를 번역 엔진으로 등록한다. 여러 번 불러도 한 번만 등록된다.
+fn register_mlkit(env: &mut JNIEnv) {
+    register_bridge(env, "com/parkjeongseop/wipi/MlKitBridge", &MLKIT_BRIDGE, |vm| {
+        let f: Arc<wipi_translate::NativeFn> = Arc::new(move |texts: &[String], target: &str| call_bridge(&vm, &MLKIT_BRIDGE, "mlkit", texts, target));
+        wipi_translate::set_native_translator(Some(f));
+    });
+    register_bridge(env, "com/parkjeongseop/wipi/LocalMtBridge", &LOCAL_BRIDGE, |vm| {
+        let f: Arc<wipi_translate::NativeFn> = Arc::new(move |texts: &[String], target: &str| call_bridge(&vm, &LOCAL_BRIDGE, "local", texts, target));
+        wipi_translate::set_local_translator(Some(f));
+    });
+}
+
+/// 클래스가 없거나(예: R8이 제거) 실패하면 조용히 건너뛴다 — 그러면 다른 엔진만 쓴다.
+fn register_bridge(env: &mut JNIEnv, class_name: &str, slot: &'static OnceLock<GlobalRef>, install: impl FnOnce(Arc<JavaVM>)) {
+    if slot.get().is_some() {
+        return;
+    }
+    let Ok(vm) = env.get_java_vm() else { return };
+    let class = match env.find_class(class_name) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = env.exception_clear();
+            tracing::warn!("{class_name} not found, that on-device engine is disabled: {e}");
+            return;
+        }
+    };
+    let Ok(global) = env.new_global_ref(&class) else { return };
+    if slot.set(global).is_err() {
+        return;
+    }
+    install(Arc::new(vm));
+}
+
+/// 번역 스레드에서 부른다: JVM에 붙어서 `<Bridge>.translate(String[], String): String[]?`를 호출.
+/// Kotlin이 null을 돌려주면(언어 팩/모델 준비 중·미지원) `Err` — 스케줄러가 다음 엔진으로 넘어간다.
+fn call_bridge(vm: &JavaVM, slot: &OnceLock<GlobalRef>, tag: &str, texts: &[String], target: &str) -> anyhow::Result<Vec<String>> {
+    let class = slot.get().ok_or_else(|| anyhow::anyhow!("{tag}: bridge not registered"))?;
+    let mut env = vm.attach_current_thread()?;
+    let result = (|| -> anyhow::Result<Vec<String>> {
+        // SAFETY: `class`(전역 참조)가 이 함수 동안 살아 있고, 다른 곳에서 해제하지 않는다.
+        let jclass = unsafe { JClass::from_raw(class.as_obj().as_raw() as jni::sys::jclass) };
+        let arr = env.new_object_array(texts.len() as jint, "java/lang/String", JObject::null())?;
+        for (i, t) in texts.iter().enumerate() {
+            let js = env.new_string(t)?;
+            env.set_object_array_element(&arr, i as jint, &js)?;
+            env.delete_local_ref(js)?;
+        }
+        let jtarget = env.new_string(target)?;
+        let ret = env.call_static_method(
+            &jclass,
+            "translate",
+            "([Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;",
+            &[JValue::Object(&arr), JValue::Object(&jtarget)],
+        )?;
+        let obj = ret.l()?;
+        if obj.is_null() {
+            anyhow::bail!("{tag}: model/language pack not ready or unsupported language");
+        }
+        let out_arr = JObjectArray::from(obj);
+        let n = env.get_array_length(&out_arr)?;
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let e = env.get_object_array_element(&out_arr, i)?;
+            let s: String = env.get_string(&JString::from(e))?.into();
+            out.push(s);
+        }
+        Ok(out)
+    })();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+        anyhow::bail!("{tag}: java exception");
+    }
+    result
+}
+
 /// 게임 시작 직후 부른다. cfg_json은 wipi_translate::Config JSON. 실패하면 번역 없이 게임만 돌린다.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateStart(
@@ -346,6 +432,7 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateSta
     data_dir: JString,
     cfg_json: JString,
 ) -> jboolean {
+    register_mlkit(&mut env);
     let data_dir = jstr(&mut env, &data_dir);
     let cfg_json = jstr(&mut env, &cfg_json);
     let result = wie_backend::canvas::Font::try_from_static(TRANSLATE_FONT)
@@ -369,6 +456,7 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateSou
     data_dir: JString,
     cfg_json: JString,
 ) -> JString<'a> {
+    register_mlkit(&mut env);
     let (d, c) = (jstr(&mut env, &data_dir), jstr(&mut env, &cfg_json));
     let msg = match wipi_translate::run_translate_source(std::path::Path::new(&d), &c) {
         Ok(n) => format!("ok:{n}"),

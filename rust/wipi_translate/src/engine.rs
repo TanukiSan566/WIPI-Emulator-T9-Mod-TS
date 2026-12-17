@@ -1,11 +1,11 @@
 //! 번역 엔진들. 모두 `Engine::translate`로 문장 묶음을 한 번에 번역한다.
 //!
-//! 키가 필요 없는 엔진(google·microsoft·deepl_free)은 공식 문서가 없는 공개 주소를 쓰므로
+//! 키가 필요 없는 엔진(google·deepl_free)은 공식 문서가 없는 공개 주소를 쓰므로
 //! 막히거나 바뀔 수 있다 — 그래서 실패하면 다른 엔진으로 자동 전환한다 (`service`).
 
 use std::{
-    sync::Mutex,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -36,8 +36,30 @@ pub fn agent() -> ureq::Agent {
         .build()
 }
 
+/// HTTP 429: 서버가 "너무 자주 요청했다"고 했다. `retry_after`는 서버가 알려 준 대기 시간(있으면).
+/// 스케줄러(`service`)가 이 오류를 보면 그 엔진을 잠시 쉬게 하고, 쉬는 시간을 점점 늘린다.
+#[derive(Debug)]
+pub struct RateLimited {
+    pub retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.retry_after {
+            Some(d) => write!(f, "HTTP 429 (retry after {}s)", d.as_secs()),
+            None => write!(f, "HTTP 429"),
+        }
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
 fn http_err(e: ureq::Error) -> anyhow::Error {
     match e {
+        ureq::Error::Status(429, resp) => {
+            let retry_after = resp.header("retry-after").and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_secs);
+            anyhow::Error::new(RateLimited { retry_after })
+        }
         ureq::Error::Status(code, resp) => {
             let body = resp.into_string().unwrap_or_default();
             anyhow!("HTTP {code}: {}", body.chars().take(160).collect::<String>())
@@ -136,78 +158,6 @@ impl Engine for Google {
             }
         }
         texts.iter().map(|t| self.one(t, target)).collect()
-    }
-}
-
-// ───────────────────────── Microsoft Edge (키 없음) ─────────────────────────
-
-pub struct Microsoft {
-    agent: ureq::Agent,
-    token: Mutex<Option<(String, Instant)>>,
-}
-
-impl Microsoft {
-    pub fn new() -> Self {
-        Self { agent: agent(), token: Mutex::new(None) }
-    }
-
-    fn token(&self) -> Result<String> {
-        let mut guard = self.token.lock().unwrap();
-        if let Some((t, at)) = guard.as_ref()
-            && at.elapsed() < Duration::from_secs(8 * 60)
-        {
-            return Ok(t.clone());
-        }
-        let t = self.agent.get("https://edge.microsoft.com/translate/auth").call().map_err(|e| anyhow!("microsoft auth: {}", http_err(e)))?.into_string()?;
-        let t = t.trim().to_string();
-        if t.is_empty() {
-            bail!("microsoft: empty token");
-        }
-        *guard = Some((t.clone(), Instant::now()));
-        Ok(t)
-    }
-
-    pub fn parse(body: &str, expected: usize) -> Result<Vec<String>> {
-        let v: Value = serde_json::from_str(body).context("microsoft: not json")?;
-        let arr = v.as_array().ok_or_else(|| anyhow!("microsoft: {}", body.chars().take(120).collect::<String>()))?;
-        let out: Vec<String> = arr
-            .iter()
-            .map(|item| item.pointer("/translations/0/text").and_then(Value::as_str).unwrap_or("").to_string())
-            .collect();
-        if out.len() != expected || out.iter().any(String::is_empty) {
-            bail!("microsoft: bad result");
-        }
-        Ok(out)
-    }
-}
-
-impl Engine for Microsoft {
-    fn name(&self) -> &'static str {
-        "microsoft"
-    }
-    fn keyless(&self) -> bool {
-        true
-    }
-    fn translate(&self, texts: &[String], target: &str) -> Result<Vec<String>> {
-        let token = self.token()?;
-        let url = format!(
-            "https://api-edge.cognitive.microsofttranslator.com/translate?to={}&api-version=3.0&includeSentenceLength=true",
-            url_encode(lang::microsoft(target))
-        );
-        let payload: Vec<Value> = texts.iter().map(|t| json!({ "Text": t })).collect();
-        let body = self
-            .agent
-            .post(&url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Content-Type", "application/json")
-            .send_string(&Value::Array(payload).to_string())
-            .map_err(|e| {
-                // 토큰이 만료됐을 수 있으니 다음 호출에서 새로 받는다
-                *self.token.lock().unwrap() = None;
-                anyhow!("microsoft translate: {}", http_err(e))
-            })?
-            .into_string()?;
-        Self::parse(&body, texts.len())
     }
 }
 
@@ -567,11 +517,85 @@ impl Engine for Ai {
     }
 }
 
+// ───────────────────────── 기기 안 번역 (Android ML Kit 등, 키·네트워크 불필요) ─────────────────────────
+
+/// 호스트(Android 앱)가 등록하는 기기 안 번역 함수: (문장들, 목표 언어 코드) → 같은 길이의 번역.
+/// 실패하면 `Err` — 그러면 스케줄러가 다음 엔진으로 넘어간다.
+pub type NativeFn = dyn Fn(&[String], &str) -> Result<Vec<String>> + Send + Sync;
+
+static NATIVE: Mutex<Option<Arc<NativeFn>>> = Mutex::new(None);
+
+/// 기기 안 번역 함수를 등록한다 (`None`이면 해제). 게임을 시작하기 전에 호스트가 부른다.
+pub fn set_native_translator(f: Option<Arc<NativeFn>>) {
+    *NATIVE.lock().unwrap() = f;
+}
+
+pub fn native_available() -> bool {
+    NATIVE.lock().unwrap().is_some()
+}
+
+pub struct Native;
+
+impl Engine for Native {
+    fn name(&self) -> &'static str {
+        "mlkit"
+    }
+    fn keyless(&self) -> bool {
+        true
+    }
+    fn translate(&self, texts: &[String], target: &str) -> Result<Vec<String>> {
+        let f = NATIVE.lock().unwrap().clone().ok_or_else(|| anyhow!("mlkit: not available on this platform"))?;
+        let out = f(texts, target)?;
+        if out.len() != texts.len() {
+            bail!("mlkit: expected {} results, got {}", texts.len(), out.len());
+        }
+        Ok(out)
+    }
+}
+
+// ───────────────────────── 기기 안 로컬 모델 번역 (llama.cpp + Hy-MT, 키·네트워크 불필요) ─────────────────────────
+
+static LOCAL: Mutex<Option<Arc<NativeFn>>> = Mutex::new(None);
+
+/// 로컬 모델 번역 함수를 등록한다 (`None`이면 해제). 모델을 메모리에 올리고 내리는 일은 호스트가 맡는다.
+pub fn set_local_translator(f: Option<Arc<NativeFn>>) {
+    *LOCAL.lock().unwrap() = f;
+}
+
+pub fn local_available() -> bool {
+    LOCAL.lock().unwrap().is_some()
+}
+
+/// 로컬 모델은 한 문장씩 생성하므로 한 번에 적게 보낸다 (게임 중 지연을 줄이고, 실패해도 잃는 게 적다)
+pub struct Local;
+
+impl Engine for Local {
+    fn name(&self) -> &'static str {
+        "local"
+    }
+    fn keyless(&self) -> bool {
+        true
+    }
+    fn batch_hint(&self) -> (usize, usize) {
+        (6, 600)
+    }
+    fn translate(&self, texts: &[String], target: &str) -> Result<Vec<String>> {
+        let f = LOCAL.lock().unwrap().clone().ok_or_else(|| anyhow!("local: not available on this platform"))?;
+        let out = f(texts, target)?;
+        if out.len() != texts.len() {
+            bail!("local: expected {} results, got {}", texts.len(), out.len());
+        }
+        Ok(out)
+    }
+}
+
 /// 설정에 맞는 엔진 하나를 만든다
 pub fn build(name: &str, cfg: &Config) -> Option<Box<dyn Engine>> {
     Some(match name {
-        "google" => Box::new(Google::new()),
-        "microsoft" => Box::new(Microsoft::new()),
+        "mlkit" => Box::new(Native),
+        "local" => Box::new(Local),
+        // 微软免 Key 接口（edge.microsoft.com/translate/auth）已经 404：旧设置里选了微软的，改用谷歌
+        "google" | "microsoft" => Box::new(Google::new()),
         "deepl_free" => Box::new(DeeplFree::new()),
         "deepl" => Box::new(Deepl::new(&cfg.deepl_key)),
         "baidu" => Box::new(Baidu::new(&cfg.baidu_appid, &cfg.baidu_key)),
@@ -586,6 +610,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_engine_uses_registered_function() {
+        // 未注册 → 出错（调度器会换下一个引擎）
+        set_local_translator(None);
+        assert!(!local_available());
+        assert!(Local.translate(&["하나".to_string()], "zh-CN").is_err());
+        // 注册后按顺序返回；长度不符视为失败
+        set_local_translator(Some(Arc::new(|t: &[String], target: &str| Ok(t.iter().map(|x| format!("{target}:{x}")).collect()))));
+        assert!(local_available());
+        let out = Local.translate(&["하나".to_string(), "둘".to_string()], "zh-CN").unwrap();
+        assert_eq!(out, vec!["zh-CN:하나".to_string(), "zh-CN:둘".to_string()]);
+        set_local_translator(Some(Arc::new(|_t: &[String], _target: &str| Ok(vec![]))));
+        assert!(Local.translate(&["하나".to_string()], "zh-CN").is_err());
+        set_local_translator(None);
+        assert!(build("local", &Config::default()).is_some());
+    }
+
+    #[test]
     fn google_parse_joins_segments() {
         let body = r#"[[["你好，","안녕하세요, ",null,null,10],["世界","세계",null,null,10]],null,"ko"]"#;
         assert_eq!(Google::parse(body).unwrap(), "你好，世界");
@@ -595,14 +636,6 @@ mod tests {
     #[test]
     fn url_encoding_handles_korean() {
         assert_eq!(url_encode("a b&가"), "a%20b%26%EA%B0%80");
-    }
-
-    #[test]
-    fn microsoft_parse() {
-        let body = r#"[{"detectedLanguage":{"language":"ko","score":1.0},"translations":[{"text":"开始","to":"zh-Hans"}]},{"translations":[{"text":"结束","to":"zh-Hans"}]}]"#;
-        assert_eq!(Microsoft::parse(body, 2).unwrap(), vec!["开始", "结束"]);
-        assert!(Microsoft::parse(body, 3).is_err());
-        assert!(Microsoft::parse(r#"{"error":{"code":401000}}"#, 1).is_err());
     }
 
     #[test]

@@ -3,3 +3,7 @@
 -keepclasseswithmembernames class * {
     native <methods>;
 }
+# Rust 翻译线程通过 JNI 按名字调用 MlKitBridge.translate，不能被 R8 移除/改名
+-keep class com.parkjeongseop.wipi.MlKitBridge { *; }
+-keep class com.parkjeongseop.wipi.LocalMtBridge { *; }
+-keep class com.parkjeongseop.wipi.LocalMtNative { *; }

@@ -1,13 +1,18 @@
 //! 원문 파일 단위 번역. 게임을 돌리지 않고도 `source.txt`를 기계 번역·AI 번역에 통째로 맡기거나,
 //! 외부에서 번역한 `translated.<언어>.txt`(줄 번호가 원문과 같은 파일)를 가져와 쓸 수 있다.
 
-use std::{fs, path::{Path, PathBuf}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Result, bail};
 
 use crate::{
     cache::{Cache, cache_dir},
     config::Config,
+    engine::Engine,
     lang,
     record::{self, escape, unescape},
     service::Service,
@@ -65,12 +70,27 @@ pub struct Progress {
     pub total: usize,
 }
 
+/// 한 묶음이 실패했을 때 최대 몇 번 더 기다렸다 다시 시도할지, 한 번에 얼마나 기다릴지.
+/// 引擎被限流（429）或刚失败时会歇一会儿：整份预翻译不能因为一批失败就放弃，等它醒来再试。
+const BATCH_RETRIES: usize = 8;
+const RETRY_WAIT_MAX: Duration = Duration::from_secs(30);
+
 /// `source.txt`의 아직 번역되지 않은 문장을 설정된 엔진(기계 번역 또는 AI)으로 번역해 저장소에 넣고
 /// `translated.<언어>.txt`까지 만든다. `progress`가 `false`를 돌려주면 중단한다.
-/// 돌려주는 값: 이번에 새로 번역한 문장 수
-pub fn translate_source(data_dir: &Path, cfg: &Config, mut progress: impl FnMut(Progress) -> bool) -> Result<usize> {
+/// 돌려주는 값: 이번에 새로 번역한 문장 수.
+/// 끝내 실패해도 그때까지 번역한 것은 저장소와 `translated.<언어>.txt`에 남긴다.
+pub fn translate_source(data_dir: &Path, cfg: &Config, progress: impl FnMut(Progress) -> bool) -> Result<usize> {
+    translate_source_with(data_dir, cfg, Service::engines_for(cfg), progress, std::thread::sleep)
+}
+
+pub(crate) fn translate_source_with(
+    data_dir: &Path,
+    cfg: &Config,
+    engines: Vec<Box<dyn Engine>>,
+    mut progress: impl FnMut(Progress) -> bool,
+    mut sleep: impl FnMut(Duration),
+) -> Result<usize> {
     let cache = Cache::open(data_dir, &cfg.target);
-    let engines = Service::engines_for(cfg);
     if engines.is_empty() {
         bail!("no translation engine available");
     }
@@ -83,7 +103,8 @@ pub fn translate_source(data_dir: &Path, cfg: &Config, mut progress: impl FnMut(
     let total = todo.len();
     let mut done = 0;
     let mut i = 0;
-    while i < todo.len() {
+    let mut failure = None;
+    'batches: while i < todo.len() {
         let mut batch = Vec::new();
         let mut chars = 0;
         while i < todo.len() && (batch.is_empty() || (batch.len() < max_items && chars + todo[i].chars().count() <= max_chars)) {
@@ -91,7 +112,34 @@ pub fn translate_source(data_dir: &Path, cfg: &Config, mut progress: impl FnMut(
             batch.push(todo[i].clone());
             i += 1;
         }
-        let out = svc.translate_many(&batch)?;
+        let mut result = None;
+        for attempt in 0..=BATCH_RETRIES {
+            match svc.translate_many(&batch) {
+                Ok(out) => {
+                    result = Some(out);
+                    break;
+                }
+                Err(e) => {
+                    if attempt == BATCH_RETRIES {
+                        failure = Some(e);
+                        break 'batches;
+                    }
+                    tracing::warn!("pre-translation batch failed ({e}); waiting before retry {}/{BATCH_RETRIES}", attempt + 1);
+                    // 等引擎醒来；每秒检查一次是否被用户中止
+                    let wait = svc.next_wake().unwrap_or(Duration::from_secs(2)).clamp(Duration::from_secs(1), RETRY_WAIT_MAX);
+                    let mut waited = Duration::ZERO;
+                    while waited < wait {
+                        let step = Duration::from_secs(1).min(wait - waited);
+                        sleep(step);
+                        waited += step;
+                        if !progress(Progress { done, total }) {
+                            break 'batches;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(out) = result else { break };
         for (o, t) in batch.iter().zip(out) {
             svc.cache.put(o, &t);
         }
@@ -101,7 +149,10 @@ pub fn translate_source(data_dir: &Path, cfg: &Config, mut progress: impl FnMut(
         }
     }
     export_translated(data_dir, &cfg.target)?;
-    Ok(done)
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(done),
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +180,62 @@ mod tests {
         // 줄 수가 틀리면 거부
         fs::write(translated_path(&dir, "zh-CN"), "하나\n").unwrap();
         assert!(import_translated(&dir, "zh-CN").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 前 N 次返回条数不对（不会让引擎进入歇息）、之后正常的引擎
+    struct Flaky {
+        bad_left: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Engine for Flaky {
+        fn name(&self) -> &'static str {
+            "flaky"
+        }
+        fn translate(&self, texts: &[String], _target: &str) -> Result<Vec<String>> {
+            use std::sync::atomic::Ordering;
+            if self.bad_left.load(Ordering::SeqCst) > 0 {
+                self.bad_left.fetch_sub(1, Ordering::SeqCst);
+                return Ok(Vec::new());
+            }
+            Ok(texts.iter().map(|t| format!("译:{t}")).collect())
+        }
+        fn batch_hint(&self) -> (usize, usize) {
+            (2, 1000)
+        }
+    }
+
+    fn recorded_dir(name: &str, lines: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wipi_off_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let r = Recorder::open(&dir);
+        for t in lines {
+            r.record(t);
+            r.flush();
+        }
+        dir
+    }
+
+    #[test]
+    fn pretranslate_retries_a_failed_batch_instead_of_giving_up() {
+        let dir = recorded_dir("retry", &["하나", "둘", "셋", "넷"]);
+        let engines: Vec<Box<dyn Engine>> = vec![Box::new(Flaky { bad_left: 2.into() })];
+        let mut slept = Duration::ZERO;
+        let n = translate_source_with(&dir, &Config::default(), engines, |_| true, |d| slept += d).unwrap();
+        assert_eq!(n, 4);
+        assert!(slept > Duration::ZERO, "should have waited between retries");
+        assert_eq!(Cache::open(&dir, "zh-CN").get("셋").as_deref(), Some("译:셋"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pretranslate_exports_what_it_has_when_it_finally_fails() {
+        let dir = recorded_dir("partial", &["하나", "둘", "셋", "넷"]);
+        // 引擎一直失败：重试用完后返回错误，但译文文件照常导出，不留半截状态
+        let engines: Vec<Box<dyn Engine>> = vec![Box::new(Flaky { bad_left: 1000.into() })];
+        let err = translate_source_with(&dir, &Config::default(), engines, |_| true, |_| {});
+        assert!(err.is_err());
+        assert!(translated_path(&dir, "zh-CN").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

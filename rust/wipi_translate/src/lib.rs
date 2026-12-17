@@ -1,6 +1,6 @@
 //! WIPI 에뮬레이터 번역 기능.
 //!
-//! - 기계 번역(google·microsoft·deepl·baidu·youdao)과 AI 번역(OpenAI·DeepSeek·OpenAI 호환)은 별개 기능
+//! - 기계 번역(google·mlkit(기기 안)·local(기기 안 Hy-MT 모델)·deepl·baidu·youdao)과 AI 번역(OpenAI·DeepSeek·OpenAI 호환)은 별개 기능
 //! - 게임별 데이터 폴더의 `translate/`: `source.txt`(원문), `<언어>.jsonl`(번역 저장소),
 //!   `translated.<언어>.txt`(원문과 줄 번호가 같은 번역 파일)
 
@@ -25,6 +25,7 @@ use anyhow::Result;
 use wie_backend::canvas::{Font, set_text_hook};
 
 pub use config::Config;
+pub use engine::{NativeFn, local_available, native_available, set_local_translator, set_native_translator};
 pub use offline::Progress;
 
 use hook::TranslateHook;

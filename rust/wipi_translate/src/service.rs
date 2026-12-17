@@ -21,7 +21,11 @@ const WORKERS: usize = 3;
 const BATCH_ITEMS: usize = 8;
 const BATCH_CHARS: usize = 1200;
 const FAIL_BACKOFF: Duration = Duration::from_secs(30);
-const ENGINE_COOLDOWN: Duration = Duration::from_secs(60);
+/// 一般失败（断网、404 等）后，这个引擎先歇一会儿
+const ENGINE_COOLDOWN: Duration = Duration::from_secs(20);
+/// 被 429 限流后的歇息时间：20s、40s、80s…最多 5 分钟；服务器给了 Retry-After 就取更大的
+const RATE_LIMIT_BASE: Duration = Duration::from_secs(20);
+const RATE_LIMIT_MAX: Duration = Duration::from_secs(300);
 const BREAKER_THRESHOLD: u32 = 3;
 
 struct Slot {
@@ -39,8 +43,10 @@ pub struct Service {
     pub cfg: Config,
     pub cache: Cache,
     engines: Vec<(Box<dyn Engine>, Mutex<Option<Instant>>)>,
-    /// 每个引擎最近一次失败的时间：失败后一段时间内先跳过它，避免每一批都先等一次必然失败的请求
-    engine_down: Mutex<HashMap<&'static str, Instant>>,
+    /// 每个引擎最近一次失败的时间和需要歇息多久：这段时间内先跳过它，避免每一批都先等一次必然失败的请求
+    engine_down: Mutex<HashMap<&'static str, (Instant, Duration)>>,
+    /// 每个引擎连续被限流（429）的次数，用来把歇息时间越拉越长；成功一次就清零
+    rate_streak: Mutex<HashMap<&'static str, u32>>,
     pending: Mutex<HashMap<String, Arc<Slot>>>,
     queue: Mutex<VecDeque<String>>,
     queue_cv: Condvar,
@@ -52,24 +58,35 @@ pub struct Service {
 fn min_interval(engine: &str) -> Duration {
     match engine {
         "baidu" => Duration::from_millis(1100),
-        // 谷歌免 Key 接口请求太密会 429：两次请求之间至少隔一点时间
-        "google" => Duration::from_millis(350),
+        // 谷歌免 Key 接口请求太密会 429：两次请求之间至少隔一点时间（日志里 350ms 仍然会被限流）
+        "google" => Duration::from_millis(700),
         "deepl_free" => Duration::from_millis(800),
         _ => Duration::ZERO,
     }
 }
 
+/// 第 `streak` 次连续被限流后该歇多久：20s、40s、80s…封顶 5 分钟；服务器给了 Retry-After 就至少歇那么久
+pub fn backoff(streak: u32, retry_after: Option<Duration>) -> Duration {
+    let exp = RATE_LIMIT_BASE.saturating_mul(1u32 << streak.saturating_sub(1).min(8));
+    exp.min(RATE_LIMIT_MAX).max(retry_after.unwrap_or_default().min(RATE_LIMIT_MAX))
+}
+
 impl Service {
     /// 설정에서 엔진 목록을 만든다: 주 엔진 먼저, `fallback`이면 키 없는 엔진을 뒤에 붙인다.
+    /// 备用顺序：本机离线（ML Kit，没有限速）→ 谷歌在线。微软免 Key 接口已失效，不再使用。
     pub fn engines_for(cfg: &Config) -> Vec<Box<dyn Engine>> {
         // AI 번역과 기계 번역은 별개 기능: 선택한 쪽이 주 엔진, 실패 시에만 키 없는 기계 번역으로 넘어간다
-        let mut names = vec![if cfg.use_ai() { "ai" } else { cfg.engine.as_str() }];
+        let primary = if cfg.use_ai() { "ai" } else { cfg.engine.as_str() };
+        // 旧设置里的 microsoft 等同于 google（见 engine::build）
+        let primary = if primary == "microsoft" { "google" } else { primary };
+        let mut names = vec![primary];
         if cfg.fallback {
             // DeepL 非官方接口不放进自动备用：它会把“请更新版本”之类的提示当成译文返回
-            for n in ["google", "microsoft"] {
-                if !names.contains(&n) {
-                    names.push(n);
-                }
+            if engine::native_available() && !names.contains(&"mlkit") {
+                names.push("mlkit");
+            }
+            if !names.contains(&"google") {
+                names.push("google");
             }
         }
         names.into_iter().filter_map(|n| engine::build(n, cfg)).collect()
@@ -81,6 +98,7 @@ impl Service {
             cache,
             engines: engines.into_iter().map(|e| (e, Mutex::new(None))).collect(),
             engine_down: Mutex::new(HashMap::new()),
+            rate_streak: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
             queue_cv: Condvar::new(),
@@ -103,15 +121,47 @@ impl Service {
         self.queue_cv.notify_all();
     }
 
+    /// 이 엔진이 지금 쉬는 중인가 (실패·429 직후)
+    fn is_down(&self, name: &'static str) -> bool {
+        self.engine_down.lock().unwrap().get(name).is_some_and(|(at, rest)| at.elapsed() < *rest)
+    }
+
+    /// 最早有一个引擎醒来还要多久（有引擎没在歇息则为 0；没有引擎则 None）。预翻译任务据此决定等多久再重试。
+    pub fn next_wake(&self) -> Option<Duration> {
+        let down = self.engine_down.lock().unwrap();
+        self.engines
+            .iter()
+            .map(|(e, _)| down.get(e.name()).map(|(at, rest)| rest.saturating_sub(at.elapsed())).unwrap_or_default())
+            .min()
+    }
+
+    fn mark_up(&self, name: &'static str) {
+        self.engine_down.lock().unwrap().remove(name);
+        self.rate_streak.lock().unwrap().remove(name);
+    }
+
+    fn mark_down(&self, name: &'static str, err: &anyhow::Error) {
+        let rest = match err.downcast_ref::<engine::RateLimited>() {
+            Some(rl) => {
+                let mut streaks = self.rate_streak.lock().unwrap();
+                let n = streaks.entry(name).or_insert(0);
+                *n += 1;
+                let rest = backoff(*n, rl.retry_after);
+                tracing::warn!("translate engine {name} rate-limited (#{n}) - resting {rest:?}");
+                rest
+            }
+            None => ENGINE_COOLDOWN,
+        };
+        self.engine_down.lock().unwrap().insert(name, (Instant::now(), rest));
+    }
+
     /// 한 묶음을 번역한다. 엔진을 차례로 시도하고 처음 성공한 결과를 돌려준다.
+    /// 쉬는 중인 엔진은 건너뛴다. 전부 쉬는 중이면 네트워크 요청 없이 바로 실패한다
+    /// （以前“最后一个引擎一定要试”会在被 429 时继续猛敲谷歌，让封禁更久）。
     pub fn translate_many(&self, texts: &[String]) -> Result<Vec<String>> {
         let mut last_err = None;
-        let last_index = self.engines.len().saturating_sub(1);
-        for (i, (engine, last_call)) in self.engines.iter().enumerate() {
-            // 刚失败过的引擎先跳过（最后一个引擎不跳过，保证总有一个可试）
-            if i < last_index
-                && self.engine_down.lock().unwrap().get(engine.name()).is_some_and(|t| t.elapsed() < ENGINE_COOLDOWN)
-            {
+        for (engine, last_call) in self.engines.iter() {
+            if self.is_down(engine.name()) {
                 continue;
             }
             let wait = {
@@ -126,24 +176,24 @@ impl Service {
             match engine.translate(texts, &self.cfg.target) {
                 Ok(out) if out.len() == texts.len() && out.iter().zip(texts).any(|(t, o)| crate::cache::is_junk(o, t)) => {
                     tracing::warn!("translate engine {} returned an error page/notice instead of a translation", engine.name());
-                    self.engine_down.lock().unwrap().insert(engine.name(), Instant::now());
+                    self.mark_down(engine.name(), &anyhow::anyhow!("junk result"));
                     last_err = Some(anyhow::anyhow!("{}: junk result", engine.name()));
                 }
                 Ok(out) if out.len() == texts.len() => {
-                    self.engine_down.lock().unwrap().remove(engine.name());
+                    self.mark_up(engine.name());
                     return Ok(out.into_iter().zip(texts).map(|(t, original)| if t.trim().is_empty() { original.clone() } else { t }).collect());
                 }
                 Ok(_) => last_err = Some(anyhow::anyhow!("{}: result count mismatch", engine.name())),
                 Err(e) => {
                     tracing::warn!("translate engine {} failed: {e}", engine.name());
-                    self.engine_down.lock().unwrap().insert(engine.name(), Instant::now());
+                    self.mark_down(engine.name(), &e);
                     last_err = Some(e);
                 }
             }
         }
         match last_err {
             Some(e) => Err(e),
-            None => bail!("no translation engine available"),
+            None => bail!("no translation engine available (all resting after recent failures)"),
         }
     }
 
@@ -326,6 +376,64 @@ pub mod tests {
         assert_eq!(svc.request("실패"), None);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         svc.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 永远返回 429 的引擎
+    pub struct RateFake {
+        pub calls: Arc<AtomicUsize>,
+    }
+
+    impl Engine for RateFake {
+        fn name(&self) -> &'static str {
+            "ratefake"
+        }
+        fn translate(&self, _texts: &[String], _target: &str) -> Result<Vec<String>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::Error::new(engine::RateLimited { retry_after: None }))
+        }
+    }
+
+    #[test]
+    fn backoff_grows_and_is_capped() {
+        assert_eq!(backoff(1, None), Duration::from_secs(20));
+        assert_eq!(backoff(2, None), Duration::from_secs(40));
+        assert_eq!(backoff(3, None), Duration::from_secs(80));
+        assert_eq!(backoff(20, None), Duration::from_secs(300));
+        // 服务器说要等 120 秒，就不能比 120 秒短
+        assert_eq!(backoff(1, Some(Duration::from_secs(120))), Duration::from_secs(120));
+        assert_eq!(backoff(1, Some(Duration::from_secs(9999))), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn rate_limited_engine_rests_and_is_not_hammered() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (cache, dir) = tmp_cache("ratelimit", "zh-CN");
+        let svc = Service::new(Config::default(), cache, vec![Box::new(RateFake { calls: calls.clone() })]);
+        let text = vec!["게임".to_string()];
+        assert!(svc.translate_many(&text).is_err());
+        assert!(svc.translate_many(&text).is_err());
+        assert!(svc.translate_many(&text).is_err());
+        // 第一次真的请求了；之后都在歇息，没有再打网络
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn falls_through_to_next_engine_and_skips_resting_one() {
+        let rate_calls = Arc::new(AtomicUsize::new(0));
+        let ok_calls = Arc::new(AtomicUsize::new(0));
+        let (cache, dir) = tmp_cache("fallthrough", "zh-CN");
+        let engines: Vec<Box<dyn Engine>> = vec![
+            Box::new(RateFake { calls: rate_calls.clone() }),
+            Box::new(Fake { calls: ok_calls.clone(), fail: false, delay_ms: 0 }),
+        ];
+        let svc = Service::new(Config::default(), cache, engines);
+        let text = vec!["시작".to_string()];
+        assert_eq!(svc.translate_many(&text).unwrap(), vec!["译:시작"]);
+        assert_eq!(svc.translate_many(&text).unwrap(), vec!["译:시작"]);
+        assert_eq!(rate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ok_calls.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

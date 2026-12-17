@@ -82,11 +82,12 @@ fun languageLabel(code: String): String = when (code) {
     else -> "Türkçe"
 }
 
-val MACHINE_ENGINES = listOf("google", "microsoft", "deepl_free", "deepl", "baidu", "youdao")
+val MACHINE_ENGINES = listOf("mlkit", "local", "google", "deepl_free", "deepl", "baidu", "youdao")
 
 fun engineLabel(e: String): String = when (e) {
-    "google" -> tr("谷歌翻译（免 Key，默认）", "Google (no key, default)")
-    "microsoft" -> tr("微软翻译（免 Key，目前常报 404）", "Microsoft (no key, currently 404)")
+    "mlkit" -> tr("本机离线翻译（Google ML Kit，无限速，默认）", "On-device (Google ML Kit, no rate limit, default)")
+    "local" -> tr("本地轻量模型（Hy-MT，纯 CPU，需下载约 1.2GB，默认不启用）", "Local small model (Hy-MT, CPU-only, ~1.2GB download, off by default)")
+    "google" -> tr("谷歌翻译在线（免 Key，会被限流）", "Google online (no key, rate-limited)")
     "deepl_free" -> tr("DeepL 网页版（免 Key，易被限流）", "DeepL web (no key, rate-limited)")
     "deepl" -> tr("DeepL 官方 API（需 Key）", "DeepL API (key)")
     "baidu" -> tr("百度翻译（需 AppID + 密钥）", "Baidu (appid + key)")
@@ -113,6 +114,17 @@ class TranslationPrefs(private val prefs: SharedPreferences) {
             }
         }
     }
+    init {
+        // V3：微软免 Key 接口已失效（404），谷歌在线接口容易 429。旧的默认值（微软/谷歌/DeepL 网页版）一次性改成本机离线翻译；
+        // 没有 Google Play 服务的设备上它会自动退回谷歌在线翻译，所以不会更差。
+        if (!prefs.getBoolean("tr_engineV3", false)) {
+            prefs.edit {
+                putBoolean("tr_engineV3", true)
+                val old = prefs.getString("tr_engine", null)
+                if (old == null || old == "microsoft" || old == "google" || old == "deepl_free") putString("tr_engine", "mlkit")
+            }
+        }
+    }
     private fun str(key: String, def: String = "") = prefs.getString("tr_$key", def) ?: def
     private fun put(key: String, v: String) = prefs.edit { putString("tr_$key", v) }
     private fun flag(key: String, def: Boolean) = prefs.getBoolean("tr_$key", def)
@@ -130,7 +142,7 @@ class TranslationPrefs(private val prefs: SharedPreferences) {
     var askPretranslate by mutableStateOf0(flag("askPretranslate", true)) { putFlag("askPretranslate", it) }
 
     // 기계 번역
-    var engine by mutableStateOf0(str("engine", "google")) { put("engine", it) }
+    var engine by mutableStateOf0(str("engine", "mlkit")) { put("engine", it) }
     var deeplKey by mutableStateOf0(str("deeplKey")) { put("deeplKey", it) }
     var baiduAppid by mutableStateOf0(str("baiduAppid")) { put("baiduAppid", it) }
     var baiduKey by mutableStateOf0(str("baiduKey")) { put("baiduKey", it) }
@@ -232,11 +244,11 @@ private fun TranslationHome(p: TranslationPrefs, onBack: () -> Unit, go: (TrPage
                 tr("使用哪一种", "Use"),
                 tr("机器翻译和 AI 翻译是两个独立功能，设置分开。", "Machine translation and AI translation are separate features."),
                 listOf("machine", "ai"), p.translator,
-                { if (it == "ai") tr("AI 翻译（OpenAI / DeepSeek）", "AI translation (OpenAI / DeepSeek)") else tr("机器翻译（谷歌等）", "Machine translation (Google etc.)") },
+                { if (it == "ai") tr("AI 翻译（OpenAI / DeepSeek）", "AI translation (OpenAI / DeepSeek)") else tr("机器翻译（本机离线 / 谷歌等）", "Machine translation (on-device / Google etc.)") },
             ) { p.translator = it }
             NavItem(tr("机器翻译设置", "Machine translation"), engineLabel(p.engine)) { go(TrPage.Machine) }
             NavItem(tr("AI 翻译设置", "AI translation"), providerLabel(p.aiProvider)) { go(TrPage.Ai) }
-            SwitchItem(tr("失败时自动改用免 Key 机器翻译", "Fall back to keyless machine translation"), tr("主翻译失败（没网、Key 错误、被限流）时自动换谷歌/微软。", "On failure switch to Google/Microsoft."), p.fallback) { p.fallback = it }
+            SwitchItem(tr("失败时自动改用备用翻译", "Fall back automatically"), tr("主翻译失败（没网、Key 错误、被限流）时，依次换本机离线翻译、谷歌在线翻译。被限流的引擎会先歇一会儿（20 秒起，越来越长），不会一直被拒绝。", "On failure try on-device translation, then Google online. A rate-limited engine rests for a while (20s, growing)."), p.fallback) { p.fallback = it }
             SwitchItem(tr("先等译文再显示（可能卡顿）", "Wait for translation (may stutter)"), tr("打开后新句子最多让游戏停顿约 1 秒等译文；默认关闭：译文没到时先留空，到了立刻换上，游戏不卡。", "Pauses the game up to ~1s per new line. Off by default: text stays blank until the translation arrives."), p.waitOnMiss) { p.waitOnMiss = it }
 
             CategoryHeader(tr("游戏原文", "Game source text"))
@@ -251,8 +263,38 @@ private fun TranslationHome(p: TranslationPrefs, onBack: () -> Unit, go: (TrPage
 private fun MachinePage(p: TranslationPrefs, onBack: () -> Unit) {
     SettingsScaffold(title = tr("机器翻译", "Machine translation"), onBack = onBack) { modifier ->
         Column(modifier.verticalScroll(rememberScrollState())) {
-            ChoiceItem(tr("翻译引擎", "Engine"), tr("免 Key 的是非官方接口，可能被限流或失效。", "Keyless engines use unofficial endpoints."), MACHINE_ENGINES, p.engine, { engineLabel(it) }) { p.engine = it }
+            val ctx = LocalContext.current
+            var mlMsg by remember { mutableStateOf("") }
+            ChoiceItem(tr("翻译引擎", "Engine"), tr("在线的免 Key 引擎用的是非官方接口，可能被限流或失效；本机离线翻译没有这个问题。", "Online keyless engines use unofficial endpoints; on-device translation has no such limits."), MACHINE_ENGINES, p.engine, { engineLabel(it) }) { p.engine = it }
             when (p.engine) {
+                "mlkit" -> {
+                    val hasGms = remember { MlKitBridge.hasPlayServices(ctx) }
+                    Text(
+                        if (hasGms) tr(
+                            "语言包只在第一次使用时下载（韩语和目标语言各约 30MB），之后完全离线、没有次数和字数限制。韩文→中文会先转成英文再转中文，质量适合一般对话；游戏里被拆成碎片的句子效果有限。繁体中文暂不支持离线，会自动改用谷歌在线翻译。",
+                            "Language packs (~30MB each for Korean and the target) are downloaded once; afterwards translation is offline with no limits. Korean→Chinese pivots through English. Traditional Chinese falls back to Google online.",
+                        ) else tr(
+                            "这台设备没有 Google Play 服务，本机离线翻译用不了，会自动改用谷歌在线翻译。",
+                            "Google Play services not found - falling back to Google online.",
+                        ),
+                        modifier = Modifier.padding(16.dp, 8.dp),
+                    )
+                    OutlinedButton(
+                        enabled = hasGms,
+                        onClick = {
+                            mlMsg = tr("正在下载语言包…", "Downloading language packs…")
+                            MlKitBridge.prepare(p.target) { ok, info ->
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    mlMsg = if (ok) tr("语言包已就绪", "Language packs ready") else tr("下载失败：$info", "Download failed: $info")
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    ) { Text(tr("现在下载离线语言包（建议用 Wi-Fi）", "Download language packs now (Wi-Fi recommended)")) }
+                    if (mlMsg.isNotEmpty()) Text(mlMsg, modifier = Modifier.padding(16.dp, 8.dp))
+                    Text(tr("离线翻译由 Google ML Kit 提供。", "On-device translation powered by Google ML Kit."), modifier = Modifier.padding(16.dp, 0.dp))
+                }
+                "local" -> LocalModelSection()
                 "deepl" -> Field("DeepL Auth Key", p.deeplKey, true) { p.deeplKey = it }
                 "baidu" -> {
                     Field("AppID", p.baiduAppid) { p.baiduAppid = it }

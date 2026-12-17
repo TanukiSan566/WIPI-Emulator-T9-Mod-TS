@@ -38,3 +38,4 @@ demo/build/
 # macOS
 .DS_Store
 __pycache__/
+android/app/src/main/cpp/llama.cpp/

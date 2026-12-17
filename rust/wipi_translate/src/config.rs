@@ -11,7 +11,7 @@ pub struct Config {
     pub target: String,
     /// 번역 방식: "machine"(기계 번역) | "ai"(AI 번역). 두 기능은 설정도 따로 쓴다.
     pub translator: String,
-    /// 기계 번역 엔진: google | microsoft | deepl_free | deepl | baidu | youdao
+    /// 기계 번역 엔진: mlkit(기기 안, Android) | local(기기 안 Hy-MT 모델, Android) | google | deepl_free | deepl | baidu | youdao  (microsoft는 폐지 — google로 취급)
     pub engine: String,
     /// 주 엔진이 실패하면 키가 필요 없는 다른 엔진으로 넘어간다
     pub fallback: bool,

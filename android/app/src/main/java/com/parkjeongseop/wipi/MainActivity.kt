@@ -126,6 +126,7 @@ class MainActivity : ComponentActivity() {
 
         AppLog.init(this)
         WipiNative.init(this)
+        LocalMtBridge.init(this)
         library = GameLibrary(this)
         settings = Settings(this)
         haptics = Haptics(this)
@@ -146,6 +147,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         WipiNative.nativeStop()
+        LocalMtBridge.release()
         share?.exportAll()
         share = null
         AppLog.endSession("activity destroyed")
@@ -168,6 +170,7 @@ class MainActivity : ComponentActivity() {
 
         fun closeGame() {
             WipiNative.nativeStop()
+            LocalMtBridge.release()
             share?.exportAll()
             share = null
             AppLog.endSession("game closed")
@@ -237,7 +240,21 @@ class MainActivity : ComponentActivity() {
                         delay(250)
                     }
                 }
+                // 本机离线翻译：语言包还没下载就先下载（否则预翻译会白白退回谷歌在线、又被限流）
+                val tp = settings.translation
+                if (tp.translator != "ai" && tp.engine == "mlkit" && !MlKitBridge.isPrepared(tp.target)) {
+                    pretrText = tr("正在下载离线语言包（约 30–60MB）…", "Downloading offline language packs…")
+                    val err = withContext(Dispatchers.IO) { MlKitBridge.prepareBlocking(tp.target) }
+                    if (err != null) AppLog.e("mlkit prepare failed: $err")
+                }
+                // 本地模型：没下载就先提示，翻译会自动改用备用引擎；批量预翻译用 4 线程，结束后立刻释放内存
+                if (tp.translator != "ai" && tp.engine == "local") {
+                    LocalMtBridge.setBatchMode(true)
+                    if (!LocalMtBridge.isInstalled(this@MainActivity)) Toast.makeText(this@MainActivity, tr("本地模型还没下载，先用备用引擎", "Local model not downloaded, using fallback"), Toast.LENGTH_LONG).show()
+                }
                 val r = withContext(Dispatchers.IO) { WipiNative.nativeTranslateSource(dir, settings.translation.offlineConfigJson()) }
+                LocalMtBridge.setBatchMode(false)
+                LocalMtBridge.release()
                 poll.cancel()
                 pretrRunning = false
                 pretr = null
@@ -339,8 +356,8 @@ class MainActivity : ComponentActivity() {
                             if (pretrRunning) {
                                 TextButton(onClick = { WipiNative.nativeTranslateCancel() }) { Text(tr("现在就开始游戏", "Start now")) }
                             } else {
+                                TextButton(onClick = { runPretranslate(entry, 100) }) { Text(tr("全部翻译完再开始（推荐）", "Translate all, then start (recommended)")) }
                                 TextButton(onClick = { runPretranslate(entry, 20) }) { Text(tr("翻译约 20% 后开始", "Translate ~20%, then start")) }
-                                TextButton(onClick = { runPretranslate(entry, 100) }) { Text(tr("全部翻译完再开始", "Translate all, then start")) }
                                 TextButton(onClick = {
                                     if (pretrNever) settings.translation.askPretranslate = false
                                     pretr = null
