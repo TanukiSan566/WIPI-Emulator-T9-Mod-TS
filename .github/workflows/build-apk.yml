@@ -13,9 +13,19 @@ jobs:
         shell: bash
     env:
       LOGDIR: ${{ github.workspace }}/logs
+      # 免费 runner 只有约 7GB 内存：完整 LTO 的最后链接会被系统杀掉（退出码 143）。
+      # CI 里改用 thin LTO、并限制并行数。（本地发布构建仍用 Cargo.toml 里的完整 LTO）
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_BUILD_JOBS: "2"
     steps:
-      - name: Prepare log dir
-        run: mkdir -p "$LOGDIR"
+      - name: Prepare log dir, swap and memory monitor
+        run: |
+          mkdir -p "$LOGDIR"
+          sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile || true
+          free -m | tee "$LOGDIR/00-memory-start.log"
+          # 每 15 秒记录一次内存，被杀时能看到当时的占用
+          nohup bash -c 'while true; do echo "$(date +%T) $(free -m | awk "/Mem:/{print \"mem_used=\"\$3\"MB free=\"\$4\"MB\"} /Swap:/{print \"swap_used=\"\$3\"MB\"}" | tr "\n" " ")"; sleep 15; done' >> "$LOGDIR/00-memory-monitor.log" 2>&1 &
 
       # 仓库放在 wipi-translate/，wie 核心克隆到它的同级目录（rust/Cargo.toml 用 ../../wie 路径引用）
       - uses: actions/checkout@v5
@@ -51,11 +61,12 @@ jobs:
             "$SDKM" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0" | grep -v -E '^\[[= ]*\]' || true
             ls "$ANDROID_HOME/ndk"
             echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           } 2>&1 | tee "$LOGDIR/02-android-sdk.log"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -70,7 +81,7 @@ jobs:
         working-directory: wipi-translate/rust
         run: |
           set -o pipefail
-          cargo ndk -t arm64-v8a -t x86_64 --platform 26 \
+          cargo ndk -t arm64-v8a --platform 26 \
             -o ../android/app/src/main/jniLibs build --release -p wipi_android 2>&1 | tee "$LOGDIR/04-rust.log"
 
       - uses: gradle/actions/setup-gradle@v4
@@ -94,6 +105,13 @@ jobs:
         if: always()
         run: |
           bash "$GITHUB_WORKSPACE/wipi-translate/tools/collect-logs.sh" "$LOGDIR" "${{ job.status }}" || true
+          # 同时把「错误」部分直接显示在运行页面的 Summary 里（不用下载也能看到）
+          {
+            echo '## 构建日志（错误在前）'
+            echo '```'
+            sed -n '1,/第二部分/p' "$LOGDIR/build.log" | head -c 60000
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
 
       - uses: actions/upload-artifact@v4
         if: always()

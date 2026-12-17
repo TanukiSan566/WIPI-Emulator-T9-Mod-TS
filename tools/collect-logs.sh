@@ -24,6 +24,11 @@ ERR_RE='(^|[^a-zA-Z])(error(\[E[0-9]+\])?:|ERROR:|FAILED|panicked at|could not c
     fi
   done
   [ "$found" = 0 ] && echo "(没有匹配到错误关键字)"
+  echo "---- 系统是否杀过进程（OOM）----"
+  (sudo dmesg 2>/dev/null | grep -i -E 'out of memory|killed process|oom' | tail -n 10) || true
+  echo "---- 内存记录（最后 12 条）----"
+  tail -n 12 "$LOGDIR/00-memory-monitor.log" 2>/dev/null
+  echo "提示: 退出码 143/137 = 进程被系统终止，多半是内存不足或被取消"
   echo
   echo "################ 第二部分：构建信息 ################"
   echo "---- 环境 ----"
