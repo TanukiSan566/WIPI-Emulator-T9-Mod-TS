@@ -191,7 +191,7 @@ impl Engine for Microsoft {
     fn translate(&self, texts: &[String], target: &str) -> Result<Vec<String>> {
         let token = self.token()?;
         let url = format!(
-            "https://api-edge.cognitive.microsofttranslator.com/translate?from=&to={}&api-version=3.0&includeSentenceLength=true",
+            "https://api-edge.cognitive.microsofttranslator.com/translate?to={}&api-version=3.0&includeSentenceLength=true",
             url_encode(lang::microsoft(target))
         );
         let payload: Vec<Value> = texts.iter().map(|t| json!({ "Text": t })).collect();

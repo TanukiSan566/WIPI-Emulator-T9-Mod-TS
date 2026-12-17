@@ -340,6 +340,7 @@ pub fn start(
         if let Some(thread) = stale.thread.take() {
             let _ = thread.join();
         }
+        stale.platform.shutdown_audio();
     }
 
     let platform = Arc::new(MobilePlatform::new(data_dir, crate::SCREEN_WIDTH, crate::SCREEN_HEIGHT, soundfont_path));
@@ -476,5 +477,6 @@ pub fn stop() {
         if let Some(thread) = session.thread.take() {
             let _ = thread.join();
         }
+        session.platform.shutdown_audio();
     }
 }

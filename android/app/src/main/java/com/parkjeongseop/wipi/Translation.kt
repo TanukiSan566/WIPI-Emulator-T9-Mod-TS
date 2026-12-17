@@ -116,6 +116,8 @@ class TranslationPrefs(private val prefs: SharedPreferences) {
     var fallback by mutableStateOf0(flag("fallback", true)) { putFlag("fallback", it) }
     var waitOnMiss by mutableStateOf0(flag("waitOnMiss", true)) { putFlag("waitOnMiss", it) }
     var recordSource by mutableStateOf0(flag("recordSource", true)) { putFlag("recordSource", it) }
+    /** 开始游戏前询问是否先预翻译已记录的原文 */
+    var askPretranslate by mutableStateOf0(flag("askPretranslate", true)) { putFlag("askPretranslate", it) }
 
     // 기계 번역
     var engine by mutableStateOf0(str("engine", if (Locale.getDefault().country == "CN") "microsoft" else "google")) { put("engine", it) }
@@ -228,6 +230,7 @@ private fun TranslationHome(p: TranslationPrefs, onBack: () -> Unit, go: (TrPage
             SwitchItem(tr("先等译文再显示", "Wait for translation"), tr("新句子最多等约 1 秒，避免闪一下原文。", "Wait up to ~1s on first sight to avoid flashing the original."), p.waitOnMiss) { p.waitOnMiss = it }
 
             CategoryHeader(tr("游戏原文", "Game source text"))
+            SwitchItem(tr("开始游戏前询问预翻译", "Ask to pre-translate before playing"), tr("还有未翻译的原文时，开始游戏前问你要不要先翻一部分（约 20% 或全部），避免进游戏后卡顿。", "Offer to pre-translate recorded text before starting a game."), p.askPretranslate) { p.askPretranslate = it }
             SwitchItem(tr("记录游戏原文", "Record source text"), tr("每个游戏单独保存一份原文文件 source.txt（不重复）。", "Saves a per-game source.txt (deduplicated)."), p.recordSource) { p.recordSource = it }
             NavItem(tr("游戏原文与离线翻译", "Source text & offline translation"), tr("用机器翻译或 AI 把原文文件整个翻译，也可导出给外部 AI、再导入译文。", "Translate a game's source file in one go, or export/import.")) { go(TrPage.Source) }
         }

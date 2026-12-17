@@ -32,6 +32,8 @@ enum AppAudioCommand {
         pcm: f32,
         midi: f32,
     },
+    /// 游戏结束：停掉所有声音并结束音频线程（不能只靠发送端释放——有引用残留时循环的背景音乐会一直响）
+    Shutdown,
 }
 
 pub struct AudioEngine {
@@ -119,6 +121,16 @@ impl AudioEngine {
                             cleanup(&synth, &mut playback);
                         }
                     }
+                    AppAudioCommand::Shutdown => {
+                        for (_, mut playback) in std::mem::take(&mut playbacks) {
+                            cleanup(&synth, &mut playback);
+                        }
+                        pcm_player.set_volume(0.0);
+                        if let Some(midi_player) = &midi_player {
+                            midi_player.set_volume(0.0);
+                        }
+                        break;
+                    }
                     AppAudioCommand::SetVolume { pcm, midi } => {
                         pcm_player.set_volume(pcm.clamp(0.0, 1.0));
                         if let Some(midi_player) = &midi_player {
@@ -157,6 +169,11 @@ impl AudioEngine {
                 }
             }
         }
+    }
+
+    /// 停止所有声音并结束音频线程（之后的播放请求会被忽略）
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(AppAudioCommand::Shutdown);
     }
 
     /// 볼륨 설정 (0.0~1.0, 0이면 음소거) — PCM(효과음)/MIDI(배경음악) 분리

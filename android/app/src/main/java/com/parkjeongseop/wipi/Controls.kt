@@ -83,6 +83,7 @@ object ButtonMap {
         KeyEvent.KEYCODE_F1 to "CALL",
         KeyEvent.KEYCODE_F2 to "HANGUP",
         KeyEvent.KEYCODE_F3 to "PAUSE",
+        KeyEvent.KEYCODE_BACK to "CLR",
         KeyEvent.KEYCODE_BUTTON_A to "OK",
         KeyEvent.KEYCODE_BUTTON_B to "CLR",
         KeyEvent.KEYCODE_BUTTON_X to "*",
@@ -91,9 +92,9 @@ object ButtonMap {
         KeyEvent.KEYCODE_BUTTON_R1 to "SOFT_R",
     )
 
-    /** 시스템이 쓰는 키는 지정하지 않는다 (뒤로·홈·음량·전원) */
+    /** 시스템이 쓰는 키는 지정하지 않는다 (홈·음량·전원). 返回键可以映射；没有映射时仍是系统返回（暂停/退出） */
     fun assignable(keyCode: Int): Boolean = keyCode != KeyEvent.KEYCODE_UNKNOWN && keyCode !in setOf(
-        KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_HOME, KeyEvent.KEYCODE_APP_SWITCH, KeyEvent.KEYCODE_POWER,
+        KeyEvent.KEYCODE_HOME, KeyEvent.KEYCODE_APP_SWITCH, KeyEvent.KEYCODE_POWER,
         KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE,
     )
 

@@ -160,6 +160,16 @@ class Settings(context: Context) {
             prefs.edit { putString("buttonMap", ButtonMap.encode(value)) }
         }
 
+    init {
+        // 返回键现在可以映射：旧版本保存的映射补一次默认（返回键 → CLR），之后你清除就不会再补
+        if (!prefs.getBoolean("backMapped", false)) {
+            prefs.edit { putBoolean("backMapped", true) }
+            if (android.view.KeyEvent.KEYCODE_BACK !in buttonMapState.value) {
+                buttonMap = buttonMapState.value + (android.view.KeyEvent.KEYCODE_BACK to "CLR")
+            }
+        }
+    }
+
     /** 현재 설정 기준 유효 볼륨 (pcm, midi — 사운드 off면 0) */
     fun effectiveVolumes(): Pair<Float, Float> =
         if (soundEnabled) pcmVolume to midiVolume else 0f to 0f

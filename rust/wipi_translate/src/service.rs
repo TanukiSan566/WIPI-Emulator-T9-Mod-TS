@@ -21,6 +21,7 @@ const WORKERS: usize = 3;
 const BATCH_ITEMS: usize = 8;
 const BATCH_CHARS: usize = 1200;
 const FAIL_BACKOFF: Duration = Duration::from_secs(30);
+const ENGINE_COOLDOWN: Duration = Duration::from_secs(300);
 const BREAKER_THRESHOLD: u32 = 3;
 
 struct Slot {
@@ -38,6 +39,8 @@ pub struct Service {
     pub cfg: Config,
     pub cache: Cache,
     engines: Vec<(Box<dyn Engine>, Mutex<Option<Instant>>)>,
+    /// 每个引擎最近一次失败的时间：失败后一段时间内先跳过它，避免每一批都先等一次必然失败的请求
+    engine_down: Mutex<HashMap<&'static str, Instant>>,
     pending: Mutex<HashMap<String, Arc<Slot>>>,
     queue: Mutex<VecDeque<String>>,
     queue_cv: Condvar,
@@ -74,6 +77,7 @@ impl Service {
             cfg,
             cache,
             engines: engines.into_iter().map(|e| (e, Mutex::new(None))).collect(),
+            engine_down: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
             queue_cv: Condvar::new(),
@@ -99,7 +103,14 @@ impl Service {
     /// 한 묶음을 번역한다. 엔진을 차례로 시도하고 처음 성공한 결과를 돌려준다.
     pub fn translate_many(&self, texts: &[String]) -> Result<Vec<String>> {
         let mut last_err = None;
-        for (engine, last_call) in &self.engines {
+        let last_index = self.engines.len().saturating_sub(1);
+        for (i, (engine, last_call)) in self.engines.iter().enumerate() {
+            // 刚失败过的引擎先跳过（最后一个引擎不跳过，保证总有一个可试）
+            if i < last_index
+                && self.engine_down.lock().unwrap().get(engine.name()).is_some_and(|t| t.elapsed() < ENGINE_COOLDOWN)
+            {
+                continue;
+            }
             let wait = {
                 let mut last = last_call.lock().unwrap();
                 let wait = last.map(|t| min_interval(engine.name()).saturating_sub(t.elapsed())).unwrap_or_default();
@@ -111,11 +122,13 @@ impl Service {
             }
             match engine.translate(texts, &self.cfg.target) {
                 Ok(out) if out.len() == texts.len() => {
+                    self.engine_down.lock().unwrap().remove(engine.name());
                     return Ok(out.into_iter().zip(texts).map(|(t, original)| if t.trim().is_empty() { original.clone() } else { t }).collect());
                 }
                 Ok(_) => last_err = Some(anyhow::anyhow!("{}: result count mismatch", engine.name())),
                 Err(e) => {
                     tracing::warn!("translate engine {} failed: {e}", engine.name());
+                    self.engine_down.lock().unwrap().insert(engine.name(), Instant::now());
                     last_err = Some(e);
                 }
             }

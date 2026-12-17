@@ -89,6 +89,11 @@ fn real_now_ms() -> u64 {
 }
 
 impl MobilePlatform {
+    /// 游戏结束时调用：立即停掉所有声音
+    pub fn shutdown_audio(&self) {
+        self.audio_engine.shutdown();
+    }
+
     pub fn new(base_path: PathBuf, width: u32, height: u32, soundfont_path: Option<PathBuf>) -> Self {
         Self {
             font: Font::try_from_static(include_bytes!("../../assets/neodgm.ttf")).expect("bundled font"),

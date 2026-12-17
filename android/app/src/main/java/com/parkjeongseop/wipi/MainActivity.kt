@@ -25,6 +25,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -85,6 +86,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -104,6 +106,8 @@ private enum class Screen { Library, Emulator }
 object EmulatorHooks {
     var togglePause: (() -> Unit)? = null
     var paused = false
+    /** 设置/金手指页面打开时，按键留给界面（返回键才能关闭设置页） */
+    var overlay = false
 }
 
 class MainActivity : ComponentActivity() {
@@ -173,7 +177,79 @@ class MainActivity : ComponentActivity() {
             screen = Screen.Library
         }
 
+        // ── 开始游戏前的“预翻译”询问：先把已记录的原文翻一部分，避免进游戏后实时翻译卡顿 ──
+        var pretr by remember { mutableStateOf<GameEntry?>(null) }
+        var pretrStats by remember { mutableStateOf(longArrayOf(0, 0)) }
+        var pretrRunning by remember { mutableStateOf(false) }
+        var pretrProgress by remember { mutableStateOf(0f) }
+        var pretrText by remember { mutableStateOf("") }
+        var pretrNever by remember { mutableStateOf(false) }
+        val pretrScope = rememberCoroutineScope()
+
+        fun launchGame(entry: GameEntry) {
+            entry.dataDir.mkdirs()
+            if (start(entry, games)) {
+                errorMessage = null
+                cheats = CheatState(this@MainActivity, entry.id)
+                screen = Screen.Emulator
+            } else {
+                // 동기 실패는 형식 문제가 아니라 시작 자체 실패 (형식 오류는 로드 후 kind로 안내됨)
+                val message = pendingError() ?: getString(R.string.error_start_failed)
+                AppLog.e("start failed: $message")
+                AppLog.endSession("start failed")
+                share = null
+                errorMessage = message
+            }
+        }
+
+        fun playRequested(entry: GameEntry) {
+            val t = settings.translation
+            if (t.enabled && t.askPretranslate) {
+                val stats = WipiNative.nativeTranslateStats(entry.dataDir.absolutePath, t.target)
+                // 还有至少 5 句没翻译才问（第一次玩还没有原文记录，不会问）
+                if (stats.size >= 2 && stats[0] - stats[1] >= 5) {
+                    pretrStats = stats
+                    pretrNever = false
+                    pretrText = ""
+                    pretrProgress = 0f
+                    pretr = entry
+                    return
+                }
+            }
+            launchGame(entry)
+        }
+
+        /** percent=20：翻到约 20% 就开始游戏（译文继续在游戏里实时补）；percent=100：全部翻完再开始 */
+        fun runPretranslate(entry: GameEntry, percent: Int) {
+            if (pretrNever) settings.translation.askPretranslate = false
+            pretrRunning = true
+            pretrProgress = 0f
+            val dir = entry.dataDir.absolutePath
+            pretrScope.launch {
+                val poll = launch {
+                    while (isActive) {
+                        val pr = WipiNative.nativeTranslateProgress()
+                        if (pr.size >= 2 && pr[1] > 0) {
+                            pretrProgress = pr[0].toFloat() / pr[1]
+                            pretrText = "${pr[0]} / ${pr[1]}"
+                            if (percent < 100 && pr[0] * 100 >= pr[1] * percent) WipiNative.nativeTranslateCancel()
+                        }
+                        delay(250)
+                    }
+                }
+                val r = withContext(Dispatchers.IO) { WipiNative.nativeTranslateSource(dir, settings.translation.offlineConfigJson()) }
+                poll.cancel()
+                pretrRunning = false
+                pretr = null
+                if (r.startsWith("error:")) {
+                    Toast.makeText(this@MainActivity, tr("预翻译失败，直接开始游戏：${r.removePrefix("error:")}", "Pre-translation failed, starting anyway: ${r.removePrefix("error:")}"), Toast.LENGTH_LONG).show()
+                }
+                launchGame(entry)
+            }
+        }
+
         emulatorActive = screen == Screen.Emulator
+        androidx.compose.runtime.SideEffect { EmulatorHooks.overlay = showSettings || showCheats }
 
         Box(modifier = Modifier.fillMaxSize()) {
             when (screen) {
@@ -181,21 +257,7 @@ class MainActivity : ComponentActivity() {
                     games = games,
                     error = errorMessage,
                     onDismissError = { errorMessage = null },
-                    onPlay = { entry ->
-                        entry.dataDir.mkdirs()
-                        if (start(entry, games)) {
-                            errorMessage = null
-                            cheats = CheatState(this@MainActivity, entry.id)
-                            screen = Screen.Emulator
-                        } else {
-                            // 동기 실패는 형식 문제가 아니라 시작 자체 실패 (형식 오류는 로드 후 kind로 안내됨)
-                            val message = pendingError() ?: getString(R.string.error_start_failed)
-                            AppLog.e("start failed: $message")
-                            AppLog.endSession("start failed")
-                            share = null
-                            errorMessage = message
-                        }
-                    },
+                    onPlay = { entry -> playRequested(entry) },
                     onImport = { uri ->
                         val entry = library.importGame(uri)
                         games = library.list()
@@ -245,6 +307,49 @@ class MainActivity : ComponentActivity() {
             // 치트도 오버레이 — 일시정지 메뉴에서 열고, 닫으면 일시정지 메뉴로 돌아간다
             if (showCheats) {
                 cheats?.let { CheatScreen(state = it, onClose = { showCheats = false }) }
+            }
+
+            pretr?.let { entry ->
+                val untranslated = pretrStats[0] - pretrStats[1]
+                AlertDialog(
+                    onDismissRequest = { if (!pretrRunning) pretr = null },
+                    title = { Text(tr("先预翻译再开始？", "Pre-translate first?")) },
+                    text = {
+                        Column {
+                            Text(tr(
+                                "这个游戏已记录 ${pretrStats[0]} 句原文，还有 $untranslated 句没翻译。游戏里第一次遇到的句子要现翻，会有点卡；先翻一部分，开头会更流畅。按句子在游戏里出现的顺序翻，先翻开头的内容。",
+                                "$untranslated of ${pretrStats[0]} recorded lines are not translated yet. Translating some first avoids stutter at the start.",
+                            ))
+                            if (pretrRunning) {
+                                androidx.compose.material3.LinearProgressIndicator(progress = { pretrProgress }, modifier = Modifier.fillMaxWidth().padding(top = 12.dp))
+                                Text(pretrText, modifier = Modifier.padding(top = 4.dp))
+                            } else {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(top = 8.dp).clickable { pretrNever = !pretrNever },
+                                ) {
+                                    androidx.compose.material3.Checkbox(checked = pretrNever, onCheckedChange = { pretrNever = it })
+                                    Text(tr("以后不再询问（可在翻译设置里重新打开）", "Don't ask again"))
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Column(horizontalAlignment = Alignment.End) {
+                            if (pretrRunning) {
+                                TextButton(onClick = { WipiNative.nativeTranslateCancel() }) { Text(tr("现在就开始游戏", "Start now")) }
+                            } else {
+                                TextButton(onClick = { runPretranslate(entry, 20) }) { Text(tr("翻译约 20% 后开始", "Translate ~20%, then start")) }
+                                TextButton(onClick = { runPretranslate(entry, 100) }) { Text(tr("全部翻译完再开始", "Translate all, then start")) }
+                                TextButton(onClick = {
+                                    if (pretrNever) settings.translation.askPretranslate = false
+                                    pretr = null
+                                    launchGame(entry)
+                                }) { Text(tr("直接开始", "Start without")) }
+                            }
+                        }
+                    },
+                )
             }
 
             if (askStorage) {
@@ -366,14 +471,8 @@ class MainActivity : ComponentActivity() {
             return true
         }
         if (!emulatorActive && LibraryKeys.listener?.invoke(event) == true) return true
-        if (emulatorActive && !EmulatorHooks.paused) {
-            // 返回键 → 游戏的 CLR（不再触发暂停；手势返回和暂停按钮仍可暂停）
-            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-                if (event.action == KeyEvent.ACTION_DOWN) { if (event.repeatCount == 0) pressSource(event.keyCode, "CLR") }
-                else releaseSource(event.keyCode)
-                return true
-            }
-            // 已映射的按键（含中间键、右键）直接交给游戏，不经过界面焦点，避免点到暂停按钮
+        if (emulatorActive && !EmulatorHooks.paused && !EmulatorHooks.overlay) {
+            // 已映射的按键（含返回键、中间键、右键）直接交给游戏；返回键没映射时才走系统返回
             if (settings.buttonMap.containsKey(event.keyCode)) {
                 if (event.action == KeyEvent.ACTION_DOWN) onKeyDown(event.keyCode, event) else onKeyUp(event.keyCode, event)
                 return true
@@ -704,9 +803,9 @@ class MainActivity : ComponentActivity() {
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text(stringResource(R.string.app_name)) },
+                    title = { Text(stringResource(R.string.app_name), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 20.sp) },
                     actions = {
-                        TextButton(onClick = { folderPicker.launch(null) }) { Text(tr("批量导入", "Folder")) }
+                        TextButton(onClick = { folderPicker.launch(null) }) { Text(tr("批量导入", "Folder"), fontSize = 13.sp) }
                         IconButton(onClick = {
                             picker.launch(arrayOf("application/zip", "application/java-archive", "application/octet-stream"))
                         }) { Icon(Icons.Filled.Add, stringResource(R.string.action_add_game)) }
@@ -742,6 +841,9 @@ class MainActivity : ComponentActivity() {
                         keysEnabled = keysEnabled && menuTarget == null && deleteTarget == null && importError == null && busy == null,
                         onPlay = onPlay,
                         onMenu = { menuScreen = declaredScreen(it); menuTarget = it },
+                        onImportFolder = { folderPicker.launch(null) },
+                        onAddGame = { picker.launch(arrayOf("application/zip", "application/java-archive", "application/octet-stream")) },
+                        onSettings = onSettings,
                     ) { game ->
                                 DropdownMenu(expanded = menuTarget?.id == game.id, onDismissRequest = { menuTarget = null }) {
                                     if (menuScreen != 0) {

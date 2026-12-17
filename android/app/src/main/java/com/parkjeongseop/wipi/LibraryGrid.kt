@@ -12,16 +12,19 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,14 +62,28 @@ private fun sortKey(name: String): Pair<Char, String> {
 private fun formatSize(bytes: Long): String =
     if (bytes >= 1024 * 1024) String.format("%.1f MB", bytes / 1048576.0) else "${(bytes + 1023) / 1024} KB"
 
+private val WHEEL_CURRENT = Color(0xFFFFD600)
+private const val WHEEL_SLOTS = 5
+
 /**
  * Doja 风格的分页列表：每页 5 行（编号 + 图标 + 名称 + 大小），选中项高亮边框，
- * 右侧字母条（ABC 排序时可触摸滑动定位），底部 “< 第 x/y 页 共 n 个 >” 翻页栏。
- * 实体键：上下逐个移动（长按加速），左右整页翻（长按连续翻），确认键启动，菜单键打开菜单。
+ * 右侧字母轮盘（只列出有游戏的字母，当前字母黄色放大，上下拖动/点按切换）+ 位置进度条，
+ * 底部 “< 第 x/y 页 共 n 个 >” 翻页栏。
+ * 实体键：上下逐个移动，长按加速并跨页、首尾循环；左右整页翻；确认键启动；
+ * 左软键/菜单键：轻按 = 当前游戏菜单，长按 = 主菜单（排序、跳页、导入、设置）。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun GameGrid(games: List<GameEntry>, keysEnabled: Boolean, onPlay: (GameEntry) -> Unit, onMenu: (GameEntry) -> Unit, menu: @Composable (GameEntry) -> Unit) {
+fun GameGrid(
+    games: List<GameEntry>,
+    keysEnabled: Boolean,
+    onPlay: (GameEntry) -> Unit,
+    onMenu: (GameEntry) -> Unit,
+    onImportFolder: () -> Unit = {},
+    onAddGame: () -> Unit = {},
+    onSettings: () -> Unit = {},
+    menu: @Composable (GameEntry) -> Unit,
+) {
     val prefs = LocalContext.current.getSharedPreferences("settings", Context.MODE_PRIVATE)
     var sort by remember { mutableStateOf(prefs.getString("librarySort", "abc") ?: "abc") }
     val sorted = remember(games, sort) {
@@ -77,47 +94,70 @@ fun GameGrid(games: List<GameEntry>, keysEnabled: Boolean, onPlay: (GameEntry) -
         }
     }
     var selected by remember(sort) { mutableIntStateOf(0) }
+    var mainMenu by remember { mutableStateOf(false) }
+    var jumpDialog by remember { mutableStateOf(false) }
     val index = selected.coerceIn(0, (sorted.size - 1).coerceAtLeast(0))
     val pageCount = ((sorted.size + PAGE_SIZE - 1) / PAGE_SIZE).coerceAtLeast(1)
     val page = index / PAGE_SIZE
     val currentLetter = sorted.getOrNull(index)?.let { sortKey(it.name).first }
+    // 轮盘上只放有游戏的字母（没有死停靠点）
+    val activeLetters = remember(sorted, sort) {
+        if (sort != "abc") emptyList() else LETTERS.filter { l -> sorted.any { sortKey(it.name).first == l } }
+    }
 
     fun movePage(delta: Int) {
         selected = (index + delta * PAGE_SIZE).coerceIn(0, sorted.lastIndex.coerceAtLeast(0))
     }
 
-    DisposableEffect(keysEnabled, sorted) {
+    val softKey = remember { booleanArrayOf(false, false) } // [按下中, 已触发长按]
+    val overlayOpen = mainMenu || jumpDialog
+
+    DisposableEffect(keysEnabled, sorted, overlayOpen) {
         val handler: (KeyEvent) -> Boolean = { e ->
             val down = e.action == KeyEvent.ACTION_DOWN
             val current = selected.coerceIn(0, sorted.lastIndex)
-            // 长按上下逐渐加速（最多 10 倍）；左右短按翻一页，长按加速连翻
+            val last = sorted.lastIndex
+            // 长按时越过首尾回绕到另一端（短按停在首尾）
+            fun move(delta: Int): Int {
+                val t = current + delta
+                return when {
+                    t > last -> if (e.repeatCount > 0 && current == last) 0 else last
+                    t < 0 -> if (e.repeatCount > 0 && current == 0) last else 0
+                    else -> t
+                }
+            }
             val speed = 1 + (e.repeatCount / 6).coerceAtMost(9)
+            val pageSpeed = 1 + (e.repeatCount / 6).coerceAtMost(5)
             val delta = when (e.keyCode) {
                 KeyEvent.KEYCODE_DPAD_UP -> -speed
                 KeyEvent.KEYCODE_DPAD_DOWN -> speed
-                KeyEvent.KEYCODE_DPAD_LEFT -> -PAGE_SIZE * (1 + (e.repeatCount / 6).coerceAtMost(5))
-                KeyEvent.KEYCODE_DPAD_RIGHT -> PAGE_SIZE * (1 + (e.repeatCount / 6).coerceAtMost(5))
-                KeyEvent.KEYCODE_PAGE_UP -> -PAGE_SIZE
-                KeyEvent.KEYCODE_PAGE_DOWN -> PAGE_SIZE
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_PAGE_UP -> -PAGE_SIZE * pageSpeed
+                KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_PAGE_DOWN -> PAGE_SIZE * pageSpeed
                 else -> null
             }
             when {
                 delta != null -> {
-                    if (down) selected = (current + delta).coerceIn(0, sorted.lastIndex)
+                    if (down) selected = move(delta)
                     true
                 }
                 e.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || e.keyCode == KeyEvent.KEYCODE_ENTER -> {
                     if (!down) onPlay(sorted[current])
                     true
                 }
-                e.keyCode == KeyEvent.KEYCODE_MENU -> {
-                    if (!down) onMenu(sorted[current])
+                e.keyCode == KeyEvent.KEYCODE_MENU || e.keyCode == KeyEvent.KEYCODE_SOFT_LEFT -> {
+                    if (down) {
+                        if (e.repeatCount == 0) { softKey[0] = true; softKey[1] = false }
+                        else if (softKey[0] && !softKey[1]) { softKey[1] = true; mainMenu = true } // 长按 = 主菜单
+                    } else {
+                        if (softKey[0] && !softKey[1]) onMenu(sorted[current]) // 轻按 = 游戏菜单
+                        softKey[0] = false; softKey[1] = false
+                    }
                     true
                 }
                 else -> false
             }
         }
-        LibraryKeys.listener = if (!keysEnabled || sorted.isEmpty()) null else handler
+        LibraryKeys.listener = if (!keysEnabled || sorted.isEmpty() || overlayOpen) null else handler
         onDispose { LibraryKeys.listener = null }
     }
 
@@ -129,6 +169,21 @@ fun GameGrid(games: List<GameEntry>, keysEnabled: Boolean, onPlay: (GameEntry) -
                     sort = id
                     prefs.edit().putString("librarySort", id).apply()
                 }) { Text(if (sort == id) "● $label" else label) }
+            }
+            Box {
+                TextButton(onClick = { mainMenu = true }) { Text("⋮", fontSize = 18.sp) }
+                DropdownMenu(expanded = mainMenu, onDismissRequest = { mainMenu = false }) {
+                    listOf("date" to tr("按日期排序", "Sort by date"), "abc" to tr("按 ABC 排序", "Sort by ABC"), "size" to tr("按大小排序", "Sort by size")).forEach { (id, label) ->
+                        DropdownMenuItem(text = { Text(if (sort == id) "● $label" else label) }, onClick = {
+                            sort = id; prefs.edit().putString("librarySort", id).apply(); mainMenu = false
+                        })
+                    }
+                    HorizontalDivider()
+                    DropdownMenuItem(text = { Text(tr("跳转到页…", "Go to page…")) }, onClick = { mainMenu = false; jumpDialog = true })
+                    DropdownMenuItem(text = { Text(tr("批量导入文件夹", "Import folder")) }, onClick = { mainMenu = false; onImportFolder() })
+                    DropdownMenuItem(text = { Text(tr("添加游戏", "Add game")) }, onClick = { mainMenu = false; onAddGame() })
+                    DropdownMenuItem(text = { Text(tr("设置 / 按键映射", "Settings / key mapping")) }, onClick = { mainMenu = false; onSettings() })
+                }
             }
         }
         Row(Modifier.weight(1f).fillMaxWidth()) {
@@ -191,37 +246,71 @@ fun GameGrid(games: List<GameEntry>, keysEnabled: Boolean, onPlay: (GameEntry) -
                     }
                 }
             }
-            if (sort == "abc") {
-                // 右侧字母条：当前字母放大高亮；按住上下滑动即可定位
-                Column(
-                    Modifier.width(26.dp).fillMaxHeight().pointerInput(sorted) {
-                        fun jump(y: Float) {
-                            val letter = (y / size.height * LETTERS.size).toInt().coerceIn(0, LETTERS.lastIndex)
-                            val target = sorted.indexOfFirst { LETTERS.indexOf(sortKey(it.name).first) >= letter }
-                            selected = if (target < 0) sorted.lastIndex else target
-                        }
-                        awaitEachGesture {
-                            jump(awaitFirstDown().position.y)
-                            while (true) {
-                                val change = awaitPointerEvent().changes.firstOrNull() ?: break
-                                if (!change.pressed) break
-                                jump(change.position.y)
-                                change.consume()
+            if (sort == "abc" && activeLetters.isNotEmpty()) {
+                // 右侧字母轮盘：5 个字母，当前字母黄色放大；上下拖动逐个切换，点按直接跳
+                val n = activeLetters.size
+                val cur = activeLetters.indexOf(currentLetter).coerceAtLeast(0)
+                val start = if (n <= WHEEL_SLOTS) 0 else (cur - 1).coerceIn(0, n - WHEEL_SLOTS)
+                Row(Modifier.fillMaxHeight()) {
+                    Column(
+                        Modifier.width(34.dp).fillMaxHeight().pointerInput(activeLetters, sorted) {
+                            fun letterNow(): Int =
+                                activeLetters.indexOf(sortKey(sorted[selected.coerceIn(0, sorted.lastIndex)].name).first).coerceAtLeast(0)
+                            fun jumpTo(letterIdx: Int) {
+                                val letter = activeLetters[letterIdx.coerceIn(0, activeLetters.lastIndex)]
+                                val target = sorted.indexOfFirst { sortKey(it.name).first == letter }
+                                if (target >= 0) selected = target
+                            }
+                            awaitEachGesture {
+                                val down = awaitFirstDown()
+                                val cell = size.height / WHEEL_SLOTS.toFloat()
+                                val wheelStart = if (n <= WHEEL_SLOTS) 0 else (letterNow() - 1).coerceIn(0, n - WHEEL_SLOTS)
+                                var moved = false
+                                var acc = 0f
+                                var lastY = down.position.y
+                                while (true) {
+                                    val change = awaitPointerEvent().changes.firstOrNull() ?: break
+                                    if (!change.pressed) break
+                                    val y = change.position.y
+                                    if (!moved && kotlin.math.abs(y - down.position.y) > viewConfiguration.touchSlop) {
+                                        moved = true
+                                        lastY = y
+                                        continue
+                                    }
+                                    if (moved) {
+                                        acc += -(y - lastY) / cell * 1.4f
+                                        lastY = y
+                                        while (kotlin.math.abs(acc) >= 1f) {
+                                            val s = if (acc > 0) 1 else -1
+                                            jumpTo(letterNow() + s)
+                                            acc -= s
+                                        }
+                                        change.consume()
+                                    }
+                                }
+                                if (!moved) jumpTo(wheelStart + (down.position.y / cell).toInt().coerceIn(0, WHEEL_SLOTS - 1))
+                            }
+                        },
+                    ) {
+                        for (slot in 0 until minOf(WHEEL_SLOTS, n)) {
+                            val letter = activeLetters[start + slot]
+                            val on = letter == currentLetter
+                            Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
+                                Text(
+                                    letter.toString(),
+                                    fontSize = if (on) 28.sp else 15.sp,
+                                    fontWeight = if (on) FontWeight.ExtraBold else FontWeight.Normal,
+                                    color = if (on) WHEEL_CURRENT else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
-                    },
-                ) {
-                    LETTERS.forEach {
-                        val on = it == currentLetter
-                        Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
-                            Text(
-                                it.toString(),
-                                fontSize = if (on) 15.sp else 9.sp,
-                                lineHeight = if (on) 16.sp else 10.sp,
-                                fontWeight = if (on) FontWeight.ExtraBold else FontWeight.Normal,
-                                color = if (on) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                    }
+                    // 位置条：当前游戏在整个库里的位置
+                    val progress = if (sorted.size <= 1) 0f else index / (sorted.size - 1).toFloat()
+                    Column(Modifier.width(4.dp).fillMaxHeight().padding(vertical = 6.dp).background(MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))) {
+                        Spacer(Modifier.weight(progress.coerceAtLeast(0.0001f)))
+                        Box(Modifier.fillMaxWidth().height(22.dp).background(WHEEL_CURRENT))
+                        Spacer(Modifier.weight((1f - progress).coerceAtLeast(0.0001f)))
                     }
                 }
             }
@@ -234,12 +323,34 @@ fun GameGrid(games: List<GameEntry>, keysEnabled: Boolean, onPlay: (GameEntry) -
             TextButton(onClick = { movePage(-1) }, enabled = page > 0) { Text("◀", fontSize = 18.sp, color = accent) }
             Text(
                 tr("第${page + 1}/${pageCount}页 共${sorted.size}个", "Page ${page + 1}/$pageCount · ${sorted.size} games"),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).clickable { jumpDialog = true },
                 textAlign = TextAlign.Center,
                 fontSize = 14.sp,
             )
             TextButton(onClick = { movePage(1) }, enabled = page < pageCount - 1) { Text("▶", fontSize = 18.sp, color = accent) }
         }
+    }
+
+    if (jumpDialog) {
+        var text by remember { mutableStateOf("") }
+        val go = {
+            text.toIntOrNull()?.let { n -> selected = ((n.coerceIn(1, pageCount) - 1) * PAGE_SIZE).coerceAtMost(sorted.lastIndex) }
+            jumpDialog = false
+        }
+        AlertDialog(
+            onDismissRequest = { jumpDialog = false },
+            title = { Text(tr("跳转到页（1–$pageCount）", "Go to page (1–$pageCount)")) },
+            text = {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it.filter(Char::isDigit).take(5) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+            },
+            confirmButton = { TextButton(onClick = go) { Text(tr("跳转", "Go")) } },
+            dismissButton = { TextButton(onClick = { jumpDialog = false }) { Text(tr("取消", "Cancel")) } },
+        )
     }
 }
 
