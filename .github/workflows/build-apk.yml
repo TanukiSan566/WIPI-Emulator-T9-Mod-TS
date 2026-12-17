@@ -1,0 +1,66 @@
+name: build-apk
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # 仓库放在 wipi-translate/，wie 核心克隆到它的同级目录（rust/Cargo.toml 用 ../../wie 路径引用）
+      - uses: actions/checkout@v4
+        with:
+          path: wipi-translate
+
+      - name: Clone wie core and apply text-hook patch
+        run: |
+          git clone https://github.com/ParkJeongseop/wie.git wie
+          cd wie
+          git checkout 2290ffff
+          git apply ../wipi-translate/patches/wie-text-hook.patch
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install NDK
+        run: |
+          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wipi-translate/rust
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build native library
+        working-directory: wipi-translate/rust
+        run: |
+          cargo ndk -t arm64-v8a -t x86_64 --platform 26 \
+            -o ../android/app/src/main/jniLibs build --release -p wipi_android
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Build APK
+        working-directory: wipi-translate/android
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          gradle assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wipi-translate-apk
+          path: wipi-translate/android/app/build/outputs/apk/debug/app-debug.apk

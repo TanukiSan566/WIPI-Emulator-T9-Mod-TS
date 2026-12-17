@@ -1,0 +1,17 @@
+[package]
+name = "wipi_translate"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+encoding_rs = "0.8"
+md5 = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tracing = "0.1"
+ureq = "2"
+wie_backend = { workspace = true }
+zip = { version = "2", default-features = false, features = ["deflate"] }
