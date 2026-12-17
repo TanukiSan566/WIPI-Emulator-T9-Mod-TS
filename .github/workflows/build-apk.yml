@@ -8,30 +8,50 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      LOGDIR: ${{ github.workspace }}/logs
     steps:
+      - name: Prepare log dir
+        run: mkdir -p "$LOGDIR"
+
       # 仓库放在 wipi-translate/，wie 核心克隆到它的同级目录（rust/Cargo.toml 用 ../../wie 路径引用）
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: wipi-translate
 
       - name: Clone wie core and apply text-hook patch
         run: |
-          git clone https://github.com/ParkJeongseop/wie.git wie
-          cd wie
-          git checkout 2290ffff
-          git apply ../wipi-translate/patches/wie-text-hook.patch
+          set -o pipefail
+          {
+            git clone https://github.com/ParkJeongseop/wie.git wie
+            cd wie
+            git checkout 2290ffff
+            git apply --verbose ../wipi-translate/patches/wie-text-hook.patch
+          } 2>&1 | tee "$LOGDIR/01-wie.log"
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install NDK
+      # 不用 android-actions/setup-android（它会去装已不存在的 'tools' 包而失败）。
+      # ubuntu-latest 自带 Android SDK 和 sdkmanager，直接用。
+      - name: Install Android NDK and platform
         run: |
-          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          set -o pipefail
+          {
+            echo "ANDROID_HOME=$ANDROID_HOME"
+            SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager)"
+            echo "sdkmanager=$SDKM"
+            yes | "$SDKM" --licenses > /dev/null || true
+            "$SDKM" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0" | grep -v -E '^\[[= ]*\]' || true
+            ls "$ANDROID_HOME/ndk"
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          } 2>&1 | tee "$LOGDIR/02-android-sdk.log"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -42,13 +62,16 @@ jobs:
           workspaces: wipi-translate/rust
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: |
+          set -o pipefail
+          cargo install cargo-ndk --locked 2>&1 | tee "$LOGDIR/03-cargo-ndk.log"
 
       - name: Build native library
         working-directory: wipi-translate/rust
         run: |
+          set -o pipefail
           cargo ndk -t arm64-v8a -t x86_64 --platform 26 \
-            -o ../android/app/src/main/jniLibs build --release -p wipi_android
+            -o ../android/app/src/main/jniLibs build --release -p wipi_android 2>&1 | tee "$LOGDIR/04-rust.log"
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -57,10 +80,24 @@ jobs:
       - name: Build APK
         working-directory: wipi-translate/android
         run: |
+          set -o pipefail
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          gradle assembleDebug
+          gradle assembleDebug --stacktrace 2>&1 | tee "$LOGDIR/05-gradle.log"
 
       - uses: actions/upload-artifact@v4
         with:
           name: wipi-translate-apk
           path: wipi-translate/android/app/build/outputs/apk/debug/app-debug.apk
+
+      # 成功或失败都会执行：把日志整理成 build.log（前面错误，后面构建信息），打包成 build-logs.zip
+      - name: Collect logs
+        if: always()
+        run: |
+          bash "$GITHUB_WORKSPACE/wipi-translate/tools/collect-logs.sh" "$LOGDIR" "${{ job.status }}" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: logs/
+          retention-days: 30
