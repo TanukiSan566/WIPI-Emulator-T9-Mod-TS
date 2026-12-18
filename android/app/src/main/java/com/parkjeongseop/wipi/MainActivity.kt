@@ -952,7 +952,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     busy = null
-                    AppLog.i("txt: numbered import -> $r")
+                    AppLog.i("txt: numbered import game=${game.name} id=${game.id} target=$target -> $r; recorded-with-translation=${lastImportStat.removePrefix("ok:")}")
                     toast(
                         if (r.startsWith("ok:")) tr("导入完成（写入/认出）：${r.removePrefix("ok:")}；已记录原文中有译文：${lastImportStat.removePrefix("ok:")}", "Imported (changed/matched): ${r.removePrefix("ok:")}; recorded lines with translation: ${lastImportStat.removePrefix("ok:")}")
                         else tr("导入失败：${r.removePrefix("error:")}", "Import failed: ${r.removePrefix("error:")}"),

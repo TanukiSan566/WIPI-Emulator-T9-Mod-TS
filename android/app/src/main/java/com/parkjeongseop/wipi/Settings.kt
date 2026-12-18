@@ -105,6 +105,11 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("saveLog", true)
         set(value) = prefs.edit { putBoolean("saveLog", value) }
 
+    /** 翻译诊断日志：游戏结束时把「译文库条目数、游戏画出的文字是否命中」写进会话日志（AppLog 直接读这个键） */
+    var translateDiag: Boolean
+        get() = prefs.getBoolean("translateDiag", true)
+        set(value) = prefs.edit { putBoolean("translateDiag", value) }
+
     /** 是否已经问过存储权限（只在第一次启动时问） */
     var storagePrompted: Boolean
         get() = prefs.getBoolean("storagePrompted", false)
@@ -341,6 +346,7 @@ private fun SettingsPage(
     var showPerformance by remember { mutableStateOf(settings.showPerformance) }
     var saveTxt by remember { mutableStateOf(settings.saveTxt) }
     var saveLog by remember { mutableStateOf(settings.saveLog) }
+    var translateDiag by remember { mutableStateOf(settings.translateDiag) }
 
     // 从系统授权页回来时刷新权限状态
     val context = LocalContext.current
@@ -521,6 +527,23 @@ private fun SettingsPage(
                     Switch(checked = saveLog, onCheckedChange = {
                         saveLog = it
                         settings.saveLog = it
+                    })
+                },
+            )
+            ListItem(
+                headlineContent = { Text(tr("翻译诊断日志", "Translation diagnostics log")) },
+                supportingContent = {
+                    Text(
+                        tr(
+                            "每局结束时在日志里记录译文库条目数，以及游戏画出的文字有没有命中译文，用来排查“导入了译文却不生效”。需要同时打开上面的保存日志；日志总容量超过 10MB 会自动清理旧文件。",
+                            "At the end of each game, writes how many translations are loaded and whether the on-screen text matched them. Requires Save log above. Old logs are removed once the total exceeds 10 MB.",
+                        ),
+                    )
+                },
+                trailingContent = {
+                    Switch(checked = translateDiag, onCheckedChange = {
+                        translateDiag = it
+                        settings.translateDiag = it
                     })
                 },
             )

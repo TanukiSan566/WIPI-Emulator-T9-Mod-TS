@@ -54,6 +54,34 @@ object AppLog {
     private fun enabled(context: Context): Boolean =
         context.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean("saveLog", true)
 
+    private fun diagEnabled(context: Context): Boolean =
+        context.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean("translateDiag", true)
+
+    /**
+     * 游戏之外的事件（导入/导出译文、游戏库同步等）以前没有会话日志、直接被丢掉，现在写进 log/events.log。
+     * 单个文件超过 512KB 就改名成 events-old.log（再旧的覆盖掉）；它们和别的日志一起受总容量 10MB 的清理约束。
+     */
+    private var writingEvent = false
+
+    private fun writeEvent(text: String) {
+        val context = appContext ?: return
+        // logDirOrNull → ensureDirs 自己也可能写日志，防止递归
+        if (writingEvent) return
+        writingEvent = true
+        try {
+            val dir = logDirOrNull(context) ?: return
+            val file = File(dir, "events.log")
+            if (file.length() > 512 * 1024) {
+                val old = File(dir, "events-old.log")
+                old.delete()
+                file.renameTo(old)
+            }
+            file.appendText(text)
+        } finally {
+            writingEvent = false
+        }
+    }
+
     private fun logDirOrNull(context: Context): File? =
         if (enabled(context) && SharedFiles.ensureDirs(context)) SharedFiles.logDir() else null
 
@@ -107,9 +135,10 @@ object AppLog {
             'W' -> Log.w(TAG, message)
             else -> Log.i(TAG, message)
         }
-        val file = sessionFile ?: return
+        val text = "[" + clock() + "] " + level + " " + message + "\n" + (error?.let { stackText(it) } ?: "")
         try {
-            file.appendText("[" + clock() + "] " + level + " " + message + "\n" + (error?.let { stackText(it) } ?: ""))
+            val file = sessionFile
+            if (file != null) file.appendText(text) else writeEvent(text)
         } catch (ex: Exception) {
             // 写日志失败不影响游戏
         }
@@ -123,6 +152,16 @@ object AppLog {
         appContext?.getSharedPreferences("applog", Context.MODE_PRIVATE)?.edit()?.remove("openSession")?.apply()
         try {
             file.appendText("[" + clock() + "] END: " + reason + "\n")
+            // 翻译诊断：译文库条目数 + 游戏画出的文字是否命中（设置里的「翻译诊断日志」开关）
+            try {
+                val ctx = appContext
+                if (ctx != null && diagEnabled(ctx)) {
+                    val diag = WipiNative.nativeTranslateDiag()
+                    if (diag.isNotBlank()) file.appendText("\n----- translate diag -----\n" + diag)
+                }
+            } catch (e: Throwable) {
+                // 原生库没加载等情况：忽略
+            }
             val worker = Thread {
                 try {
                     val lines = logcatSince(since)

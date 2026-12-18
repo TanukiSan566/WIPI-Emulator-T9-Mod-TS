@@ -112,6 +112,8 @@ object WipiNative {
 
     /** 번역 저장소 → translated.<언어>.txt (원문과 줄 번호 동일). "ok:번역/전체" | "error:..." */
     external fun nativeTranslateExport(dataDir: String, target: String): String
+    /** 翻译诊断报告：译文库条目数 + 游戏画出的文字是否命中（游戏结束后仍可取到最后一局的） */
+    external fun nativeTranslateDiag(): String
 
     /** translated.<언어>.txt → 번역 저장소. "ok:바뀐 줄" | "error:..." */
     external fun nativeTranslateImport(dataDir: String, target: String): String

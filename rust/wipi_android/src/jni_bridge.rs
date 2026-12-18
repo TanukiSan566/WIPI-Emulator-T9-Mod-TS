@@ -521,6 +521,13 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateExp
     to_jstring(&mut env, &msg)
 }
 
+/// 번역 진단 보고서(게임 중이거나 방금 끝난 판): 译文库条目数、游戏画出的文字是否命中。호스트가 로그에 붙인다.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateDiag<'a>(mut env: JNIEnv<'a>, _class: JClass) -> JString<'a> {
+    let msg = wipi_translate::diag_report();
+    to_jstring(&mut env, &msg)
+}
+
 /// 외부에서 번역한 `translated.<언어>.txt`(원문과 줄 번호 동일)를 가져온다. 반환 "ok:<바뀐 줄>" | "error:..."
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateImport<'a>(

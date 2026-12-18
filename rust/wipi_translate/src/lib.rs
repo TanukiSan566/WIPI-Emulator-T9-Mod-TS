@@ -6,6 +6,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod diag;
 pub mod engine;
 pub mod export;
 pub mod hook;
@@ -35,6 +36,16 @@ use record::Recorder;
 use service::Service;
 
 static ACTIVE: Mutex<Option<(Arc<Service>, Arc<TranslateHook>)>> = Mutex::new(None);
+/// 上一局结束时的诊断报告（`stop()` 之后 Kotlin 还能取到）
+static LAST_DIAG: Mutex<String> = Mutex::new(String::new());
+
+/// 当前这一局（或刚结束那一局）的翻译诊断报告
+pub fn diag_report() -> String {
+    if let Some((_, hook)) = ACTIVE.lock().unwrap().as_ref() {
+        return hook.diag_report();
+    }
+    LAST_DIAG.lock().unwrap().clone()
+}
 
 /// 게임 시작 때 부른다.
 /// - 실시간 번역을 꺼도 `translate/<언어>.jsonl`에 이미 있는 번역(직접 가져온 번역·이전에 번역된 것)은 그대로 쓴다.
@@ -74,6 +85,7 @@ pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
 pub fn stop() {
     set_text_hook(None);
     if let Some((svc, hook)) = ACTIVE.lock().unwrap().take() {
+        *LAST_DIAG.lock().unwrap() = hook.diag_report();
         svc.shutdown();
         if let Some(r) = hook.recorder() {
             r.flush();

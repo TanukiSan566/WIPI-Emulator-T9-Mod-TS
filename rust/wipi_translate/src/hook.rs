@@ -7,7 +7,7 @@ use std::{
 
 use wie_backend::canvas::{Font, TextHook};
 
-use crate::{lang, pieces::Pieces, record::Recorder, service::Service};
+use crate::{diag::Diag, lang, pieces::Pieces, record::Recorder, service::Service};
 
 struct State {
     last: String,
@@ -22,12 +22,25 @@ pub struct TranslateHook {
     state: Mutex<State>,
     /// 已有译文的索引：折行的一行、`/` 分段的整页文字、带数字的模板。也用来认出“正在逐字打出的对白”，打完前先留空，不闪韩文
     pieces: Pieces,
+    /// 诊断：游戏画出的文字有没有命中译文库（见 diag.rs）
+    diag: Diag,
 }
 
 impl TranslateHook {
     pub fn new(svc: Arc<Service>, rec: Option<Recorder>, font: Font) -> Self {
         let pieces = Pieces::new(&svc.cache.entries());
-        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces }
+        let diag = Diag::new(format!(
+            "cache_entries={} target={} enabled={} record_source={}",
+            svc.cache.len(),
+            svc.cfg.target,
+            svc.cfg.enabled,
+            rec.is_some()
+        ));
+        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, diag }
+    }
+
+    pub fn diag_report(&self) -> String {
+        self.diag.report()
     }
 
     pub fn recorder(&self) -> Option<&Recorder> {
@@ -69,12 +82,15 @@ impl TextHook for TranslateHook {
         }
         // 已有的译文（导入的、以前翻过的）不管实时翻译开没开都要用；实时翻译只决定“没有译文时要不要去请求”
         if let Some(t) = self.svc.cache.get(text) {
+            self.diag.note("HIT", text);
             return Some(t);
         }
         // 游戏自己折行后的一行：取整句译文里对应的那一段
         if let Some(t) = self.pieces.resolve(text) {
+            self.diag.note("PIECE", text);
             return Some(t);
         }
+        self.diag.note("MISS", text);
         if !cfg.enabled {
             // 没有译文：画原文。唯一的例外是逐字打出的对白（上一帧的延长、且是某条译文原文的前半段），打完之前先留空
             return (self.streaming(text) && self.pieces.is_proper_prefix(text)).then(String::new);
