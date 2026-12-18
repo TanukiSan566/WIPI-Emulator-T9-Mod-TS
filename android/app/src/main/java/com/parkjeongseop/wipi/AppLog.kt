@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 object AppLog {
     private const val TAG = "WipiHost"
     private const val MAX_FILES = 40
+    private const val MAX_TOTAL_BYTES = 10L * 1024 * 1024 // 日志总容量上限：超过就从最旧的文件开始删
     private const val MAX_LOGCAT_LINES = 4000
 
     private var appContext: Context? = null
@@ -279,9 +280,15 @@ object AppLog {
     /** 去掉 Rust tracing 的彩色转义码，日志才能直接读、直接搜 */
     private fun cleanLogLine(line: String): String = ansi.replace(line, "")
 
+    /** 只留最近 MAX_FILES 个；再按总容量（MAX_TOTAL_BYTES）从最旧的开始删，最新的一份无论多大都保留 */
     private fun prune(dir: File) {
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") } ?: return
-        files.sortedByDescending { it.lastModified() }.drop(MAX_FILES).forEach { it.delete() }
+        val newestFirst = files.sortedByDescending { it.lastModified() }
+        var total = 0L
+        newestFirst.forEachIndexed { index, f ->
+            total += f.length()
+            if (index >= MAX_FILES || (index > 0 && total > MAX_TOTAL_BYTES)) f.delete()
+        }
     }
 
     /** 本进程自 sinceMs 以来的 logcat（应用只能读到自己的日志） */

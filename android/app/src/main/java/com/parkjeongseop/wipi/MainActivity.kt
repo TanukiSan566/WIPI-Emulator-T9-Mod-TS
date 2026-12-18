@@ -475,6 +475,8 @@ class MainActivity : ComponentActivity() {
             // 번역·원문 기록 (실패해도 게임은 그대로 실행)
             val translating = WipiNative.nativeTranslateStart(dataDir.absolutePath, settings.translation.configJson())
             AppLog.i("nativeTranslateStart -> $translating")
+            // 诊断：已记录过的原文里，有多少句在译文库里找得到（ok:有译文的/已记录的）。导入后这里应当大于 0
+            AppLog.i("translate: cached/recorded at start -> ${WipiNative.nativeTranslateExport(dataDir.absolutePath, settings.translation.target)}")
             val (pcm, midi) = settings.effectiveVolumes()
             WipiNative.nativeSetVolume(pcm, midi)
             WipiNative.nativeSetSpeed(settings.gameSpeed)
@@ -927,6 +929,7 @@ class MainActivity : ComponentActivity() {
                 busy = game.name
                 scope.launch {
                     val target = settings.translation.target
+                    var lastImportStat = ""
                     val r = withContext(Dispatchers.IO) {
                         try {
                             val tmp = File(cacheDir, "import.txt")
@@ -934,6 +937,7 @@ class MainActivity : ComponentActivity() {
                             val dir = game.dataDir.absolutePath
                             val result = WipiNative.nativeImportNumbered(dir, target, tmp.absolutePath)
                             tmp.delete()
+                            if (result.startsWith("ok:")) lastImportStat = WipiNative.nativeTranslateExport(dir, target)
                             // 同步更新共享文件夹里的译文文件，否则下次开局会被里面的旧机器翻译盖回去
                             SharedFiles.migrateTxtNames(game, games, names)
                             val shared = File(SharedFiles.txtDir(), "${SharedFiles.fileKey(game, games, names)}.$target.txt")
@@ -950,7 +954,7 @@ class MainActivity : ComponentActivity() {
                     busy = null
                     AppLog.i("txt: numbered import -> $r")
                     toast(
-                        if (r.startsWith("ok:")) tr("导入完成（写入/认出）：${r.removePrefix("ok:")}", "Imported (changed/matched): ${r.removePrefix("ok:")}")
+                        if (r.startsWith("ok:")) tr("导入完成（写入/认出）：${r.removePrefix("ok:")}；已记录原文中有译文：${lastImportStat.removePrefix("ok:")}", "Imported (changed/matched): ${r.removePrefix("ok:")}; recorded lines with translation: ${lastImportStat.removePrefix("ok:")}")
                         else tr("导入失败：${r.removePrefix("error:")}", "Import failed: ${r.removePrefix("error:")}"),
                     )
                 }
