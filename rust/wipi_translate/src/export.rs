@@ -222,6 +222,11 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
         if !hide && (t.trim().is_empty() || t == original) {
             continue;
         }
+        // 译者常把长度字节当成标点抄进译文开头（`*不过比起上次…`）：游戏画的原文不带它，译文也不该带，否则画面上多一个杂符
+        let t = match (original.chars().next(), strip_len_prefix(original)) {
+            (Some(p), Some(_)) if t.starts_with(p) => &t[p.len_utf8()..],
+            _ => t,
+        };
         let value = if hide { "" } else { t };
         // 原文前面可能多出 1 个“长度字节”（见 strip_len_prefix）：游戏画的是不带它的，所以两种写法都存
         let mut wrote = false;
@@ -259,6 +264,32 @@ mod tests {
         assert_eq!(strip_len_prefix("!당신.. 꿈에 대해 궁금하지 않나요"), Some("당신.. 꿈에 대해 궁금하지 않나요"));
         assert_eq!(strip_len_prefix("도대체 뭐가 어떻게 된거야?!"), None);
         assert_eq!(strip_len_prefix("HP 소량 회복"), None);
+    }
+
+    #[test]
+    fn translator_copied_length_prefix_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("wipi_pre_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let body = "당신.. 꿈에 대해 궁금하지 않나요";
+        let prefix = char::from((EUC_KR.encode(body).0.len() + 1) as u8);
+        let original = format!("{prefix}{body}");
+        {
+            let r = Recorder::open(&dir);
+            r.record(&original);
+            r.record("게임 시작");
+        }
+        let game = zip_with("inner.jar", &zip_with("data.bin", &[0u8, 1, 2]));
+        let out = dir.join("out.txt");
+        assert_eq!(export_numbered(&dir, &game, &out).unwrap(), 2);
+        // 译者把前缀字符抄进了译文（`!你..`）：存进去的两种键都不应带它；本来就以同一字符开头的正常译文不受影响
+        fs::write(&out, format!("0.0001={prefix}你..难道不好奇梦的事吗\n0.0002=开始游戏\n")).unwrap();
+        assert_eq!(import_numbered(&dir, "zh-CN", &out).unwrap().1, 2);
+        let cache = Cache::open(&dir, "zh-CN");
+        assert_eq!(cache.get(&original).as_deref(), Some("你..难道不好奇梦的事吗"));
+        assert_eq!(cache.get(body).as_deref(), Some("你..难道不好奇梦的事吗"));
+        // 没有前缀的原文：译文开头不动
+        assert_eq!(cache.get("게임 시작").as_deref(), Some("开始游戏"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
