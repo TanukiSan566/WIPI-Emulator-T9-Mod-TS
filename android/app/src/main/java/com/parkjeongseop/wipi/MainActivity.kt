@@ -121,6 +121,14 @@ object EmulatorHooks {
 class MainActivity : ComponentActivity() {
     private lateinit var library: GameLibrary
     private lateinit var settings: Settings
+
+    /** 每次回到前台 +1：用来让游戏列表重读 SD 卡上的译名文件 */
+    private var resumeTick by mutableStateOf(0)
+
+    override fun onResume() {
+        super.onResume()
+        resumeTick++
+    }
     private lateinit var haptics: Haptics
 
     /** 当前这局游戏和 SD 卡共享文件夹（txt/）的同步；没开或没有权限时为 null */
@@ -174,8 +182,15 @@ class MainActivity : ComponentActivity() {
         // 第一次启动时说明为什么需要存储权限（只问一次；之后可在设置里授权）
         var askStorage by remember { mutableStateOf(false) }
         // 游戏库变化（导入/删除/改名）或刚获得存储权限时，更新 SD 卡文件夹里的「Game list.txt」
-        LaunchedEffect(games, askStorage) {
-            if (!askStorage) withContext(Dispatchers.IO) { GameListExport.sync(this@MainActivity, settings, games) }
+        // displayNames：Game list_xx.txt 里的译名（原名 → 译名），游戏库优先显示译名；回到前台时重读，用户在文件里改了就生效
+        var displayNames by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+        LaunchedEffect(games, askStorage, resumeTick, showSettings) {
+            if (!askStorage) {
+                displayNames = withContext(Dispatchers.IO) {
+                    GameListExport.sync(this@MainActivity, settings, games)
+                    GameListExport.displayNames(settings)
+                }
+            }
         }
         LaunchedEffect(Unit) {
             if (!SharedFiles.hasAccess(this@MainActivity) && !settings.storagePrompted) askStorage = true
@@ -305,6 +320,7 @@ class MainActivity : ComponentActivity() {
             when (screen) {
                 Screen.Library -> LibraryScreen(
                     games = games,
+                    names = displayNames,
                     error = errorMessage,
                     onDismissError = { errorMessage = null },
                     onPlay = { entry -> playRequested(entry) },
@@ -823,6 +839,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun LibraryScreen(
         games: List<GameEntry>,
+        names: Map<String, String> = emptyMap(),
         error: String?,
         onDismissError: () -> Unit,
         onPlay: (GameEntry) -> Unit,
@@ -982,6 +999,7 @@ class MainActivity : ComponentActivity() {
                 } else {
                     GameGrid(
                         games = games,
+                        names = names,
                         keysEnabled = keysEnabled && menuTarget == null && deleteTarget == null && importError == null && busy == null,
                         onPlay = onPlay,
                         onMenu = { menuScreen = declaredScreen(it); menuTarget = it },

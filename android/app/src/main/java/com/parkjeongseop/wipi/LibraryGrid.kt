@@ -32,6 +32,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.zip.ZipInputStream
+import kotlinx.coroutines.delay
 
 /** 实体按键转给当前的游戏列表（MainActivity.dispatchKeyEvent 调用） */
 object LibraryKeys {
@@ -73,6 +74,34 @@ private fun sortKey(name: String): Pair<Char, String> {
     return (if (initial in 'A'..'Z') initial else '#') to s.lowercase()
 }
 
+/**
+ * 游戏名：平时最多两行；光标停留超过 3 秒就改成单行滚动字幕，
+ * 有译名时滚动的内容是「译名 (原名)」，让人看到原名。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun GameTitle(shown: String, original: String, selected: Boolean, modifier: Modifier) {
+    var scrolling by remember { mutableStateOf(false) }
+    LaunchedEffect(selected, shown) {
+        scrolling = false
+        if (selected) {
+            delay(3000)
+            scrolling = true
+        }
+    }
+    val text = if (scrolling && shown != original) "$shown ($original)" else shown
+    Text(
+        text,
+        fontSize = 14.sp,
+        lineHeight = 17.sp,
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        maxLines = if (scrolling) 1 else 2,
+        softWrap = !scrolling,
+        overflow = if (scrolling) TextOverflow.Clip else TextOverflow.Ellipsis,
+        modifier = if (scrolling) modifier.basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = 0) else modifier,
+    )
+}
+
 private fun formatSize(bytes: Long): String =
     if (bytes >= 1024 * 1024) String.format("%.1f MB", bytes / 1048576.0) else "${(bytes + 1023) / 1024} KB"
 
@@ -98,15 +127,18 @@ fun GameGrid(
     onImportFolder: () -> Unit = {},
     onAddGame: () -> Unit = {},
     onSettings: () -> Unit = {},
+    /** 原名 → 译名（Game list_xx.txt）。有译名的游戏优先显示译名 */
+    names: Map<String, String> = emptyMap(),
     menu: @Composable (GameEntry) -> Unit,
 ) {
+    fun shown(g: GameEntry): String = names[g.name] ?: g.name
     val prefs = LocalContext.current.getSharedPreferences("settings", Context.MODE_PRIVATE)
     var sort by remember { mutableStateOf(prefs.getString("librarySort", "abc") ?: "abc") }
-    val sorted = remember(games, sort) {
+    val sorted = remember(games, sort, names) {
         when (sort) {
             "date" -> games.sortedByDescending { it.gameFile.lastModified() }
             "size" -> games.sortedByDescending { it.gameFile.length() }
-            else -> games.sortedWith(compareBy({ LETTERS.indexOf(sortKey(it.name).first) }, { sortKey(it.name).second }))
+            else -> games.sortedWith(compareBy({ LETTERS.indexOf(sortKey(shown(it)).first) }, { sortKey(shown(it)).second }))
         }
     }
     var startPos by remember { mutableStateOf(prefs.getString("libraryStartPos", "last") ?: "last") } // "last" | "first"
@@ -124,10 +156,10 @@ fun GameGrid(
     val index = selected.coerceIn(0, (sorted.size - 1).coerceAtLeast(0))
     val pageCount = ((sorted.size + PAGE_SIZE - 1) / PAGE_SIZE).coerceAtLeast(1)
     val page = index / PAGE_SIZE
-    val currentLetter = sorted.getOrNull(index)?.let { sortKey(it.name).first }
+    val currentLetter = sorted.getOrNull(index)?.let { sortKey(shown(it)).first }
     // 轮盘上只放有游戏的字母（没有死停靠点）
-    val activeLetters = remember(sorted, sort) {
-        if (sort != "abc") emptyList() else LETTERS.filter { l -> sorted.any { sortKey(it.name).first == l } }
+    val activeLetters = remember(sorted, sort, names) {
+        if (sort != "abc") emptyList() else LETTERS.filter { l -> sorted.any { sortKey(shown(it)).first == l } }
     }
 
     fun movePage(delta: Int) {
@@ -290,15 +322,12 @@ fun GameGrid(
                             ) {
                                 game.cover?.let {
                                     Image(it.asImageBitmap(), null, Modifier.fillMaxSize().padding(3.dp), filterQuality = FilterQuality.None)
-                                } ?: Text(sortKey(game.name).first.toString())
+                                } ?: Text(sortKey(shown(game)).first.toString())
                             }
-                            Text(
-                                game.name,
-                                fontSize = 14.sp,
-                                lineHeight = 17.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
+                            GameTitle(
+                                shown = shown(game),
+                                original = game.name,
+                                selected = isSelected,
                                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
                             )
                             Text(formatSize(game.gameFile.length()), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
@@ -316,10 +345,10 @@ fun GameGrid(
                     Column(
                         Modifier.width(34.dp).fillMaxHeight().pointerInput(activeLetters, sorted) {
                             fun letterNow(): Int =
-                                activeLetters.indexOf(sortKey(sorted[selected.coerceIn(0, sorted.lastIndex)].name).first).coerceAtLeast(0)
+                                activeLetters.indexOf(sortKey(shown(sorted[selected.coerceIn(0, sorted.lastIndex)])).first).coerceAtLeast(0)
                             fun jumpTo(letterIdx: Int) {
                                 val letter = activeLetters[letterIdx.coerceIn(0, activeLetters.lastIndex)]
-                                val target = sorted.indexOfFirst { sortKey(it.name).first == letter }
+                                val target = sorted.indexOfFirst { sortKey(shown(it)).first == letter }
                                 if (target >= 0) selected = target
                             }
                             awaitEachGesture {

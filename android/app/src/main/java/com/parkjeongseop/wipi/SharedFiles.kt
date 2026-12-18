@@ -1,4 +1,4 @@
-// SD 卡根目录的共享文件夹：<SD卡>/WIPI Emulator/{log, txt, Game list.txt}
+// SD 卡根目录的共享文件夹：<SD卡>/WIPI Emulator/{log, txt, Game list_*.txt}
 //   log/  每次玩游戏的日志、崩溃记录
 //   txt/  游戏原文（游戏名.txt）和用户译文（游戏名.<语言>.txt，行号与原文一一对应）
 // 游戏启动前导入用户译文（优先于机器翻译），游戏结束后导出原文和当前译文。
@@ -136,7 +136,7 @@ object SharedFiles {
             tr(
                 "WIPI 模拟器 共享文件夹\n\n" +
                     "log/  每次玩游戏的日志和崩溃记录。出问题时，把里面最新的文件发给开发者。\n" +
-                    "Game list.txt  游戏列表：每行「原名 | 译名」，方便各国用户知道有哪些游戏；译名可以自己改，不会被覆盖。\n" +
+                    "Game list_KR.txt / Game list_CN.txt  游戏列表：前者是原名，后者是译名（CN 随翻译语言变），每行「编号=名字」，按编号对应，不看行号。在译名文件里填好后，游戏库优先显示译名；光标停留 3 秒后名字滚动并显示「译名 (原名)」。\n" +
                     "txt/  游戏原文和译文：\n" +
                     "  游戏名.txt          游戏运行中出现过的原文，每行一句（句内换行写成 \\n），程序自动追加。\n" +
                     "  游戏名.zh-CN.txt    译文，行号与原文一一对应，行数必须一致；空行表示还没有译文。\n" +
@@ -144,7 +144,7 @@ object SharedFiles {
                     "请不要在译文文件里增删行，否则译文会错位。\n",
                 "WIPI Emulator shared folder\n\n" +
                     "log/  A log for every play session, plus crash reports. If something goes wrong, send the newest file to the developer.\n" +
-                    "Game list.txt  Your game library, one game per line as \"original name | translated name\", so people in any country can tell what the games are. You can edit the translated names; your edits are kept.\n" +
+                    "Game list_KR.txt / Game list_CN.txt  Your game library: original names and translated names (CN follows the translation language), one per line as \"number=name\"; the two files are matched by number, not by line. Fill in names in the translated file and the library shows them first; after 3 seconds on an item the name scrolls and shows \"translation (original)\".\n" +
                     "txt/  Game source text and translations:\n" +
                     "  GameName.txt          Source text seen while playing, one sentence per line (line breaks inside a sentence are written as \\n). Appended automatically.\n" +
                     "  GameName.zh-CN.txt    Your translation. Line N is the translation of line N of the source, so the line counts must match; an empty line means not translated yet.\n" +
