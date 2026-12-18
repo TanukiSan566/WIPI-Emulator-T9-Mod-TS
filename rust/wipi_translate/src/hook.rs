@@ -8,6 +8,7 @@ use std::{
 use wie_backend::canvas::{Font, RunAction, TextHook};
 
 use crate::{
+    codes::Coded,
     diag::Diag,
     lang,
     pieces::Pieces,
@@ -29,6 +30,8 @@ pub struct TranslateHook {
     state: Mutex<State>,
     /// 已有译文的索引：折行的一行、`/` 分段的整页文字、带数字的模板。也用来认出“正在逐字打出的对白”，打完前先留空，不闪韩文
     pieces: Pieces,
+    /// 带内嵌控制码（`&y` `&0`）的句子：按控制码分段对应译文（见 codes.rs）
+    coded: Coded,
     /// 诊断：游戏画出的文字有没有命中译文库（见 diag.rs）
     diag: Diag,
     /// 逐字绘制的游戏：当前这个字是一句的开头还是延续（见 run.rs）
@@ -37,7 +40,9 @@ pub struct TranslateHook {
 
 impl TranslateHook {
     pub fn new(svc: Arc<Service>, rec: Option<Recorder>, font: Font) -> Self {
-        let pieces = Pieces::new(&svc.cache.entries());
+        let entries = svc.cache.entries();
+        let pieces = Pieces::new(&entries);
+        let coded = Coded::new(&entries);
         let diag = Diag::new(format!(
             "cache_entries={} target={} enabled={} record_source={}",
             svc.cache.len(),
@@ -45,7 +50,7 @@ impl TranslateHook {
             svc.cfg.enabled,
             rec.is_some()
         ));
-        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, diag, run: Mutex::new(RunTracker::default()) }
+        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, coded, diag, run: Mutex::new(RunTracker::default()) }
     }
 
     pub fn diag_report(&self) -> String {
@@ -96,6 +101,12 @@ impl TextHook for TranslateHook {
             _ if !needs => None,
             Cls::Cont { replaced: false } => Some(RunAction::Keep),
             Cls::Start => {
+                // 带控制码的句子：只画游戏正在画的这一段对应的译文
+                if let Some((text, basis)) = self.coded.lookup(sentence, glyph) {
+                    self.diag.note("CODE", sentence);
+                    self.run.lock().unwrap().set_replaced(true);
+                    return Some(RunAction::Replace { text, basis });
+                }
                 let found = self.translate_text(sentence);
                 self.run.lock().unwrap().set_replaced(found.is_some());
                 Some(match found {
@@ -126,6 +137,11 @@ impl TranslateHook {
         // 已有的译文（导入的、以前翻过的）不管实时翻译开没开都要用；实时翻译只决定“没有译文时要不要去请求”
         if let Some(t) = self.svc.cache.get(text) {
             self.diag.note("HIT", text);
+            return Some(t);
+        }
+        // 带控制码的句子（整句或其中一段）
+        if let Some((t, _)) = self.coded.lookup(text, text) {
+            self.diag.note("CODE", text);
             return Some(t);
         }
         // 游戏自己折行后的一行：取整句译文里对应的那一段

@@ -5,6 +5,7 @@
 //!   `translated.<언어>.txt`(원문과 줄 번호가 같은 번역 파일)
 
 pub mod cache;
+pub mod codes;
 pub mod config;
 pub mod diag;
 pub mod engine;

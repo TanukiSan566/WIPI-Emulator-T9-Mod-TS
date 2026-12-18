@@ -23,6 +23,7 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeStart(
     soundfont_path: JString,
     screen_mode: jint,
 ) -> jboolean {
+    tracing::info!("mem: before game start {}", crate::memdiag::line());
     // panic 穿过 extern "system" 会直接 abort 整个进程（SIGABRT）：接住，当作启动失败，原因在日志里（panic 钩子已记录）
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
         let game_data = env.convert_byte_array(&game_data)?;
@@ -42,7 +43,10 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeStart(
     .unwrap_or_else(|_| Err(anyhow::anyhow!("panic inside nativeStart")));
 
     match result {
-        Ok(()) => 1,
+        Ok(()) => {
+            tracing::info!("mem: game started {}", crate::memdiag::line());
+            1
+        }
         Err(e) => {
             tracing::error!("nativeStart failed: {e}");
             0
@@ -121,6 +125,9 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeStop(_env: J
     if result.is_err() {
         tracing::error!("panic inside nativeStop (caught)");
     }
+    // 这一局的内存还给系统，别压到下一局上（同一进程连续玩很多局）
+    crate::memdiag::purge();
+    tracing::info!("mem: game stopped {}", crate::memdiag::line());
 }
 
 /// 게임이 요청한 보류 중인 진동을 폴링한다. 요청이 있었으면 true를 반환하고
