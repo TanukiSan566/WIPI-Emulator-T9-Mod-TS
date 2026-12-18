@@ -5,9 +5,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use wie_backend::canvas::{Font, TextHook};
+use wie_backend::canvas::{Font, RunAction, TextHook};
 
-use crate::{diag::Diag, lang, pieces::Pieces, record::Recorder, service::Service};
+use crate::{
+    diag::Diag,
+    lang,
+    pieces::Pieces,
+    record::Recorder,
+    run::{Cls, RunTracker},
+    service::Service,
+};
 
 struct State {
     last: String,
@@ -24,6 +31,8 @@ pub struct TranslateHook {
     pieces: Pieces,
     /// 诊断：游戏画出的文字有没有命中译文库（见 diag.rs）
     diag: Diag,
+    /// 逐字绘制的游戏：当前这个字是一句的开头还是延续（见 run.rs）
+    run: Mutex<RunTracker>,
 }
 
 impl TranslateHook {
@@ -36,7 +45,7 @@ impl TranslateHook {
             svc.cfg.enabled,
             rec.is_some()
         ));
-        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, diag }
+        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, diag, run: Mutex::new(RunTracker::default()) }
     }
 
     pub fn diag_report(&self) -> String {
@@ -71,6 +80,39 @@ impl TranslateHook {
 
 impl TextHook for TranslateHook {
     fn translate(&self, text: &str) -> Option<String> {
+        self.translate_text(text)
+    }
+
+    fn translate_run(&self, glyph: &str, tail: &str) -> Option<RunAction> {
+        let cfg = &self.svc.cfg;
+        let sentence = tail.trim();
+        if !lang::needs_translation(sentence, &cfg.target, cfg.translate_latin) {
+            return None;
+        }
+        let cls = self.run.lock().unwrap().classify(glyph, tail);
+        match cls {
+            // 整句已经在开头那个字的位置画完了，后面的字不再画
+            Cls::Cont { replaced: true } => Some(RunAction::Replace { text: String::new(), basis: String::new() }),
+            Cls::Cont { replaced: false } => Some(RunAction::Keep),
+            Cls::Start => {
+                let found = self.translate_text(sentence);
+                self.run.lock().unwrap().set_replaced(found.is_some());
+                Some(match found {
+                    Some(text) => RunAction::Replace { text, basis: tail.to_string() },
+                    None => RunAction::Keep,
+                })
+            }
+        }
+    }
+
+    fn replacement_font(&self) -> Option<Font> {
+        Some(self.font.clone())
+    }
+}
+
+impl TranslateHook {
+    /// 一段文字（整句）的译文；没有就 `None`（画原文）
+    fn translate_text(&self, text: &str) -> Option<String> {
         let cfg = &self.svc.cfg;
         if !lang::needs_translation(text, &cfg.target, cfg.translate_latin) {
             // 句尾被折到下一行的符号残片（`.` `!!` `~`）：属于上一行译文的后半
@@ -107,9 +149,5 @@ impl TextHook for TranslateHook {
             None if self.svc.unavailable(text) => None,
             None => Some(String::new()),
         }
-    }
-
-    fn replacement_font(&self) -> Option<Font> {
-        Some(self.font.clone())
     }
 }

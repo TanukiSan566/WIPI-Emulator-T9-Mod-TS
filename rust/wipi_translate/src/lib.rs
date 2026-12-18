@@ -14,6 +14,7 @@ pub mod lang;
 pub mod offline;
 pub mod pieces;
 pub mod record;
+pub mod run;
 pub mod service;
 
 use std::{
