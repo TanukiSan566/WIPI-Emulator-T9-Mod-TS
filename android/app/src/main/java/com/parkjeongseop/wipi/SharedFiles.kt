@@ -1,4 +1,4 @@
-// SD 卡根目录的共享文件夹：<SD卡>/WIPI模拟器/{log, txt}
+// SD 卡根目录的共享文件夹：<SD卡>/WIPI Emulator/{log, txt, Game list.txt}
 //   log/  每次玩游戏的日志、崩溃记录
 //   txt/  游戏原文（游戏名.txt）和用户译文（游戏名.<语言>.txt，行号与原文一一对应）
 // 游戏启动前导入用户译文（优先于机器翻译），游戏结束后导出原文和当前译文。
@@ -28,8 +28,11 @@ fun Context.findActivity(): Activity? {
 }
 
 object SharedFiles {
-    /** 程序名：SD 卡根目录下的文件夹名（不随系统语言变化，避免换语言后找不到文件） */
-    const val ROOT_NAME = "WIPI模拟器"
+    /** 程序名：SD 卡根目录下的文件夹名（英文，各国用户通用；不随系统语言变化，避免换语言后找不到文件） */
+    const val ROOT_NAME = "WIPI Emulator"
+
+    /** 旧版本用的中文文件夹名：第一次有权限访问时自动并入新文件夹 */
+    private const val LEGACY_ROOT_NAME = "WIPI模拟器"
 
     private const val PERMISSION_REQUEST = 1001
 
@@ -75,6 +78,7 @@ object SharedFiles {
     /** log/ 和 txt/ 就绪返回 true；没有权限或创建失败返回 false */
     fun ensureDirs(context: Context): Boolean {
         if (!hasAccess(context)) return false
+        migrateLegacyRoot()
         return try {
             val txt = txtDir()
             val log = logDir()
@@ -86,13 +90,53 @@ object SharedFiles {
         }
     }
 
+    /**
+     * 旧版本的中文文件夹「WIPI模拟器」→ 新的英文文件夹。新文件夹还不存在就直接改名；
+     * 两个都在（例如用户已经手动建过）就把旧文件夹里新文件夹没有的文件复制过去，全部复制成功后才删旧文件夹。
+     */
+    private fun migrateLegacyRoot() {
+        try {
+            val legacy = File(Environment.getExternalStorageDirectory(), LEGACY_ROOT_NAME)
+            val current = root()
+            if (!legacy.isDirectory) return
+            if (!current.exists() && legacy.renameTo(current)) {
+                AppLog.i("shared folder: renamed $LEGACY_ROOT_NAME -> $ROOT_NAME")
+                return
+            }
+            var allCopied = true
+            legacy.walkTopDown().filter { it.isFile }.forEach { from ->
+                val dest = File(current, from.relativeTo(legacy).path)
+                if (!dest.exists()) {
+                    try {
+                        dest.parentFile?.mkdirs()
+                        from.copyTo(dest)
+                    } catch (e: Exception) {
+                        allCopied = false
+                        AppLog.w("shared folder: copy failed ${from.name}: $e")
+                    }
+                }
+            }
+            if (allCopied) legacy.deleteRecursively()
+            AppLog.i("shared folder: merged $LEGACY_ROOT_NAME into $ROOT_NAME (complete=$allCopied)")
+        } catch (e: Exception) {
+            AppLog.w("shared folder: migrate failed: $e")
+        }
+    }
+
     private fun writeReadme() {
         val file = File(root(), "README.txt")
-        if (file.exists()) return
-        file.writeText(
+        val text = readmeText()
+        // 内容变了（例如新增了游戏列表）就更新说明
+        if (file.exists() && file.readText() == text) return
+        file.writeText(text)
+    }
+
+    private fun readmeText(): String =
+
             tr(
                 "WIPI 模拟器 共享文件夹\n\n" +
                     "log/  每次玩游戏的日志和崩溃记录。出问题时，把里面最新的文件发给开发者。\n" +
+                    "Game list.txt  游戏列表：每行「原名 | 译名」，方便各国用户知道有哪些游戏；译名可以自己改，不会被覆盖。\n" +
                     "txt/  游戏原文和译文：\n" +
                     "  游戏名.txt          游戏运行中出现过的原文，每行一句（句内换行写成 \\n），程序自动追加。\n" +
                     "  游戏名.zh-CN.txt    译文，行号与原文一一对应，行数必须一致；空行表示还没有译文。\n" +
@@ -100,14 +144,13 @@ object SharedFiles {
                     "请不要在译文文件里增删行，否则译文会错位。\n",
                 "WIPI Emulator shared folder\n\n" +
                     "log/  A log for every play session, plus crash reports. If something goes wrong, send the newest file to the developer.\n" +
+                    "Game list.txt  Your game library, one game per line as \"original name | translated name\", so people in any country can tell what the games are. You can edit the translated names; your edits are kept.\n" +
                     "txt/  Game source text and translations:\n" +
                     "  GameName.txt          Source text seen while playing, one sentence per line (line breaks inside a sentence are written as \\n). Appended automatically.\n" +
                     "  GameName.zh-CN.txt    Your translation. Line N is the translation of line N of the source, so the line counts must match; an empty line means not translated yet.\n" +
                     "After you edit a translation file it is imported the next time you start that game and takes priority over machine translation.\n" +
                     "Do not add or remove lines in the translation file, or the translations will shift out of place.\n",
-            ),
-        )
-    }
+            )
 
     /** 文件名里不能出现的字符换成下划线 */
     fun safeName(name: String): String {

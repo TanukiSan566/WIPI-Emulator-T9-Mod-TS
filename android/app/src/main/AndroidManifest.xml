@@ -9,7 +9,7 @@
     <!-- 离线语言包下载进度/完成通知（Android 13+ 需要用户同意，拒绝也不影响下载） -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- SD 卡根目录的 WIPI模拟器/{log,txt}：Android 11+ 用「管理所有文件」，更低版本用普通存储权限 -->
+    <!-- SD 卡根目录的 WIPI Emulator/{log,txt}：Android 11+ 用「管理所有文件」，更低版本用普通存储权限 -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />

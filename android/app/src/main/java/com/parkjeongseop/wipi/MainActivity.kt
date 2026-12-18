@@ -173,6 +173,10 @@ class MainActivity : ComponentActivity() {
         var showCheats by remember { mutableStateOf(false) }
         // 第一次启动时说明为什么需要存储权限（只问一次；之后可在设置里授权）
         var askStorage by remember { mutableStateOf(false) }
+        // 游戏库变化（导入/删除/改名）或刚获得存储权限时，更新 SD 卡文件夹里的「Game list.txt」
+        LaunchedEffect(games, askStorage) {
+            if (!askStorage) withContext(Dispatchers.IO) { GameListExport.sync(this@MainActivity, settings, games) }
+        }
         LaunchedEffect(Unit) {
             if (!SharedFiles.hasAccess(this@MainActivity) && !settings.storagePrompted) askStorage = true
         }
