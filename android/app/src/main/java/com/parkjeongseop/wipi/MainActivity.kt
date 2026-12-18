@@ -905,8 +905,9 @@ class MainActivity : ComponentActivity() {
             }
             busy = game.name
             scope.launch {
-                val out = File(SharedFiles.txtDir(), SharedFiles.fileKey(game, games) + ".export.txt")
+                val out = File(SharedFiles.txtDir(), SharedFiles.fileKey(game, games, displayNames) + ".export.txt")
                 val r = withContext(Dispatchers.IO) {
+                    SharedFiles.migrateTxtNames(game, games, displayNames)
                     game.dataDir.mkdirs()
                     WipiNative.nativeExportNumbered(game.dataDir.absolutePath, game.gameFile.absolutePath, out.absolutePath)
                 }
@@ -934,7 +935,8 @@ class MainActivity : ComponentActivity() {
                             val result = WipiNative.nativeImportNumbered(dir, target, tmp.absolutePath)
                             tmp.delete()
                             // 同步更新共享文件夹里的译文文件，否则下次开局会被里面的旧机器翻译盖回去
-                            val shared = File(SharedFiles.txtDir(), "${SharedFiles.fileKey(game, games)}.$target.txt")
+                            SharedFiles.migrateTxtNames(game, games, displayNames)
+                            val shared = File(SharedFiles.txtDir(), "${SharedFiles.fileKey(game, games, displayNames)}.$target.txt")
                             if (result.startsWith("ok:") && SharedFiles.hasAccess(this@MainActivity) && shared.exists() &&
                                 WipiNative.nativeTranslateExport(dir, target).startsWith("ok:")
                             ) {

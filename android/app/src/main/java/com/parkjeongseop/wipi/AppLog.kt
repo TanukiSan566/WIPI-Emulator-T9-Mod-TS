@@ -1,5 +1,6 @@
 // 日志：每次玩游戏在 SD 卡 WIPI Emulator/log/ 写一份文件（设备信息、设置、关键事件、本次运行的 logcat）。
-// 崩溃（Java 异常）单独写 *-crash.log；系统杀进程（原生崩溃、内存不足、无响应）下次启动时写 *-lastexit.log（Android 11+）。
+// 崩溃（Java 异常）单独写 *-crash.log；系统杀进程（原生崩溃、内存不足、无响应）下次启动时写 *-lastexit.log（Android 11+），
+// 同时把崩溃信息（系统给的 tombstone 文字、崩溃前最后的 logcat）补写进那一局没写完的游戏日志里。
 // 保存日志可以在设置里关掉；没有存储权限时什么也不写。
 
 package com.parkjeongseop.wipi
@@ -85,6 +86,9 @@ object AppLog {
             val file = File(dir, stamp() + "-" + SharedFiles.safeName(title) + ".log")
             file.writeText(header(context) + details.joinToString("\n", postfix = "\n") + "\n")
             sessionFile = file
+            // 记下这局没结束：进程被原生崩溃杀掉时，下次启动能找到这份日志补写原因
+            context.getSharedPreferences("applog", Context.MODE_PRIVATE).edit()
+                .putString("openSession", file.name).putLong("openSessionStart", sessionStartMs).apply()
         } catch (e: Exception) {
             Log.w(TAG, "startSession failed", e)
         }
@@ -115,6 +119,7 @@ object AppLog {
         val file = sessionFile ?: return
         sessionFile = null
         val since = sessionStartMs
+        appContext?.getSharedPreferences("applog", Context.MODE_PRIVATE)?.edit()?.remove("openSession")?.apply()
         try {
             file.appendText("[" + clock() + "] END: " + reason + "\n")
             val worker = Thread {
@@ -176,16 +181,103 @@ object AppLog {
             ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION_FAILURE"
             else -> "EXCESSIVE_RESOURCE_USAGE"
         }
+        val exitTime = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(info.timestamp))
+        val summary = buildString {
+            append("Previous process exit: $reason\n")
+            append("Exit time: $exitTime (pid ${info.pid})\n")
+            append("Description: ${info.description}\nStatus: ${info.status}\nImportance: ${info.importance}\n")
+            append("PSS: ${info.pss} KB, RSS: ${info.rss} KB\n")
+        }
+        // 系统给的崩溃现场（原生崩溃是 tombstone，ANR 是线程堆栈），只取其中的可读文字
+        val trace = try {
+            info.traceInputStream?.use { readableStrings(readLimited(it, 2_000_000)) } ?: emptyList()
+        } catch (e: Throwable) {
+            emptyList()
+        }
+        // 崩溃前最后的 logcat（只要上个进程的行）
+        val tail = try {
+            logcatTail(info.pid)
+        } catch (e: Throwable) {
+            emptyList()
+        }
+        val detail = buildString {
+            if (trace.isNotEmpty()) append("\n----- system trace (readable strings) -----\n").append(trace.joinToString("\n")).append("\n")
+            if (tail.isNotEmpty()) append("\n----- last logcat of the crashed process -----\n").append(tail.joinToString("\n")).append("\n")
+        }
+
+        // 那一局的游戏日志没有「END」就被杀了：把原因补写进去，不然那份日志到半截就没了
+        val openName = prefs.getString("openSession", null)
+        var linked = ""
+        if (openName != null) {
+            val session = File(dir, openName)
+            // 这份日志已经有 END 或 CRASH 行就不重复补；很久以前的残留记录（和这次退出对不上）也不管
+            val fresh = session.isFile && Math.abs(info.timestamp - session.lastModified()) < 10 * 60_000L
+            val done = fresh && session.readText().let { it.contains("] END:") || it.contains("] CRASH:") }
+            if (fresh && !done) {
+                try {
+                    session.appendText("\n[" + exitTime + "] PROCESS KILLED (no END line): " + reason + "\n" + summary + detail)
+                    linked = "Interrupted game log: $openName (the crash details were appended to it)\n"
+                } catch (e: Exception) {
+                    // 忽略
+                }
+            }
+            prefs.edit().remove("openSession").apply()
+        }
+
         val file = File(dir, stamp() + "-lastexit.log")
-        file.writeText(
-            header(context) +
-                "\nPrevious process exit: $reason\n" +
-                "Exit time: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(info.timestamp))}\n" +
-                "Description: ${info.description}\nStatus: ${info.status}\nImportance: ${info.importance}\n" +
-                "PSS: ${info.pss} KB, RSS: ${info.rss} KB\n",
-        )
+        file.writeText(header(context) + "\n" + summary + linked + detail)
         prefs.edit().putLong("lastExitTs", info.timestamp).apply()
     }
+
+    private fun readLimited(input: java.io.InputStream, limit: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        while (out.size() < limit) {
+            val n = input.read(buf)
+            if (n < 0) break
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private val ansi = Regex("\u001B\\[[0-9;]*m")
+
+    /** 二进制数据里连续 4 个以上的可打印字符（tombstone 是 protobuf，里面的信号、abort 信息、函数名都是明文） */
+    private fun readableStrings(bytes: ByteArray): List<String> {
+        val out = ArrayList<String>()
+        val cur = StringBuilder()
+        fun flush() {
+            if (cur.length >= 4) out.add(cur.toString())
+            cur.setLength(0)
+        }
+        for (b in bytes) {
+            val c = b.toInt() and 0xFF
+            if (c in 32..126) cur.append(c.toChar()) else flush()
+            if (out.size >= 400) break
+        }
+        flush()
+        return out.take(400)
+    }
+
+    /** logcat 里属于 pid 的最后几百行（logcat 缓冲区里还留着上个进程的日志） */
+    private fun logcatTail(pid: Int): List<String> {
+        val process = ProcessBuilder(listOf("logcat", "-d", "-v", "threadtime", "-t", "6000")).redirectErrorStream(true).start()
+        val ring = ArrayDeque<String>()
+        val pidText = pid.toString()
+        process.inputStream.bufferedReader().forEachLine { raw ->
+            val parts = raw.split(Regex(" +"), 6)
+            if (parts.size >= 5 && parts[2] == pidText) {
+                ring.addLast(cleanLogLine(raw))
+                if (ring.size > 400) ring.removeFirst()
+            }
+        }
+        process.waitFor(1, TimeUnit.SECONDS)
+        process.destroy()
+        return ring.toList()
+    }
+
+    /** 去掉 Rust tracing 的彩色转义码，日志才能直接读、直接搜 */
+    private fun cleanLogLine(line: String): String = ansi.replace(line, "")
 
     private fun prune(dir: File) {
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".log") } ?: return
@@ -204,7 +296,7 @@ object AppLog {
                 val process = ProcessBuilder(command).redirectErrorStream(true).start()
                 val ring = ArrayDeque<String>()
                 process.inputStream.bufferedReader().forEachLine {
-                    ring.addLast(it)
+                    ring.addLast(cleanLogLine(it))
                     if (ring.size > MAX_LOGCAT_LINES) ring.removeFirst()
                 }
                 process.waitFor(1, TimeUnit.SECONDS)

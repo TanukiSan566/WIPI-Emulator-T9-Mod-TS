@@ -69,6 +69,24 @@ struct Session {
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+/// SESSION 的锁。别的线程 panic 时正好拿着锁会让锁“中毒”，之后每个 JNI 调用的 unwrap 都会 panic，
+/// 而 panic 穿过 extern "system" 函数会直接 abort 整个进程（SIGABRT）。数据本身还是好的，照常继续用。
+fn lock_session() -> std::sync::MutexGuard<'static, Option<Session>> {
+    SESSION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_error(error: &Mutex<Option<SessionError>>) -> std::sync::MutexGuard<'_, Option<SessionError>> {
+    error.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic in emulator core".to_string())
+}
+
 fn parse_key(key: &str) -> Option<KeyCode> {
     Some(match key {
         "UP" => KeyCode::UP,
@@ -120,12 +138,24 @@ fn emulator_thread(
 ) {
     raise_thread_priority();
 
-    let mut emulator = match crate::create_emulator(Box::new(SharedPlatform(platform.clone())), &filename, &game_data, screen_mode) {
+    // 游戏加载阶段的 panic 以前会让线程悄悄死掉（界面只是卡住）：这里接住，当作“加载失败”报给界面，并写进日志
+    let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::create_emulator(Box::new(SharedPlatform(platform.clone())), &filename, &game_data, screen_mode)
+    }));
+    let created = match created {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(payload) => {
+            let message = panic_message(payload.as_ref());
+            tracing::error!("emulator creation panicked: {message}");
+            Err(format!("core panic while loading: {message}"))
+        }
+    };
+    let mut emulator = match created {
         Ok(x) => x,
-        Err(e) => {
-            *error.lock().unwrap() = Some(SessionError {
+        Err(message) => {
+            *lock_error(&error) = Some(SessionError {
                 kind: ErrorKind::LoadFailed,
-                message: e.to_string(),
+                message,
             });
             return;
         }
@@ -284,20 +314,16 @@ fn emulator_thread(
         match step {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                *error.lock().unwrap() = Some(SessionError {
+                *lock_error(&error) = Some(SessionError {
                     kind: ErrorKind::Runtime,
                     message: e.to_string(),
                 });
                 break;
             }
             Err(payload) => {
-                let message = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "panic in emulator core".to_string());
+                let message = panic_message(payload.as_ref());
                 tracing::error!("emulator core panicked: {message}");
-                *error.lock().unwrap() = Some(SessionError {
+                *lock_error(&error) = Some(SessionError {
                     kind: ErrorKind::Runtime,
                     message: format!("core panic: {message}"),
                 });
@@ -328,7 +354,7 @@ fn run_cheat_jobs(emulator: &mut dyn Emulator, cheats: &mut Cheats, cheat_rx: &R
 /// 없으면 None. 검색은 수백 ms가 걸릴 수 있으니 UI 스레드에서 부르지 말 것.
 fn with_cheats<R: Send + 'static>(job: impl FnOnce(&mut Cheats, Target) -> R + Send + 'static) -> Option<R> {
     // 기다리는 동안 SESSION을 잡고 있으면 UI 스레드의 프레임 폴링이 막힌다
-    let cheat_tx = SESSION.lock().unwrap().as_ref()?.cheat_tx.clone();
+    let cheat_tx = lock_session().as_ref()?.cheat_tx.clone();
     let (reply_tx, reply_rx) = channel();
     cheat_tx
         .send(Box::new(move |cheats, target| {
@@ -416,7 +442,7 @@ pub fn start(
     soundfont_path: Option<PathBuf>,
     screen_mode: ScreenMode,
 ) -> anyhow::Result<()> {
-    let mut session = SESSION.lock().unwrap();
+    let mut session = lock_session();
     if let Some(mut stale) = session.take() {
         tracing::warn!("session already running - stopping stale session before start");
         stale.stop.store(true, Ordering::SeqCst);
@@ -458,7 +484,7 @@ pub fn start(
 
 /// 에뮬레이션 일시정지/재개. 일시정지 중엔 tick이 멈춰 게임 세계가 얼어붙는다.
 pub fn set_paused(paused: bool) {
-    let session = SESSION.lock().unwrap();
+    let session = lock_session();
     if let Some(session) = session.as_ref() {
         session.paused.store(paused, Ordering::SeqCst);
     }
@@ -466,7 +492,7 @@ pub fn set_paused(paused: bool) {
 
 /// 볼륨 (0.0~1.0, 0이면 음소거) — PCM(효과음)/MIDI(배경음악) 분리, 호스트 사운드 설정용
 pub fn set_volume(pcm: f32, midi: f32) {
-    let session = SESSION.lock().unwrap();
+    let session = lock_session();
     if let Some(session) = session.as_ref() {
         session.platform.set_volume(pcm, midi);
     }
@@ -474,7 +500,7 @@ pub fn set_volume(pcm: f32, midi: f32) {
 
 /// 게임 속도 (퍼센트, 100 = 원래 속도). 게임이 보는 시계를 그 배율로 흘린다.
 pub fn set_speed(percent: u32) {
-    let session = SESSION.lock().unwrap();
+    let session = lock_session();
     if let Some(session) = session.as_ref() {
         session.platform.set_speed(percent);
     }
@@ -483,39 +509,39 @@ pub fn set_speed(percent: u32) {
 /// 마지막 paint 이후 새 프레임이 있으면 반환한다.
 pub fn take_frame() -> Option<CapturedFrame> {
     // 프레임 처리 동안 전역 SESSION 락을 쥐고 있지 않도록 Arc만 복제하고 바로 푼다
-    let platform = SESSION.lock().unwrap().as_ref()?.platform.clone();
+    let platform = lock_session().as_ref()?.platform.clone();
     platform.screen_capture().take_frame()
 }
 
 /// Frames the title has presented since the session started. The host shows the difference over
 /// a second as the frame rate.
 pub fn frame_count() -> u64 {
-    let session = SESSION.lock().unwrap();
+    let session = lock_session();
     session.as_ref().map_or(0, |s| s.platform.screen_capture().frame_count())
 }
 
 /// Share of the last second the emulator thread spent running the title, in percent.
 pub fn cpu_load() -> u32 {
-    let session = SESSION.lock().unwrap();
+    let session = lock_session();
     session.as_ref().map_or(0, |s| s.load.load(Ordering::Relaxed))
 }
 
 /// 게임이 요청한 보류 중인 진동을 가져온다 (호스트가 실제 진동 하드웨어로 전달).
 pub fn take_vibration() -> Option<VibrationRequest> {
-    let session = SESSION.lock().unwrap();
+    let session = lock_session();
     session.as_ref()?.platform.take_vibration()
 }
 
 /// 게임이 문자 입력을 요청했으면 입력 창에 처음 채울 문자열을 가져온다. 호스트는 입력 창을 띄우고
 /// 결과를 `answer_text_input`으로 돌려줘야 한다.
 pub fn take_text_input_request() -> Option<String> {
-    let session = SESSION.lock().unwrap();
+    let session = lock_session();
     session.as_ref()?.platform.take_text_input_request()
 }
 
 /// 입력 창의 결과를 게임에 돌려준다 (None = 취소).
 pub fn answer_text_input(text: Option<String>) {
-    let session = SESSION.lock().unwrap();
+    let session = lock_session();
     if let Some(session) = session.as_ref() {
         session.platform.answer_text_input(text);
     }
@@ -523,7 +549,7 @@ pub fn answer_text_input(text: Option<String>) {
 
 /// 게임이 종료를 요청했는지 확인한다 (호스트가 세션을 정리하고 UI를 되돌린다).
 pub fn take_exit_requested() -> bool {
-    let session = SESSION.lock().unwrap();
+    let session = lock_session();
     session.as_ref().is_some_and(|s| s.platform.take_exit_requested())
 }
 
@@ -541,7 +567,7 @@ fn send_key(key: &str, make: fn(KeyCode) -> KeyEvent) {
         return;
     };
 
-    let session = SESSION.lock().unwrap();
+    let session = lock_session();
     if let Some(session) = session.as_ref() {
         let _ = session.key_tx.send(make(keycode));
     } else {
@@ -551,13 +577,13 @@ fn send_key(key: &str, make: fn(KeyCode) -> KeyEvent) {
 
 /// 보류 중인 오류(종류+진단 원문)를 가져오고 지운다.
 pub fn take_error() -> Option<SessionError> {
-    let session = SESSION.lock().unwrap();
-    session.as_ref().and_then(|s| s.error.lock().unwrap().take())
+    let session = lock_session();
+    session.as_ref().and_then(|s| lock_error(&s.error).take())
 }
 
 /// 에뮬레이터 스레드를 정지하고 세션을 정리한다.
 pub fn stop() {
-    let mut session = SESSION.lock().unwrap();
+    let mut session = lock_session();
     if let Some(mut session) = session.take() {
         session.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = session.thread.take() {

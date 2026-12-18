@@ -1,0 +1,120 @@
+diff --git a/wie-wipi-java/src/classes/net/wie/component_state.rs b/wie-wipi-java/src/classes/net/wie/component_state.rs
+index d45ab5ff..1d93b513 100644
+--- a/wie-wipi-java/src/classes/net/wie/component_state.rs
++++ b/wie-wipi-java/src/classes/net/wie/component_state.rs
+@@ -23,6 +23,10 @@ pub struct ComponentState {
+     image: ClassInstanceRef<Image>,
+     #[field(private)]
+     bounds: Array<i32>,
++    // What the title told `configure` (x, y, width, height): handed back by getX/getY/getWidth/getHeight,
++    // but not used to lay the component out (that stays `bounds`).
++    #[field(private)]
++    geometry: Array<i32>,
+     #[field(private)]
+     listener: ClassInstanceRef<ActionListener>,
+     #[field(private)]
+@@ -148,6 +152,29 @@ impl ComponentState {
+         jvm.put_field(&mut state, "net/wie/ComponentState", "bounds", "[I", array).await
+     }
+ 
++    /// The x, y, width and height a title gave `component` through `configure`; `None` when it gave none.
++    pub async fn geometry<T: Send + Sync>(jvm: &Jvm, component: &ClassInstanceRef<T>) -> JvmResult<Option<[i32; 4]>> {
++        let state = Self::find(jvm, component).await?;
++        if state.is_null() {
++            return Ok(None);
++        }
++        let geometry: ClassInstanceRef<Array<i32>> = jvm.get_field(&state, "net/wie/ComponentState", "geometry", "[I").await?;
++        if geometry.is_null() {
++            return Ok(None);
++        }
++        let values: Vec<i32> = jvm.load_array(&geometry, 0, 4).await?;
++
++        Ok(Some([values[0], values[1], values[2], values[3]]))
++    }
++
++    pub async fn set_geometry<T: Send + Sync>(jvm: &Jvm, component: &ClassInstanceRef<T>, geometry: [i32; 4]) -> JvmResult<()> {
++        let mut state = Self::of(jvm, component).await?;
++        let mut array = jvm.instantiate_array("I", geometry.len()).await?;
++        jvm.store_array(&mut array, 0, geometry).await?;
++
++        jvm.put_field(&mut state, "net/wie/ComponentState", "geometry", "[I", array).await
++    }
++
+     /// The listener `component` calls and the object it passes; both null when it was given none.
+     pub async fn listener<T: Send + Sync>(
+         jvm: &Jvm,
+diff --git a/wie-wipi-java/src/classes/org/kwis/msp/lwc/component.rs b/wie-wipi-java/src/classes/org/kwis/msp/lwc/component.rs
+index 367803ae..30bb2826 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msp/lwc/component.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msp/lwc/component.rs
+@@ -4,7 +4,10 @@ use rustjava_runtime::classes::java::lang::Object;
+ 
+ use wie_jvm_support::WieJvmContext;
+ 
+-use crate::classes::{net::wie::ShellCard, org::kwis::msp::lwc::EventListener};
++use crate::classes::{
++    net::wie::{ComponentState, ShellCard},
++    org::kwis::msp::lwc::EventListener,
++};
+ 
+ // class org.kwis.msp.lwc.Component
+ #[java_class(name = "org/kwis/msp/lwc/Component", public, abstract)]
+@@ -49,10 +52,11 @@ impl Component {
+ 
+     #[allow(clippy::too_many_arguments)]
+     #[method(public)]
+-    async fn configure(_: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>, x: i32, y: i32, w: i32, h: i32, mask: i32) -> JvmResult<()> {
+-        tracing::warn!("stub org.kwis.msp.lwc.Component::configure({this:?}, {x}, {y}, {w}, {h}, {mask})");
++    async fn configure(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>, x: i32, y: i32, w: i32, h: i32, mask: i32) -> JvmResult<()> {
++        tracing::debug!("org.kwis.msp.lwc.Component::configure({this:?}, {x}, {y}, {w}, {h}, {mask})");
+ 
+-        Ok(())
++        // Titles read the size back (getHeight to place the next row, say); only keep it, laying out stays as it was.
++        ComponentState::set_geometry(jvm, &this, [x, y, w, h]).await
+     }
+ 
+     #[method(public)]
+@@ -72,31 +76,31 @@ impl Component {
+     }
+ 
+     #[method(public)]
+-    async fn get_height(_: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<i32> {
+-        tracing::warn!("stub org.kwis.msp.lwc.Component::getHeight({this:?})");
++    async fn get_height(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<i32> {
++        tracing::debug!("org.kwis.msp.lwc.Component::getHeight({this:?})");
+ 
+-        Ok(0)
++        Ok(ComponentState::geometry(jvm, &this).await?.map_or(0, |g| g[3]))
+     }
+ 
+     #[method(public)]
+-    async fn get_width(_: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<i32> {
+-        tracing::warn!("stub org.kwis.msp.lwc.Component::getWidth({this:?})");
++    async fn get_width(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<i32> {
++        tracing::debug!("org.kwis.msp.lwc.Component::getWidth({this:?})");
+ 
+-        Ok(0)
++        Ok(ComponentState::geometry(jvm, &this).await?.map_or(0, |g| g[2]))
+     }
+ 
+     #[method(public)]
+-    async fn get_x(_: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<i32> {
+-        tracing::warn!("stub org.kwis.msp.lwc.Component::getX({this:?})");
++    async fn get_x(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<i32> {
++        tracing::debug!("org.kwis.msp.lwc.Component::getX({this:?})");
+ 
+-        Ok(0)
++        Ok(ComponentState::geometry(jvm, &this).await?.map_or(0, |g| g[0]))
+     }
+ 
+     #[method(public)]
+-    async fn get_y(_: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<i32> {
+-        tracing::warn!("stub org.kwis.msp.lwc.Component::getY({this:?})");
++    async fn get_y(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<i32> {
++        tracing::debug!("org.kwis.msp.lwc.Component::getY({this:?})");
+ 
+-        Ok(0)
++        Ok(ComponentState::geometry(jvm, &this).await?.map_or(0, |g| g[1]))
+     }
+ 
+     // LWC widget painting isn't wired to the framebuffer yet, so repaint has

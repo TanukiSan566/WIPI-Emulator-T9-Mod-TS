@@ -138,7 +138,7 @@ object SharedFiles {
                     "log/  每次玩游戏的日志和崩溃记录。出问题时，把里面最新的文件发给开发者。\n" +
                     "Game list_KR.txt / Game list_CN.txt  游戏列表：前者是原名，后者是译名（CN 随翻译语言变），每行「编号=名字」，按编号对应，不看行号。在译名文件里填好后，游戏库优先显示译名；光标停留 3 秒后名字滚动并显示「译名 (原名)」。\n" +
                     "txt/  游戏原文和译文：\n" +
-                    "  游戏名.txt          游戏运行中出现过的原文，每行一句（句内换行写成 \\n），程序自动追加。\n" +
+                    "  游戏名.txt          （Game list 译名文件里填了译名就用译名，否则用原名）游戏运行中出现过的原文，每行一句（句内换行写成 \\n），程序自动追加。\n" +
                     "  游戏名.zh-CN.txt    译文，行号与原文一一对应，行数必须一致；空行表示还没有译文。\n" +
                     "编辑译文文件后，下次启动该游戏时会自动导入，并优先于机器翻译。\n" +
                     "请不要在译文文件里增删行，否则译文会错位。\n",
@@ -146,7 +146,7 @@ object SharedFiles {
                     "log/  A log for every play session, plus crash reports. If something goes wrong, send the newest file to the developer.\n" +
                     "Game list_KR.txt / Game list_CN.txt  Your game library: original names and translated names (CN follows the translation language), one per line as \"number=name\"; the two files are matched by number, not by line. Fill in names in the translated file and the library shows them first; after 3 seconds on an item the name scrolls and shows \"translation (original)\".\n" +
                     "txt/  Game source text and translations:\n" +
-                    "  GameName.txt          Source text seen while playing, one sentence per line (line breaks inside a sentence are written as \\n). Appended automatically.\n" +
+                    "  GameName.txt          (named after the translated game name if you filled one in Game list, otherwise the original name) Source text seen while playing, one sentence per line (line breaks inside a sentence are written as \\n). Appended automatically.\n" +
                     "  GameName.zh-CN.txt    Your translation. Line N is the translation of line N of the source, so the line counts must match; an empty line means not translated yet.\n" +
                     "After you edit a translation file it is imported the next time you start that game and takes priority over machine translation.\n" +
                     "Do not add or remove lines in the translation file, or the translations will shift out of place.\n",
@@ -158,11 +158,55 @@ object SharedFiles {
         return cleaned.take(60).ifEmpty { "game" }
     }
 
-    /** 游戏在 txt/ 里的文件名（不含扩展名）；重名游戏加上 id 前四位区分 */
-    fun fileKey(entry: GameEntry, all: List<GameEntry>): String {
-        val base = safeName(entry.name)
-        val duplicated = all.any { it.id != entry.id && safeName(it.name) == base }
+    /**
+     * 游戏在 txt/ 里的文件名（不含扩展名）：当前翻译语言的 Game list_xx.txt 里填了译名就用译名，
+     * 没有译名就用原名；重名游戏加上 id 前四位区分。
+     */
+    fun fileKey(entry: GameEntry, all: List<GameEntry>, names: Map<String, String> = emptyMap()): String {
+        fun base(g: GameEntry) = safeName(names[g.name] ?: g.name)
+        val base = base(entry)
+        val duplicated = all.any { it.id != entry.id && base(it) == base }
         return if (duplicated) base + "-" + entry.id.take(4) else base
+    }
+
+    /**
+     * 译名出现、改动、被删掉或换了语言之后，把 txt/ 里这个游戏旧名字的文件
+     * （游戏名.txt、游戏名.export.txt、游戏名.<语言>.txt）改成现在的名字，原文和译文都不会丢。
+     * 目标名字已经有文件时不覆盖（只记日志）；别的游戏正在用的名字不会被动。
+     */
+    fun migrateTxtNames(entry: GameEntry, all: List<GameEntry>, names: Map<String, String>) {
+        try {
+            val dir = txtDir()
+            if (!dir.isDirectory) return
+            val desired = fileKey(entry, all, names)
+            val others = all.filter { it.id != entry.id }.map { fileKey(it, all, names) }.toSet()
+            val old = LinkedHashSet<String>()
+            for (n in listOf(entry.name) + GameListExport.translatedVariants(entry.name)) {
+                old.add(safeName(n))
+                old.add(safeName(n) + "-" + entry.id.take(4))
+            }
+            old.remove(desired)
+            old.removeAll(others)
+            val files = dir.listFiles() ?: return
+            for (cand in old) {
+                val pattern = Regex("^" + Regex.escape(cand) + "\\.(([A-Za-z]{2,6}(-[A-Za-z0-9]{2,8})?)\\.)?txt$")
+                for (f in files) {
+                    if (!f.isFile || !pattern.matches(f.name)) continue
+                    val dest = File(dir, desired + f.name.substring(cand.length)) // 保留 ".zh-CN.txt" 这样的后缀
+                    if (dest.exists()) {
+                        AppLog.w("txt: ${f.name} not renamed, ${dest.name} already exists")
+                        continue
+                    }
+                    if (!f.renameTo(dest)) {
+                        f.copyTo(dest)
+                        f.delete()
+                    }
+                    AppLog.i("txt: renamed ${f.name} -> ${dest.name}")
+                }
+            }
+        } catch (e: Exception) {
+            AppLog.w("txt: rename failed: $e")
+        }
     }
 
     /**
@@ -175,7 +219,9 @@ object SharedFiles {
             return null
         }
         return try {
-            val session = ShareSession(entry, fileKey(entry, all), settings.translation.target, System.currentTimeMillis())
+            val names = GameListExport.displayNames(settings)
+            migrateTxtNames(entry, all, names)
+            val session = ShareSession(entry, fileKey(entry, all, names), settings.translation.target, System.currentTimeMillis())
             session.importUserTranslation()
             session
         } catch (e: Exception) {

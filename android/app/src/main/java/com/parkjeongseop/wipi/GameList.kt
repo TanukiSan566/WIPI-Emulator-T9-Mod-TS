@@ -95,6 +95,29 @@ object GameListExport {
         AppLog.i("game list: ${orig.size} entries (+${fresh.size} new), ${translated.values.count { it.isNotEmpty() }} translated -> ${tf.name}")
     }
 
+    /**
+     * 这个游戏在所有语言的译名文件里填过的译名（不含原名）。txt 文件随译名改名时，用它找到旧名字的文件
+     * （比如换了翻译语言，或者你把译名改了）。
+     */
+    fun translatedVariants(originalName: String): Set<String> {
+        return try {
+            synchronized(lock) {
+                val orig = oneLine(originalName)
+                val number = read(originalFile()).firstOrNull { it.second == orig }?.first ?: return emptySet()
+                val out = LinkedHashSet<String>()
+                val files = SharedFiles.root().listFiles { f ->
+                    f.isFile && f.name.startsWith("${BASE}_") && f.name.endsWith(".txt") && f.name != originalFile().name
+                } ?: emptyArray()
+                for (f in files) {
+                    read(f).firstOrNull { it.first == number }?.second?.let { if (it.isNotEmpty() && it != orig) out.add(it) }
+                }
+                out
+            }
+        } catch (e: Exception) {
+            emptySet()
+        }
+    }
+
     /** 原名 → 译名（只含有译名的）。界面用它优先显示译名。读不到文件（没权限等）返回空表。 */
     fun displayNames(settings: Settings): Map<String, String> {
         return try {

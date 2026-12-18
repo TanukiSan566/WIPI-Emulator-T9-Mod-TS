@@ -23,7 +23,8 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeStart(
     soundfont_path: JString,
     screen_mode: jint,
 ) -> jboolean {
-    let result = (|| -> anyhow::Result<()> {
+    // panic 穿过 extern "system" 会直接 abort 整个进程（SIGABRT）：接住，当作启动失败，原因在日志里（panic 钩子已记录）
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
         let game_data = env.convert_byte_array(&game_data)?;
         let filename: String = env.get_string(&filename)?.into();
         let data_dir: String = env.get_string(&data_dir)?.into();
@@ -37,7 +38,8 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeStart(
             soundfont_path,
             ScreenMode::from_raw(screen_mode as u32),
         )
-    })();
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("panic inside nativeStart")));
 
     match result {
         Ok(()) => 1,
@@ -111,8 +113,14 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeGetError(
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeStop(_env: JNIEnv, _class: JClass) {
-    wipi_translate::stop();
-    session::stop();
+    // 同样不能让 panic 穿出 JNI 边界
+    let result = std::panic::catch_unwind(|| {
+        wipi_translate::stop();
+        session::stop();
+    });
+    if result.is_err() {
+        tracing::error!("panic inside nativeStop (caught)");
+    }
 }
 
 /// 게임이 요청한 보류 중인 진동을 폴링한다. 요청이 있었으면 true를 반환하고
