@@ -46,6 +46,7 @@ jobs:
             git apply --verbose ../wipi-translate/patches/wie-audio-duration-throttle.patch
             git apply --verbose ../wipi-translate/patches/wie-lwc-geometry.patch
             git apply --verbose ../wipi-translate/patches/wie-text-run.patch
+            git apply --verbose ../wipi-translate/patches/wie-text-fit.patch
           } 2>&1 | tee "$LOGDIR/01-wie.log"
 
       - uses: actions/setup-java@v5

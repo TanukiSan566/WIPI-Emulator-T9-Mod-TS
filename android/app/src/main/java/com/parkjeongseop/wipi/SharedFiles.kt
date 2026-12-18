@@ -238,6 +238,8 @@ object SharedFiles {
     }
 }
 
+private val NUMBERED_LINE = Regex("^[\\uFEFF \\t]*[0０][ ]*[.．。][ ]*[0-9０-９ ]+[=＝]")
+
 /** 一局游戏里原文/译文和 SD 卡共享文件夹的同步 */
 class ShareSession internal constructor(
     private val entry: GameEntry,
@@ -262,7 +264,31 @@ class ShareSession internal constructor(
             sharedSource.copyTo(privateSource, overwrite = false)
             AppLog.i("txt: restored source.txt from shared folder")
         }
+        // 编号格式（0.0001=译文）的译文：直接按编号导入。以前这种文件被当成逐行格式，行数对不上就被拒绝；
+        // 游戏结束时共享文件夹里的 .zh-CN.txt 会被普通格式的导出覆盖，所以先留一份 .numbered.txt 备份，之后每次启动也会导入它
+        val numberedKeep = File(SharedFiles.txtDir(), "$key.$target.numbered.txt")
+        if (sharedTranslated.exists() && looksNumbered(sharedTranslated)) {
+            try {
+                sharedTranslated.copyTo(numberedKeep, overwrite = true)
+            } catch (e: Exception) {
+                AppLog.w("txt: could not back up numbered translation: $e")
+            }
+        }
+        if (numberedKeep.exists()) {
+            translateDir.mkdirs()
+            val dir = entry.dataDir.absolutePath
+            var r = WipiNative.nativeImportNumbered(dir, target, numberedKeep.absolutePath)
+            if (r.startsWith("error:")) {
+                // 还没有这个游戏的编号清单：先导出一次再导入
+                val tmp = File(translateDir, "export.tmp.txt")
+                WipiNative.nativeExportNumbered(dir, entry.gameFile.absolutePath, tmp.absolutePath)
+                tmp.delete()
+                r = WipiNative.nativeImportNumbered(dir, target, numberedKeep.absolutePath)
+            }
+            AppLog.i("txt: numbered import ${numberedKeep.name} -> $r")
+        }
         if (!sharedTranslated.exists() || !privateSource.exists()) return
+        if (looksNumbered(sharedTranslated)) return // 编号文件已按编号导入，不能再当逐行格式
 
         val sourceCount = privateSource.readLines().size
         val lines = sharedTranslated.readLines().toMutableList()
@@ -277,6 +303,13 @@ class ShareSession internal constructor(
         privateTranslated.writeText(lines.joinToString("\n") + "\n")
         val result = WipiNative.nativeTranslateImport(entry.dataDir.absolutePath, target)
         AppLog.i("txt: import ${sharedTranslated.name} -> $result")
+    }
+
+    /** 文件里大部分非空行是不是 `0.0001=译文` 这种编号格式 */
+    private fun looksNumbered(file: File): Boolean {
+        val rows = file.readLines().filter { it.isNotBlank() }
+        if (rows.isEmpty()) return false
+        return rows.count { NUMBERED_LINE.containsMatchIn(it) } * 10 >= rows.size * 9
     }
 
     /** 把原文同步到 txt/游戏名.txt（应用切到后台时也调用，防止被系统杀掉后丢失） */

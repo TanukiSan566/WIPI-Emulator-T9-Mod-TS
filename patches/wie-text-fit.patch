@@ -1,0 +1,48 @@
+diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
+index 5f681581..17809c0d 100644
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -720,7 +720,7 @@ where
+ 
+     fn draw_text(&mut self, font: &Font, string: &str, x: i32, y: i32, size: f32, text_alignment: TextAlignment, color: Color, clip: Clip) {
+         let hook = TEXT_HOOK.lock().clone();
+-        let mut replaced: Option<(String, Font, f32)> = None;
++        let mut replaced: Option<(String, Font, f32, f32)> = None;
+         let tail = TEXT_TAIL.lock().clone();
+         let run = match (hook.as_ref(), tail.as_deref()) {
+             (Some(hook), Some(tail)) if tail.len() >= string.len() && tail.starts_with(string) => hook.translate_run(string, tail),
+@@ -738,20 +738,25 @@ where
+             let use_font = alt.as_ref().unwrap_or(font);
+             let original_width = string_width(font, basis.as_deref().unwrap_or(string), size);
+             let new_width = string_width(use_font, &translated, size);
+-            // keep the replacement inside the space the original text occupied (down to 60%)
+-            let new_size = if original_width > 0.0 && new_width > original_width {
+-                size * (original_width / new_width).max(0.6)
++            // keep the replacement inside the space the original text occupied: squeeze the glyphs horizontally
++            // first (down to 70%, height unchanged so they stay readable), then shrink evenly (down to 75%)
++            let (new_size, x_scale) = if original_width > 0.0 && new_width > original_width {
++                let ratio = original_width / new_width;
++                let x_scale = ratio.max(0.7);
++                let shrink = (ratio / x_scale).max(0.75);
++                (size * shrink, x_scale)
+             } else {
+-                size
++                (size, 1.0)
+             };
+-            replaced = Some((translated, alt.unwrap_or_else(|| font.clone()), new_size));
++            replaced = Some((translated, alt.unwrap_or_else(|| font.clone()), new_size, x_scale));
+         }
+-        let (font, string, size): (&Font, &str, f32) = match &replaced {
+-            Some((text, alt, new_size)) => (alt, text.as_str(), *new_size),
+-            None => (font, string, size),
++        let (font, string, size, x_scale): (&Font, &str, f32, f32) = match &replaced {
++            Some((text, alt, new_size, x_scale)) => (alt, text.as_str(), *new_size, *x_scale),
++            None => (font, string, size, 1.0),
+         };
+ 
+-        let font = font.0.as_scaled(font.0.pt_to_px_scale(size).unwrap());
++        let px_scale = font.0.pt_to_px_scale(size).unwrap();
++        let font = font.0.as_scaled(ab_glyph::PxScale { x: px_scale.x * x_scale, y: px_scale.y });
+ 
+         // Games position text expecting ink to start at `y`, like the original WIPI
+         // bitmap fonts whose glyphs fill their cell. Our TTF leaves a gap between the

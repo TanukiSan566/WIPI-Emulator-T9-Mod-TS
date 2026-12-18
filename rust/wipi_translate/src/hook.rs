@@ -86,13 +86,14 @@ impl TextHook for TranslateHook {
     fn translate_run(&self, glyph: &str, tail: &str) -> Option<RunAction> {
         let cfg = &self.svc.cfg;
         let sentence = tail.trim();
-        if !lang::needs_translation(sentence, &cfg.target, cfg.translate_latin) {
-            return None;
-        }
+        let needs = lang::needs_translation(sentence, &cfg.target, cfg.translate_latin);
+        // 先判断是不是已替换句子的延续：句尾只剩标点（`.` `..` `?` `!!`）的尾巴不含外文，
+        // 以前在这里直接放行，结果原文标点被画在译文后面。
         let cls = self.run.lock().unwrap().classify(glyph, tail);
         match cls {
-            // 整句已经在开头那个字的位置画完了，后面的字不再画
+            // 整句已经在开头那个字的位置画完了，后面的字（含句尾标点）不再画
             Cls::Cont { replaced: true } => Some(RunAction::Replace { text: String::new(), basis: String::new() }),
+            _ if !needs => None,
             Cls::Cont { replaced: false } => Some(RunAction::Keep),
             Cls::Start => {
                 let found = self.translate_text(sentence);
