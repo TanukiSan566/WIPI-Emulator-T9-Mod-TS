@@ -189,6 +189,20 @@ fn is_hide_marker(t: &str) -> bool {
     matches!(t.trim(), "<空>" | "<empty>" | "[空]" | "【空】" | "（空）" | "(空)")
 }
 
+/// 游戏包里每个字符串前有 1 字节长度（含结尾的 0）。长度落在可见 ASCII 范围（32–126，也就是较长的句子）时，
+/// 扫描会把它当成文字的一部分，导出成 `!당신..`、`*위대한..`；但游戏画出来的不带这个字符，译文就对不上。
+/// 只在“首字符 ASCII、后面紧跟韩文，且首字符编码 == 后面部分的 EUC-KR 字节数 + 1”时才认定是长度字节。
+fn strip_len_prefix(s: &str) -> Option<&str> {
+    let mut it = s.chars();
+    let first = it.next()?;
+    let rest = it.as_str();
+    if !first.is_ascii() || first.is_ascii_whitespace() || !rest.chars().next().is_some_and(is_hangul) {
+        return None;
+    }
+    let (bytes, _, _) = EUC_KR.encode(rest);
+    (first as usize == bytes.len() + 1).then_some(rest)
+}
+
 /// 导入带编号的译文（可以只含一部分、顺序可打乱）。返回 (写入条数, 认出的条数)。
 pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(usize, usize)> {
     let index: Vec<String> = fs::read_to_string(index_path(data_dir)).map(|t| t.lines().map(unescape).collect()).unwrap_or_default();
@@ -204,18 +218,22 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
         let t = unescape(&value.replace("＼n", "\\n").replace("\\ n", "\\n"));
         let t = t.trim_end_matches('\r');
         // `<空>`：这一行原文是上一行折下来的后半截，译文已并入上一行，这里要“不显示”，而不是“还没翻译”
-        if is_hide_marker(t) {
-            if cache.get(original).as_deref() != Some("") {
-                cache.put(original, "");
-                changed += 1;
+        let hide = is_hide_marker(t);
+        if !hide && (t.trim().is_empty() || t == original) {
+            continue;
+        }
+        let value = if hide { "" } else { t };
+        // 原文前面可能多出 1 个“长度字节”（见 strip_len_prefix）：游戏画的是不带它的，所以两种写法都存
+        let mut wrote = false;
+        for key in std::iter::once(original.as_str()).chain(strip_len_prefix(original)) {
+            if cache.get(key).as_deref() != Some(value) {
+                cache.put(key, value);
+                wrote = true;
             }
-            continue;
         }
-        if t.trim().is_empty() || t == original || cache.get(original).as_deref() == Some(t) {
-            continue;
+        if wrote {
+            changed += 1;
         }
-        cache.put(original, t);
-        changed += 1;
     }
     if matched == 0 {
         bail!("no line like 0.0001=text found in this file");
@@ -234,6 +252,13 @@ mod tests {
         w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
         w.write_all(data).unwrap();
         w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn length_prefix_is_detected() {
+        assert_eq!(strip_len_prefix("!당신.. 꿈에 대해 궁금하지 않나요"), Some("당신.. 꿈에 대해 궁금하지 않나요"));
+        assert_eq!(strip_len_prefix("도대체 뭐가 어떻게 된거야?!"), None);
+        assert_eq!(strip_len_prefix("HP 소량 회복"), None);
     }
 
     #[test]
