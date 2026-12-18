@@ -37,9 +37,6 @@ import java.util.zip.ZipInputStream
 object LibraryKeys {
     var listener: ((KeyEvent) -> Boolean)? = null
 
-    /** 长按确认键弹出菜单后，这次按键剩下的事件（重复按下、松开）不能再传给菜单，否则会误点菜单项 */
-    @Volatile var swallowCenterUntilUp = false
-
     /** 按住多久算长按 */
     const val LONG_PRESS_MS = 450L
 
@@ -171,7 +168,6 @@ fun GameGrid(
                     fun fire() {
                         if (centerKey[0] && !centerKey[1]) {
                             centerKey[1] = true
-                            LibraryKeys.swallowCenterUntilUp = true
                             openMenu(game) // 长按 = 游戏菜单
                         }
                     }
@@ -186,7 +182,7 @@ fun GameGrid(
                     } else {
                         centerTask[0]?.let { centerTimer.removeCallbacks(it) }
                         if (centerKey[0] && !centerKey[1]) {
-                            if (e.eventTime - e.downTime >= LibraryKeys.LONG_PRESS_MS) { LibraryKeys.swallowCenterUntilUp = false; openMenu(game) } // 长按 = 游戏菜单
+                            if (e.eventTime - e.downTime >= LibraryKeys.LONG_PRESS_MS) openMenu(game) // 长按 = 游戏菜单
                             else play(game) // 轻按 = 启动游戏
                         }
                         centerKey[0] = false; centerKey[1] = false

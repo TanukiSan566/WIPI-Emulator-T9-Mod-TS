@@ -24,6 +24,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.nativeKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.clickable
@@ -519,11 +526,6 @@ class MainActivity : ComponentActivity() {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) capture(event.keyCode)
             return true
         }
-        // 长按确认键弹出菜单后，这次按键剩下的事件吞掉（松手不能点中菜单项、也不能启动游戏）
-        if (!emulatorActive && LibraryKeys.swallowCenterUntilUp && LibraryKeys.isCenter(event.keyCode)) {
-            if (event.action == KeyEvent.ACTION_UP) LibraryKeys.swallowCenterUntilUp = false
-            return true
-        }
         if (!emulatorActive && LibraryKeys.listener?.invoke(event) == true) return true
         if (emulatorActive && !EmulatorHooks.paused && !EmulatorHooks.overlay) {
             // 已映射的按键（含返回键、中间键、右键）直接交给游戏；返回键没映射时才走系统返回
@@ -847,6 +849,17 @@ class MainActivity : ComponentActivity() {
         var deleteTarget by remember { mutableStateOf<GameEntry?>(null) }
         // 길게 누른 게임의 메뉴. menuScreen은 그 게임이 선언한 화면 크기 (0이면 화면 크기 항목을 숨김)
         var menuTarget by remember { mutableStateOf<GameEntry?>(null) }
+        var menuIndex by remember { mutableStateOf(0) }      // 菜单里当前选中的一项（上下键移动）
+        var menuArmed by remember { mutableStateOf(false) }  // 菜单打开后确认键是否已按下（过滤掉长按开菜单那次的松手）
+        val menuFocus = remember { FocusRequester() }
+        LaunchedEffect(menuTarget) {
+            if (menuTarget != null) {
+                menuIndex = 0
+                menuArmed = false
+                delay(80)
+                runCatching { menuFocus.requestFocus() }
+            }
+        }
         var menuScreen by remember { mutableStateOf(0) }
 
         fun toast(text: String) = Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
@@ -960,58 +973,62 @@ class MainActivity : ComponentActivity() {
                         onAddGame = { picker.launch(arrayOf("application/zip", "application/java-archive", "application/octet-stream")) },
                         onSettings = onSettings,
                     ) { game ->
-                                DropdownMenu(expanded = menuTarget?.id == game.id, onDismissRequest = { menuTarget = null }) {
+                                // 菜单项（实体键和触摸共用）：上下键选择、确认键执行
+                                val entries = buildList {
                                     if (menuScreen != 0) {
-                                        val modes = listOf(
-                                            SCREEN_MODE_AUTO to stringResource(R.string.screen_size_auto),
-                                            SCREEN_MODE_DECLARED to
-                                                stringResource(R.string.screen_size_declared, menuScreen shr 16, menuScreen and 0xffff),
-                                            SCREEN_MODE_FRAME to stringResource(R.string.screen_size_frame),
-                                        )
-                                        for ((mode, label) in modes) {
-                                            DropdownMenuItem(
-                                                text = { Text(label) },
-                                                leadingIcon = {
-                                                    if (game.screenMode == mode) Icon(Icons.Filled.Check, null) else Spacer(Modifier.size(24.dp))
-                                                },
-                                                onClick = {
-                                                    menuTarget = null
-                                                    onScreenMode(game, mode)
-                                                },
-                                            )
-                                        }
-                                        HorizontalDivider()
+                                        add(GameMenuEntry(stringResource(R.string.screen_size_auto), checked = game.screenMode == SCREEN_MODE_AUTO) { onScreenMode(game, SCREEN_MODE_AUTO) })
+                                        add(GameMenuEntry(stringResource(R.string.screen_size_declared, menuScreen shr 16, menuScreen and 0xffff), checked = game.screenMode == SCREEN_MODE_DECLARED) { onScreenMode(game, SCREEN_MODE_DECLARED) })
+                                        add(GameMenuEntry(stringResource(R.string.screen_size_frame), checked = game.screenMode == SCREEN_MODE_FRAME) { onScreenMode(game, SCREEN_MODE_FRAME) })
                                     }
-                                    DropdownMenuItem(
-                                        text = { Text(tr("翻译全文（翻完再玩）", "Translate all text, then play")) },
-                                        onClick = {
-                                            menuTarget = null
-                                            onTranslateFull(game)
+                                    add(GameMenuEntry(tr("翻译全文（翻完再玩）", "Translate all text, then play"), dividerBefore = menuScreen != 0) { onTranslateFull(game) })
+                                    add(GameMenuEntry(tr("导出原文", "Export source text")) { exportText(game) })
+                                    add(GameMenuEntry(tr("导入翻译", "Import translation")) {
+                                        importTextId = game.id
+                                        textPicker.launch(arrayOf("text/*", "application/octet-stream"))
+                                    })
+                                    add(GameMenuEntry(stringResource(R.string.action_delete), danger = true, dividerBefore = true) { deleteTarget = game })
+                                }
+                                DropdownMenu(
+                                    expanded = menuTarget?.id == game.id,
+                                    onDismissRequest = { menuTarget = null },
+                                    modifier = Modifier
+                                        .focusRequester(menuFocus)
+                                        .focusable()
+                                        .onPreviewKeyEvent { ev ->
+                                            val ne = ev.nativeKeyEvent
+                                            val down = ev.type == KeyEventType.KeyDown
+                                            when (ne.keyCode) {
+                                                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                                    if (down && entries.isNotEmpty()) {
+                                                        val step = if (ne.keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1
+                                                        menuIndex = (menuIndex + step + entries.size) % entries.size
+                                                    }
+                                                    true
+                                                }
+                                                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> true
+                                                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                                                    // 只认菜单打开之后才按下的确认键：长按开菜单的那次按键，松手时不算选择
+                                                    if (down) {
+                                                        if (ne.repeatCount == 0) menuArmed = true
+                                                    } else if (menuArmed) {
+                                                        menuArmed = false
+                                                        entries.getOrNull(menuIndex)?.let { menuTarget = null; it.run() }
+                                                    }
+                                                    true
+                                                }
+                                                else -> false
+                                            }
                                         },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(tr("导出原文", "Export source text")) },
-                                        onClick = {
-                                            menuTarget = null
-                                            exportText(game)
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(tr("导入翻译", "Import translation")) },
-                                        onClick = {
-                                            menuTarget = null
-                                            importTextId = game.id
-                                            textPicker.launch(arrayOf("text/*", "application/octet-stream"))
-                                        },
-                                    )
-                                    HorizontalDivider()
-                                    DropdownMenuItem(
-                                        text = { Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error) },
-                                        onClick = {
-                                            menuTarget = null
-                                            deleteTarget = game
-                                        },
-                                    )
+                                ) {
+                                    entries.forEachIndexed { i, e ->
+                                        if (e.dividerBefore) HorizontalDivider()
+                                        DropdownMenuItem(
+                                            text = { Text(e.label, color = if (e.danger) MaterialTheme.colorScheme.error else Color.Unspecified) },
+                                            leadingIcon = if (e.checked != null) { { if (e.checked) Icon(Icons.Filled.Check, null) else Spacer(Modifier.size(24.dp)) } } else null,
+                                            modifier = Modifier.background(if (i == menuIndex) MaterialTheme.colorScheme.primaryContainer else Color.Transparent),
+                                            onClick = { menuTarget = null; e.run() },
+                                        )
+                                    }
                                 }
                     }
                 }
@@ -1193,3 +1210,12 @@ fun KeyButton(key: String, label: String, hapticsEnabled: Boolean, modifier: Mod
         Text(label, color = Color.White, fontSize = 16.sp)
     }
 }
+
+/** 游戏长按菜单的一项 */
+private class GameMenuEntry(
+    val label: String,
+    val checked: Boolean? = null,
+    val danger: Boolean = false,
+    val dividerBefore: Boolean = false,
+    val run: () -> Unit,
+)
