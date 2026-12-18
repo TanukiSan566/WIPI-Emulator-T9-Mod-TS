@@ -1,5 +1,5 @@
 diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
-index 2f8bc93e..5d4f3fbe 100644
+index 2f8bc93e..5f681581 100644
 --- a/wie-backend/src/canvas.rs
 +++ b/wie-backend/src/canvas.rs
 @@ -44,10 +44,28 @@ pub trait TextHook: Send + Sync {
@@ -56,7 +56,7 @@ index 2f8bc93e..5d4f3fbe 100644
          let mut replaced: Option<(String, Font, f32)> = None;
 +        let tail = TEXT_TAIL.lock().clone();
 +        let run = match (hook.as_ref(), tail.as_deref()) {
-+            (Some(hook), Some(tail)) if tail.len() > string.len() && tail.starts_with(string) => hook.translate_run(string, tail),
++            (Some(hook), Some(tail)) if tail.len() >= string.len() && tail.starts_with(string) => hook.translate_run(string, tail),
 +            _ => None,
 +        };
 +        let translation: Option<(String, Option<String>)> = match run {
@@ -123,22 +123,23 @@ index cf4a4fd0..8bb86f0d 100644
  
  /// Whether the C side drew into the screen framebuffer since `take_screen_drawing`.
 diff --git a/wie-wipi-c/src/api/graphics/primitives.rs b/wie-wipi-c/src/api/graphics/primitives.rs
-index 22dd87a8..ec89155d 100644
+index 22dd87a8..5974d063 100644
 --- a/wie-wipi-c/src/api/graphics/primitives.rs
 +++ b/wie-wipi-c/src/api/graphics/primitives.rs
-@@ -21,6 +21,21 @@ pub fn read_text(context: &dyn WIPICContext, address: u32, length: i32) -> Resul
+@@ -21,6 +21,22 @@ pub fn read_text(context: &dyn WIPICContext, address: u32, length: i32) -> Resul
      Ok(Some(encoding_rs::EUC_KR.decode(&bytes).0.into_owned()))
  }
  
 +/// The whole string a text draw is the beginning of: from `address` to the terminating NUL. `None` when no text hook wants it
-+/// or when the draw already covers the whole string. Titles that lay text out on their own draw it one glyph at a time
++/// or when the draw reaches past the end of the string. Titles that lay text out on their own draw it one glyph at a time
 +/// from a buffer, and the hook can only translate what it can see of the sentence.
 +pub fn read_text_tail(context: &dyn WIPICContext, address: u32, length: i32) -> Result<Option<String>> {
 +    if length <= 0 || !wie_backend::canvas::text_hook_active() {
 +        return Ok(None);
 +    }
 +    let bytes = read_null_terminated_string_bytes(context, address)?;
-+    if bytes.len() <= length as usize {
++    // the last glyph of a string (nothing after it) still belongs to the sentence its first glyph translated
++    if bytes.len() < length as usize {
 +        return Ok(None);
 +    }
 +

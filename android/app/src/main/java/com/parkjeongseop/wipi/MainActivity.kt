@@ -922,6 +922,46 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // 游戏文件存在应用私有目录，文件管理器进不去：复制一份到「WIPI Emulator/games」再打开该文件夹
+        fun openGameLocation(game: GameEntry) {
+            if (!SharedFiles.ensureDirs(this@MainActivity)) {
+                toast(tr("请先授权访问存储，再操作一次", "Grant storage access, then try again"))
+                SharedFiles.requestAccess(this@MainActivity)
+                return
+            }
+            busy = game.name
+            scope.launch {
+                val dir = File(SharedFiles.root(), "games")
+                val dest = File(dir, game.filename)
+                val copied = withContext(Dispatchers.IO) {
+                    try {
+                        dir.mkdirs()
+                        if (!dest.exists() || dest.length() != game.gameFile.length()) game.gameFile.copyTo(dest, overwrite = true)
+                        true
+                    } catch (e: Exception) {
+                        AppLog.i("open location: copy failed: ${e.message}")
+                        false
+                    }
+                }
+                busy = null
+                if (!copied) {
+                    toast(tr("复制游戏文件失败", "Could not copy the game file"))
+                    return@launch
+                }
+                val uri = android.net.Uri.parse("content://com.android.externalstorage.documents/document/primary%3A" + android.net.Uri.encode("${SharedFiles.root().name}/games"))
+                val opened = try {
+                    startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW).setDataAndType(uri, "vnd.android.document/directory").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    true
+                } catch (e: Exception) {
+                    false
+                }
+                toast(
+                    if (opened) tr("游戏文件：${dest.absolutePath}", "Game file: ${dest.absolutePath}")
+                    else tr("已复制到：${dest.absolutePath}（请用文件管理器打开）", "Copied to: ${dest.absolutePath} (open it with a file manager)"),
+                )
+            }
+        }
+
         var importTextId by rememberSaveable { mutableStateOf<String?>(null) }
         val textPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             val game = games.firstOrNull { it.id == importTextId }
@@ -1026,6 +1066,7 @@ class MainActivity : ComponentActivity() {
                                         importTextId = game.id
                                         textPicker.launch(arrayOf("text/*", "application/octet-stream"))
                                     })
+                                    add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game) })
                                     add(GameMenuEntry(stringResource(R.string.action_delete), danger = true, dividerBefore = true) { deleteTarget = game })
                                 }
                                 DropdownMenu(
