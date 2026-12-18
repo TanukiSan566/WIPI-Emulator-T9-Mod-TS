@@ -153,8 +153,10 @@ object SharedFiles {
             )
 
     /** 文件名里不能出现的字符换成下划线 */
+    private val UNSAFE_NAME_CHARS = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]")
+
     fun safeName(name: String): String {
-        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.')
+        val cleaned = name.replace(UNSAFE_NAME_CHARS, "_").trim().trim('.')
         return cleaned.take(60).ifEmpty { "game" }
     }
 
@@ -163,9 +165,8 @@ object SharedFiles {
      * 没有译名就用原名；重名游戏加上 id 前四位区分。
      */
     fun fileKey(entry: GameEntry, all: List<GameEntry>, names: Map<String, String> = emptyMap()): String {
-        fun base(g: GameEntry) = safeName(names[g.name] ?: g.name)
-        val base = base(entry)
-        val duplicated = all.any { it.id != entry.id && base(it) == base }
+        val base = safeName(names[entry.name] ?: entry.name)
+        val duplicated = all.any { it.id != entry.id && safeName(names[it.name] ?: it.name) == base }
         return if (duplicated) base + "-" + entry.id.take(4) else base
     }
 
@@ -179,7 +180,13 @@ object SharedFiles {
             val dir = txtDir()
             if (!dir.isDirectory) return
             val desired = fileKey(entry, all, names)
-            val others = all.filter { it.id != entry.id }.map { fileKey(it, all, names) }.toSet()
+            // 只算一遍每个游戏的基础文件名（以前对每个游戏再扫一遍全库，库一大就是 N×N 次正则，主线程卡 10 秒以上）
+            val bases = HashMap<String, Int>()
+            for (g in all) bases.merge(safeName(names[g.name] ?: g.name), 1, Int::plus)
+            val others = all.filter { it.id != entry.id }.map {
+                val b = safeName(names[it.name] ?: it.name)
+                if ((bases[b] ?: 0) > 1) b + "-" + it.id.take(4) else b
+            }.toSet()
             val old = LinkedHashSet<String>()
             for (n in listOf(entry.name) + GameListExport.translatedVariants(entry.name)) {
                 old.add(safeName(n))
