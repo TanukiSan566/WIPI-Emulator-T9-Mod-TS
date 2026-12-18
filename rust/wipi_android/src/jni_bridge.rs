@@ -56,19 +56,22 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeGetFrame(env
         return 0;
     };
 
-    let argb: Vec<i32> = frame
-        .pixels
-        .chunks_exact(4)
-        .map(|p| i32::from_be_bytes([0xff, p[0], p[1], p[2]]))
-        .collect();
-
-    match env.set_int_array_region(&out, 0, &argb) {
-        Ok(()) => 1,
-        Err(e) => {
-            tracing::error!("nativeGetFrame: {e}");
-            0
-        }
+    // 프레임마다 Vec<i32>를 새로 만들지 않고 스레드별 버퍼를 재사용한다
+    thread_local! {
+        static ARGB: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    ARGB.with(|buf| {
+        let mut argb = buf.borrow_mut();
+        argb.clear();
+        argb.extend(frame.pixels.chunks_exact(4).map(|p| i32::from_be_bytes([0xff, p[0], p[1], p[2]])));
+        match env.set_int_array_region(&out, 0, &argb) {
+            Ok(()) => 1,
+            Err(e) => {
+                tracing::error!("nativeGetFrame: {e}");
+                0
+            }
+        }
+    })
 }
 
 #[unsafe(no_mangle)]

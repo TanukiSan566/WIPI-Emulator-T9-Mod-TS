@@ -43,7 +43,8 @@ impl CaptureScreen {
         if !self.dirty.swap(false, Ordering::SeqCst) {
             return None;
         }
-        self.frame.lock().unwrap().clone()
+        // 복제하지 않고 버퍼를 통째로 넘긴다 (dirty가 다시 서기 전까지 아무도 읽지 않음)
+        self.frame.lock().unwrap().take()
     }
 
     pub fn frame_count(&self) -> u64 {
@@ -68,7 +69,10 @@ impl Screen for CaptureScreen {
     }
 
     fn paint(&self, image: &dyn Image) {
-        let pixels = image.colors().into_iter().flat_map(|c| [c.r, c.g, c.b, c.a]).collect();
+        let mut pixels = Vec::with_capacity(image.width() as usize * image.height() as usize * 4);
+        for c in image.colors() {
+            pixels.extend_from_slice(&[c.r, c.g, c.b, c.a]);
+        }
 
         *self.frame.lock().unwrap() = Some(CapturedFrame {
             width: image.width(),

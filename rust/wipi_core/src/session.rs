@@ -475,8 +475,9 @@ pub fn set_speed(percent: u32) {
 
 /// 마지막 paint 이후 새 프레임이 있으면 반환한다.
 pub fn take_frame() -> Option<CapturedFrame> {
-    let session = SESSION.lock().unwrap();
-    session.as_ref()?.platform.screen_capture().take_frame()
+    // 프레임 처리 동안 전역 SESSION 락을 쥐고 있지 않도록 Arc만 복제하고 바로 푼다
+    let platform = SESSION.lock().unwrap().as_ref()?.platform.clone();
+    platform.screen_capture().take_frame()
 }
 
 /// Frames the title has presented since the session started. The host shows the difference over

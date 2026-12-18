@@ -1,0 +1,101 @@
+diff --git a/wie-backend/src/system/audio.rs b/wie-backend/src/system/audio.rs
+index 361ff075..4f53d51c 100644
+--- a/wie-backend/src/system/audio.rs
++++ b/wie-backend/src/system/audio.rs
+@@ -108,7 +108,17 @@ impl Audio {
+ }
+ 
+ fn convert_smaf_events(events: Vec<(usize, SmafEvent)>) -> AudioSequence {
+-    let duration = events.iter().map(|(time, _)| *time as u64).max().unwrap_or(0);
++    // 길이 = 마지막 이벤트 시각, 단 Wave는 재생이 끝나는 시각까지 (PCM만 있는 효과음의 길이가 0이 되지 않게)
++    let duration = events
++        .iter()
++        .map(|(time, event)| match event {
++            SmafEvent::Wave { channel, sampling_rate, data } if *channel > 0 && *sampling_rate > 0 => {
++                *time as u64 + (data.len() / *channel as usize) as u64 * 1000 / *sampling_rate as u64
++            }
++            _ => *time as u64,
++        })
++        .max()
++        .unwrap_or(0);
+     let events = events
+         .into_iter()
+         .filter_map(|(time, event)| {
+diff --git a/wie-wipi-c/src/api/media.rs b/wie-wipi-c/src/api/media.rs
+index 2fcbb0e9..fe8f35f3 100644
+--- a/wie-wipi-c/src/api/media.rs
++++ b/wie-wipi-c/src/api/media.rs
+@@ -290,19 +290,34 @@ pub async fn record(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<
+ }
+ 
+ pub async fn unk7(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<WIPICWord> {
+-    tracing::warn!("stub MC_mdaUnk7({clip:#x})");
++    {
++        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++            tracing::warn!("stub MC_mdaUnk7({clip:#x})");
++        }
++    }
+ 
+     Ok(0)
+ }
+ 
+ pub async fn unk17(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<WIPICWord> {
+-    tracing::warn!("stub MC_mdaUnk17({clip:#x})");
++    {
++        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++            tracing::warn!("stub MC_mdaUnk17({clip:#x})");
++        }
++    }
+ 
+     Ok(0)
+ }
+ 
+ pub async fn unk18(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<WIPICWord> {
+-    tracing::warn!("stub MC_mdaUnk18({clip:#x})");
++    {
++        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++            tracing::warn!("stub MC_mdaUnk18({clip:#x})");
++        }
++    }
+ 
+     Ok(0)
+ }
+diff --git a/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs b/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs
+index 967036ca..ad53bea6 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs
+@@ -11,7 +11,12 @@ pub struct BackLight;
+ impl BackLight {
+     #[method(public, static)]
+     async fn always_on(_: &Jvm, _: &mut WieJvmContext) -> JvmResult<()> {
+-        tracing::warn!("stub org.kwis.msp.handset.BackLight::alwaysOn()");
++        {
++            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++                tracing::warn!("stub org.kwis.msp.handset.BackLight::alwaysOn()");
++            }
++        }
+ 
+         Ok(())
+     }
+diff --git a/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs b/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
+index f6b43822..6d682513 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
+@@ -84,7 +84,12 @@ impl Display {
+ 
+     #[method(public, static, final)]
+     async fn get_display(jvm: &Jvm, _: &mut WieJvmContext, str: ClassInstanceRef<String>) -> JvmResult<ClassInstanceRef<Self>> {
+-        tracing::warn!("stub org.kwis.msp.lcdui.Display::getDisplay({str:?})");
++        {
++            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++                tracing::warn!("stub org.kwis.msp.lcdui.Display::getDisplay({str:?})");
++            }
++        }
+ 
+         let jlet = jvm
+             .invoke_static("org/kwis/msp/lcdui/Jlet", "getActiveJlet", "()Lorg/kwis/msp/lcdui/Jlet;", [])

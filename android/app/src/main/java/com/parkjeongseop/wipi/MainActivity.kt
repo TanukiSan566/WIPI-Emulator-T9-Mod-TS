@@ -851,12 +851,21 @@ class MainActivity : ComponentActivity() {
         var menuIndex by remember { mutableStateOf(0) }      // 菜单里当前选中的一项（上下键移动）
         var menuArmed by remember { mutableStateOf(false) }  // 菜单打开后确认键是否已按下（过滤掉长按开菜单那次的松手）
         val menuFocus = remember { FocusRequester() }
+        val menuOpenedAt = remember { longArrayOf(0L) }      // 菜单弹出的时刻（uptimeMillis）：更早按下的键都算“长按开菜单”那次的，不能当选择
         LaunchedEffect(menuTarget) {
             if (menuTarget != null) {
                 menuIndex = 0
                 menuArmed = false
-                delay(80)
-                runCatching { menuFocus.requestFocus() }
+                menuOpenedAt[0] = android.os.SystemClock.uptimeMillis()
+                // 菜单窗口刚弹出时焦点节点可能还没挂上，requestFocus 会抛异常：隔一会儿重试，直到拿到焦点
+                var tries = 0
+                while (tries < 20) {
+                    delay(50)
+                    val r = runCatching { menuFocus.requestFocus() }
+                    val v: Any? = r.getOrNull()
+                    if (r.isSuccess && v != false) break
+                    tries++
+                }
             }
         }
         var menuScreen by remember { mutableStateOf(0) }
@@ -991,11 +1000,10 @@ class MainActivity : ComponentActivity() {
                                     expanded = menuTarget?.id == game.id,
                                     onDismissRequest = { menuTarget = null },
                                     modifier = Modifier
-                                        .focusRequester(menuFocus)
-                                        .focusable()
                                         .onPreviewKeyEvent { ev ->
                                             val ne = ev.nativeKeyEvent
                                             val down = ev.type == KeyEventType.KeyDown
+                                            val up = ev.type == KeyEventType.KeyUp
                                             when (ne.keyCode) {
                                                 KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
                                                     if (down && entries.isNotEmpty()) {
@@ -1007,9 +1015,10 @@ class MainActivity : ComponentActivity() {
                                                 KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> true
                                                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
                                                     // 只认菜单打开之后才按下的确认键：长按开菜单的那次按键，松手时不算选择
+                                                    // downTime 早于菜单弹出时刻 = 长按开菜单的那次按键（含它的重复按下/松手），一律不算
                                                     if (down) {
-                                                        if (ne.repeatCount == 0) menuArmed = true
-                                                    } else if (menuArmed) {
+                                                        if (ne.repeatCount == 0 && ne.downTime >= menuOpenedAt[0]) menuArmed = true
+                                                    } else if (up && menuArmed) {
                                                         menuArmed = false
                                                         entries.getOrNull(menuIndex)?.let { menuTarget = null; it.run() }
                                                     }
@@ -1017,7 +1026,9 @@ class MainActivity : ComponentActivity() {
                                                 }
                                                 else -> false
                                             }
-                                        },
+                                        }
+                                        .focusRequester(menuFocus)
+                                        .focusable(),
                                 ) {
                                     entries.forEachIndexed { i, e ->
                                         if (e.dividerBefore) HorizontalDivider()
@@ -1025,7 +1036,10 @@ class MainActivity : ComponentActivity() {
                                             text = { Text(e.label, color = if (e.danger) MaterialTheme.colorScheme.error else Color.Unspecified) },
                                             leadingIcon = if (e.checked != null) { { if (e.checked) Icon(Icons.Filled.Check, null) else Spacer(Modifier.size(24.dp)) } } else null,
                                             modifier = Modifier.background(if (i == menuIndex) MaterialTheme.colorScheme.primaryContainer else Color.Transparent),
-                                            onClick = { menuTarget = null; e.run() },
+                                            onClick = {
+                                                // 刚弹出的 350ms 内的点击一律忽略：防止长按的尾巴误点中菜单项
+                                                if (android.os.SystemClock.uptimeMillis() - menuOpenedAt[0] >= 350L) { menuTarget = null; e.run() }
+                                            },
                                         )
                                     }
                                 }
