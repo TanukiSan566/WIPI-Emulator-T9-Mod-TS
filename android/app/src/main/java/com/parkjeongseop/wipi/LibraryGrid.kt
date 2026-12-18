@@ -40,6 +40,13 @@ object LibraryKeys {
     /** 按住多久算长按 */
     const val LONG_PRESS_MS = 450L
 
+    /**
+     * 长按确认键弹出菜单后，这次按键剩下的事件（重复按下/松手）必须吞掉：
+     * 弹菜单会让列表的按键监听被撤掉，这些事件会落到 Compose 的默认焦点（顶栏“批量导入”）上并触发点击。
+     * 按键事件的 downTime 在同一次按压里不变，所以按它识别，不用清标志。
+     */
+    @Volatile var swallowDownTime = -1L
+
     fun isCenter(code: Int) = code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER
 }
 
@@ -131,6 +138,7 @@ fun GameGrid(
     val centerKey = remember { booleanArrayOf(false, false) } // 确认键：[按下中, 已触发长按]
     val centerTimer = remember { Handler(Looper.getMainLooper()) }
     val centerTask = remember { arrayOfNulls<Runnable>(1) }
+    val centerDown = remember { longArrayOf(-1L) } // 当前这次确认键按压的 downTime
     val overlayOpen = mainMenu || jumpDialog
 
     DisposableEffect(keysEnabled, sorted, overlayOpen) {
@@ -165,9 +173,11 @@ fun GameGrid(
                     // 有的机器的确认键按住时不发“重复按下”事件，所以不能只靠 repeatCount：
                     // 按下时起一个计时器，到点就自动弹出菜单（不用等松手）；松手时再按按住的时长兜底判断一次
                     val game = sorted[current]
+                    if (down) centerDown[0] = e.downTime
                     fun fire() {
                         if (centerKey[0] && !centerKey[1]) {
                             centerKey[1] = true
+                            LibraryKeys.swallowDownTime = centerDown[0]
                             openMenu(game) // 长按 = 游戏菜单
                         }
                     }
@@ -182,7 +192,7 @@ fun GameGrid(
                     } else {
                         centerTask[0]?.let { centerTimer.removeCallbacks(it) }
                         if (centerKey[0] && !centerKey[1]) {
-                            if (e.eventTime - e.downTime >= LibraryKeys.LONG_PRESS_MS) openMenu(game) // 长按 = 游戏菜单
+                            if (e.eventTime - e.downTime >= LibraryKeys.LONG_PRESS_MS) { LibraryKeys.swallowDownTime = e.downTime; openMenu(game) } // 长按 = 游戏菜单
                             else play(game) // 轻按 = 启动游戏
                         }
                         centerKey[0] = false; centerKey[1] = false

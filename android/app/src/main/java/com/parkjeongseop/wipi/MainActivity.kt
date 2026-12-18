@@ -80,6 +80,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -525,6 +526,8 @@ class MainActivity : ComponentActivity() {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) capture(event.keyCode)
             return true
         }
+        // 长按确认键开出菜单的那次按压：剩下的重复按下/松手不能再传给界面（否则会点到顶栏按钮）
+        if (!emulatorActive && LibraryKeys.isCenter(event.keyCode) && event.downTime == LibraryKeys.swallowDownTime) return true
         if (!emulatorActive && LibraryKeys.listener?.invoke(event) == true) return true
         if (emulatorActive && !EmulatorHooks.paused && !EmulatorHooks.overlay) {
             // 已映射的按键（含返回键、中间键、右键）直接交给游戏；返回键没映射时才走系统返回
@@ -661,7 +664,8 @@ class MainActivity : ComponentActivity() {
                     onError(it)
                     return@LaunchedEffect
                 }
-                delay(16)
+                // delay(16)은 DefaultExecutor 스레드로 넘어가 프레임과 어긋난다 — 다음 vsync에 맞춘다
+                withFrameNanos { }
             }
         }
 

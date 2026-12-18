@@ -140,6 +140,7 @@ fn emulator_thread(
     const MIN_HOLD: Duration = Duration::from_millis(80);
     // 按键日志：每个键交给游戏时记一行；松开后 400ms 内画面有没有刷新也记一行，用来判断“游戏收到了但没反应”
     let mut watch: Option<(&'static str, Instant, bool)> = None;
+    let mut watch_frames: u64 = 0; // watch 开始时已绘制的帧数：用来看松手后游戏有没有画新画面
     let mut cheats = Cheats::default();
     let mut load_window = Instant::now();
     let mut busy = Duration::ZERO;
@@ -199,6 +200,7 @@ fn emulator_thread(
                                 emulator.handle_event(Event::Keyup(key));
                                 tracing::info!("KEYLOG up {} -> game (held {}ms)", key_name(key), held.as_millis());
                                 watch = Some((key_name(key), Instant::now(), false));
+                                watch_frames = platform.screen_capture().frame_count();
                             } else if !pending_up.contains(&key) {
                                 tracing::info!("KEYLOG up {} deferred (held only {}ms)", key_name(key), held.as_millis());
                                 pending_up.push(key); // 够时间了再松开
@@ -219,6 +221,7 @@ fn emulator_thread(
                     emulator.handle_event(Event::Keyup(*key));
                     tracing::info!("KEYLOG up {} -> game (deferred release, held {}ms)", key_name(*key), held.as_millis());
                     watch = Some((key_name(*key), Instant::now(), false));
+                    watch_frames = platform.screen_capture().frame_count();
                     false
                 } else {
                     true
@@ -246,8 +249,12 @@ fn emulator_thread(
                 if redrawn {
                     tracing::info!("KEYLOG {} -> screen redrawn {}ms after release", name, at.elapsed().as_millis());
                     watch = None;
+                } else if platform.screen_capture().frame_count() > watch_frames {
+                    // 游戏没发重绘请求，但自己画了新画面（定时器动画/直接 flush）——不算“没反应”
+                    tracing::info!("KEYLOG {} -> game repainted by itself {}ms after release (no redraw request)", name, at.elapsed().as_millis());
+                    watch = None;
                 } else if at.elapsed() > Duration::from_millis(400) {
-                    tracing::info!("KEYLOG {} -> NO screen redraw within 400ms (game ignored it, or redrew without a request)", name);
+                    tracing::info!("KEYLOG {} -> NO screen change within 400ms (no redraw request and no new frame)", name);
                     watch = None;
                 }
             }
