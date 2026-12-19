@@ -1,0 +1,27 @@
+diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
+index c86819a7..0b4123a4 100644
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -778,6 +778,7 @@ where
+             Some((text, alt, new_size, x_scale, pitch)) => (alt, text.as_str(), *new_size, *x_scale, *pitch),
+             None => (font, string, size, 1.0, 0),
+         };
++        let was_replaced = replaced.is_some();
+         let text_alignment = if pitch > 0 { TextAlignment::Left } else { text_alignment };
+ 
+         let px_scale = font.0.pt_to_px_scale(size).unwrap();
+@@ -801,6 +802,14 @@ where
+                 TextAlignment::Center => x - (total_width / 2.0) as i32,
+                 TextAlignment::Right => x - total_width as i32,
+             };
++            // a translation wider than its original must not slide out of the game's clip box: keep it inside, and when it is
++            // wider than the box show its beginning rather than its tail
++            let x = if was_replaced && clip.width > 0 {
++                let (left, right) = (clip.x, clip.x + clip.width as i32);
++                if total_width as i32 >= right - left { left } else { x.clamp(left, right - total_width.ceil() as i32) }
++            } else {
++                x
++            };
+ 
+             let mut position = 0.0;
+             for c in string.chars() {

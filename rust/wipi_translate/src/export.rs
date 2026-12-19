@@ -238,6 +238,9 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
             (Some(p), Some(_)) => same_prefix(p, t).map_or(t, |n| &t[n..]),
             _ => t,
         };
+        // 中文里夹着的韩文助词（`信息使用费가`）去掉
+        let tidy = crate::tidy::tidy_mixed(t);
+        let t: &str = &tidy;
         let value = if hide { "" } else { t };
         // 原文前面可能多出 1 个“长度字节”（见 strip_len_prefix）：游戏画的是不带它的，所以两种写法都存
         let mut wrote = false;
@@ -255,6 +258,8 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
     for (key, value) in text.lines().filter_map(parse_glossary) {
         let t = unescape(&value.replace("＼n", "\\n").replace("\\ n", "\\n"));
         let t = t.trim_end_matches('\r');
+        let tidy = crate::tidy::tidy_mixed(t);
+        let t: &str = &tidy;
         let value = if is_hide_marker(t) { "" } else { t };
         if value.is_empty() && !is_hide_marker(t) {
             continue;

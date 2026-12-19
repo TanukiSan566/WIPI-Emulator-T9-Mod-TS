@@ -21,6 +21,7 @@ pub mod record;
 pub mod run;
 pub mod scan;
 pub mod service;
+pub mod tidy;
 
 use std::{
     path::Path,
