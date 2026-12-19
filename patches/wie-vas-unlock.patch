@@ -58,7 +58,7 @@ diff --git a/wie-backend/src/system/virtual_net.rs b/wie-backend/src/system/virt
 new file mode 100644
 --- /dev/null
 +++ b/wie-backend/src/system/virtual_net.rs
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,222 @@
 +use alloc::{
 +    collections::VecDeque,
 +    string::{String, ToString},
@@ -107,9 +107,10 @@ new file mode 100644
 +    pub fn new() -> Self {
 +        let default_rules = vec![
 +            (b"CASH|".to_vec(), b"\x00\x04SASH".to_vec()),
-+            (b"CKN_C|".to_vec(), b"\x00\x02OK".to_vec()),
-+            (b"IR2\t".to_vec(), b"IROK\x00\x00".to_vec()),
-+            (b"IR2 ".to_vec(), b"IROK\x00\x00".to_vec()),
++            (b"CKN_C|".to_vec(), b"\x00\x18SKN_C|30000|30000|30000|".to_vec()),
++            (b"CKN_U|".to_vec(), b"\x00\x05SKN_U".to_vec()),
++            (b"IR2\t".to_vec(), b"\x00\x04IROK".to_vec()),
++            (b"IR2 ".to_vec(), b"\x00\x04IROK".to_vec()),
 +        ];
 +        Self {
 +            enabled: AtomicBool::new(true),
