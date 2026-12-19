@@ -361,6 +361,17 @@ impl Pieces {
             let one = *starts.next()?;
             (n >= MIN_FREE && starts.next().is_none()).then_some(one)
         });
+        // ③ 同一段话在好几条原文里都有（扫描/内存记录会把同一页记成几个互相重叠的版本，译文各不相同）：
+        //    够长时挑“切出来的译文里韩文最少、其次所在的原文最短（段落比整页准）”的那一条，总比整行显示韩文强
+        let hit = hit.or_else(|| {
+            if n < MIN_FREE * 3 {
+                return None;
+            }
+            cands
+                .iter()
+                .min_by_key(|&&(si, p)| (self.slice(si, p, n).chars().filter(|c| ('가'..='힣').contains(c)).count(), self.segs[si].src.len()))
+                .copied()
+        });
         if let Some((si, p)) = hit {
             Self::remember(&mut st, si, p + n);
             return Some(self.slice(si, p, n));
@@ -561,5 +572,16 @@ mod tests {
         assert!(p.is_proper_prefix("안녕"));
         assert!(!p.is_proper_prefix("안녕하세요 용사님"));
         assert!(!p.is_proper_prefix("창고"));
+    }
+
+    #[test]
+    fn duplicated_page_versions_still_resolve_a_long_row() {
+        let e = |o: &str, t: &str| (o.to_string(), t.to_string());
+        let p = Pieces::new(&[
+            e("좌측상단에는 현재 전투중인 데몬의 체력과 레벨, 이름, 속성이 표시된다.", "左上角显示当前战斗中恶魔的体力、等级、名字、属性。"),
+            e("게임화면설명 좌측상단에는 현재 전투중인 데몬의 체력과 레벨, 이름, 속성이 표시된다. 좌측하단에는 버프", "游戏画面说明 左上角显示当前战斗中恶魔的 体력과 等级, 名字, 属性이 표시된다. 左下角是增益"),
+        ]);
+        let r = p.resolve("좌측상단에는 현재 전투중인 데몬의 체력과 레벨, 이름, 속성이 표시된다.").unwrap();
+        assert!(!r.chars().any(|c| ('가'..='힣').contains(&c)), "{r}");
     }
 }
