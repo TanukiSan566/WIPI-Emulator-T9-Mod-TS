@@ -566,6 +566,24 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeExportDebug<
     to_jstring(&mut env, &msg)
 }
 
+/// 「导出翻译」：与「导出原文」同编号的 `0.0001=译文` 文件（没译文的行留空，可直接用「导入翻译」导回）。
+/// 返回 "ok:<有译文的行数>/<编号行总数>" | "error:..."
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeExportTranslations<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    data_dir: JString,
+    target: JString,
+    out_path: JString,
+) -> JString<'a> {
+    let (d, t, o) = (jstr(&mut env, &data_dir), jstr(&mut env, &target), jstr(&mut env, &out_path));
+    let msg = match wipi_translate::export::export_translations(std::path::Path::new(&d), &t, std::path::Path::new(&o)) {
+        Ok((done, total)) => format!("ok:{done}/{total}"),
+        Err(e) => format!("error:{e}"),
+    };
+    to_jstring(&mut env, &msg)
+}
+
 /// 외부에서 번역한 `translated.<언어>.txt`(원문과 줄 번호 동일)를 가져온다. 반환 "ok:<바뀐 줄>" | "error:..."
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateImport<'a>(

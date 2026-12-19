@@ -259,6 +259,8 @@ fn emulator_thread(
     let mut cheats = Cheats::default();
     let mut load_window = Instant::now();
     let mut busy = Duration::ZERO;
+    // 玩游戏时每隔几秒扫一遍游戏内存里的韩文（补全「导出原文」，见 wipi_translate::memscan）
+    let mut last_text_scan = Instant::now();
 
     while !stop.load(Ordering::SeqCst) {
         // 치트 작업은 일시정지 중에도 처리한다 (치트 화면은 일시정지 메뉴에서 연다).
@@ -377,6 +379,11 @@ fn emulator_thread(
             emulator.tick()
         }));
 
+        if matches!(step, Ok(Ok(()))) && last_text_scan.elapsed() >= TEXT_SCAN_EVERY {
+            scan_text(emulator.as_mut());
+            last_text_scan = Instant::now();
+        }
+
         let tick_time = tick_start.elapsed();
         if tick_time < IDLE_TICK {
             std::thread::sleep(IDLE_SLEEP);
@@ -415,6 +422,33 @@ fn emulator_thread(
                 break;
             }
         }
+    }
+    // 正常结束（不是崩溃）时最后再扫一遍：把这局最后载入的文案也收进来
+    if stop.load(Ordering::SeqCst) {
+        scan_text(emulator.as_mut());
+    }
+}
+
+/// 扫描游戏内存里韩文的间隔
+const TEXT_SCAN_EVERY: Duration = Duration::from_secs(8);
+
+/// 把游戏内存里的韩文收进 `translate/scan.txt`（没在记录原文时什么都不做）。出任何问题都不影响游戏。
+fn scan_text(emulator: &mut dyn Emulator) {
+    if !wipi_translate::memscan::active() {
+        return;
+    }
+    let started = Instant::now();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if emulator.java_heap().is_some() {
+            emulator.java_heap().map_or(0, wipi_translate::memscan::scan_java)
+        } else {
+            emulator.memory().map_or(0, wipi_translate::memscan::scan_guest)
+        }
+    }));
+    match result {
+        Ok(0) => {}
+        Ok(added) => tracing::info!("memscan: +{added} strings ({}ms)", started.elapsed().as_millis()),
+        Err(payload) => tracing::warn!("memscan panicked: {}", panic_message(payload.as_ref())),
     }
 }
 

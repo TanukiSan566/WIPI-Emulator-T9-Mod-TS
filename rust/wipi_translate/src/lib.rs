@@ -14,10 +14,12 @@ pub mod export;
 pub mod hook;
 pub mod lang;
 pub mod lines;
+pub mod memscan;
 pub mod offline;
 pub mod pieces;
 pub mod record;
 pub mod run;
+pub mod scan;
 pub mod service;
 
 use std::{
@@ -79,6 +81,10 @@ pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
         }
     }
     let rec = cfg.record_source.then(|| Recorder::open(data_dir));
+    // 记录原文时也扫游戏内存里的韩文（见 memscan），让「导出原文」不只限于画出来过的
+    if cfg.record_source {
+        memscan::begin(data_dir);
+    }
     let hook = Arc::new(TranslateHook::new(svc.clone(), rec, font));
     set_text_hook(Some(hook.clone()));
     *ACTIVE.lock().unwrap() = Some((svc, hook));
@@ -88,6 +94,7 @@ pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
 /// 게임 종료 때 부른다: 훅을 떼고 보류 중인 원문을 저장한다.
 pub fn stop() {
     set_text_hook(None);
+    memscan::end();
     if let Some((svc, hook)) = ACTIVE.lock().unwrap().take() {
         *LAST_DIAG.lock().unwrap() = hook.diag_report();
         svc.shutdown();

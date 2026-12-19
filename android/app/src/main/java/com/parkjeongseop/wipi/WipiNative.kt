@@ -124,6 +124,9 @@ object WipiNative {
     /** 「导出翻译（排错）」：译文库 + 可疑条目 + 最近一局的翻译诊断 → outPath。"ok:条数" | "error:..." */
     external fun nativeExportDebug(dataDir: String, target: String, outPath: String): String
 
+    /** 「导出翻译」：与导出原文同编号的 `0.0001=译文` 文件。"ok:有译文行数/编号总数" | "error:..." */
+    external fun nativeExportTranslations(dataDir: String, target: String, outPath: String): String
+
     /** translated.<언어>.txt → 번역 저장소. "ok:바뀐 줄" | "error:..." */
     external fun nativeTranslateImport(dataDir: String, target: String): String
 

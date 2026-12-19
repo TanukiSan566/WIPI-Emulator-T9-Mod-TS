@@ -5,7 +5,6 @@
 use std::{
     collections::HashSet,
     fs,
-    io::{Cursor, Read},
     path::{Path, PathBuf},
 };
 
@@ -21,124 +20,11 @@ fn index_path(data_dir: &Path) -> PathBuf {
     cache_dir(data_dir).join("export_index.txt")
 }
 
-fn is_hangul(c: char) -> bool {
-    ('가'..='힣').contains(&c)
-}
+use crate::scan::{self, is_hangul, looks_like_text};
 
-/// 扫描任意二进制里的 CP949(EUC-KR) 字符串。只认常用 2350 字为主的片段，避免把随机字节当韩文。
-fn scan_euckr(data: &[u8], out: &mut Vec<String>) {
-    let mut start = 0;
-    let mut i = 0;
-    let (mut common, mut rare) = (0usize, 0usize);
-    let flush = |from: usize, to: usize, common: usize, rare: usize, out: &mut Vec<String>| {
-        if common >= 2 && rare * 10 <= common {
-            let (text, _, bad) = EUC_KR.decode(&data[from..to]);
-            let text = text.trim();
-            if !bad && !text.is_empty() && !text.contains('|') {
-                out.push(text.to_string());
-            }
-        }
-    };
-    while i < data.len() {
-        let b = data[i];
-        if (0x20..0x7f).contains(&b) || b == b'\n' || b == b'\r' {
-            i += 1;
-            continue;
-        }
-        if (0x81..=0xfe).contains(&b) && i + 1 < data.len() {
-            let t = data[i + 1];
-            let (ch, _, bad) = EUC_KR.decode(&data[i..i + 2]);
-            if !bad && ch.chars().count() == 1 {
-                let c = ch.chars().next().unwrap();
-                if (0xb0..=0xc8).contains(&b) && t >= 0xa1 {
-                    common += 1;
-                } else if is_hangul(c) || !((0xa1..=0xac).contains(&b) && t >= 0xa1) {
-                    rare += 1;
-                }
-                i += 2;
-                continue;
-            }
-        }
-        flush(start, i, common, rare, out);
-        (common, rare) = (0, 0);
-        i += 1;
-        start = i;
-    }
-    flush(start, data.len(), common, rare, out);
-}
-
-/// Java class 文件：从常量池取带韩文的 UTF-8 字符串。不是合法 class 时返回 false。
-fn scan_class(data: &[u8], out: &mut Vec<String>) -> bool {
-    let u16at = |p: usize| data.get(p..p + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
-    if !data.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
-        return false;
-    }
-    let Some(count) = u16at(8) else { return false };
-    let mut p = 10;
-    let mut i = 1;
-    while i < count {
-        let Some(&tag) = data.get(p) else { return false };
-        p += 1;
-        match tag {
-            1 => {
-                let Some(len) = u16at(p) else { return false };
-                let Some(bytes) = data.get(p + 2..p + 2 + len) else { return false };
-                match std::str::from_utf8(bytes) {
-                    Ok(s) if s.chars().any(is_hangul) => out.push(s.to_string()),
-                    Ok(_) => {}
-                    Err(_) => scan_euckr(bytes, out),
-                }
-                p += 2 + len;
-            }
-            7 | 8 | 16 | 19 | 20 => p += 2,
-            15 => p += 3,
-            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => p += 4,
-            5 | 6 => {
-                p += 8;
-                i += 1;
-            }
-            _ => return false,
-        }
-        i += 1;
-    }
-    true
-}
-
-fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
-    if data.starts_with(b"PK\x03\x04") && depth < 3 {
-        if let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(data)) {
-            for i in 0..zip.len() {
-                let Ok(file) = zip.by_index(i) else { continue };
-                let mut buf = Vec::new();
-                if file.take(16 << 20).read_to_end(&mut buf).is_ok() {
-                    scan_entry(&buf, depth + 1, out);
-                }
-            }
-            return;
-        }
-    }
-    if !scan_class(data, out) {
-        scan_euckr(data, out);
-    }
-}
-
-/// 游戏包里能直接读到的韩文（压缩/加密过的自定义资源读不到）
+/// 游戏包里能直接读到的韩文（含压缩流里的；自定义加密的资源读不到，靠运行时内存扫描补）
 pub fn game_strings(game: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    scan_entry(game, 0, &mut out);
-    let mut seen = HashSet::new();
-    out.retain(|s| seen.insert(s.clone()));
-    out
-}
-
-/// 扫描出来的文字里夹着不少二进制误识别的乱码（图片、数据表）。这里把明显不是人话的挡掉，省得白白去翻译
-fn looks_like_text(s: &str) -> bool {
-    if s.chars().any(|c| matches!(c, '`' | '\\' | '$' | '|' | '{' | '}' | '@' | '^')) && !s.contains('/') {
-        return false;
-    }
-    let cs: Vec<char> = s.chars().collect();
-    // 韩文 - 单个英文字母/符号 - 韩文，夹在中间的，基本是乱码（“혜륜A릭”）；真句子里英文前后会有空格或数字
-    !cs.windows(3).any(|w| is_hangul(w[0]) && (w[1].is_ascii_alphabetic() || matches!(w[1], '?' | '_' | '*' | '+' | '=')) && is_hangul(w[2]))
+    scan::game_strings(game)
 }
 
 /// `export_index.txt` 里已列出的全部原文（先 `export_numbered` 才有），只留像人话的韩文句子。整篇翻译用。
@@ -148,13 +34,69 @@ pub fn indexed_sentences(data_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 一次导出里各来源新增了多少条（写日志用）
+#[derive(Default, Debug, Clone, Copy)]
+pub struct ExportStats {
+    pub total: usize,
+    pub recorded: usize,
+    pub game: usize,
+    pub memory: usize,
+}
+
+/// 游戏逐字画字时记下的单个音节（`대` `기` `화`…）不是文案：游戏包/内存里没有同样的独立字符串时不导出
+fn is_glyph_noise(s: &str) -> bool {
+    let mut cs = s.chars();
+    matches!((cs.next(), cs.next()), (Some(c), None) if is_hangul(c))
+}
+
 /// 写出 `0.NNNN=原文` 文件。返回总条数。
 pub fn export_numbered(data_dir: &Path, game: &[u8], out_path: &Path) -> Result<usize> {
+    export_numbered_stats(data_dir, game, out_path).map(|s| s.total)
+}
+
+/// 同 [`export_numbered`]，另外返回各来源的新增数。原文来源：
+/// ① 玩游戏时画出来的字（`source.txt`）② 游戏包里扫描到的 ③ 玩游戏时从内存里扫描到的（`scan.txt`，见 `memscan`）。
+pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> Result<ExportStats> {
     let mut index: Vec<String> = fs::read_to_string(index_path(data_dir)).map(|t| t.lines().map(unescape).collect()).unwrap_or_default();
     let mut seen: HashSet<String> = index.iter().cloned().collect();
-    for s in record::read_source(data_dir).into_iter().chain(game_strings(game)) {
-        if s.chars().any(is_hangul) && seen.insert(s.clone()) {
-            index.push(s);
+    let recorded = record::read_source(data_dir);
+    // 游戏包/内存里的字符串前面常带 1 字节长度；游戏画出来的不带它，所以新条目存不带的（orig 用来认旧编号里带前缀的老条目）
+    let strip = |list: Vec<String>| -> Vec<(String, String)> {
+        list.into_iter().map(|s| { let n = strip_len_prefix(&s).unwrap_or(&s).to_string(); (s, n) }).collect()
+    };
+    let from_game = strip(game_strings(game));
+    let from_memory = strip(crate::memscan::read_scan(data_dir));
+
+    let scanned: HashSet<&str> = from_game.iter().chain(from_memory.iter()).map(|(_, n)| n.as_str()).collect();
+    // 内存里常有“还没打完的半句话”（逐字打出的对白缓冲区）：是别的更长原文的开头时不要
+    let mut all: Vec<&str> = recorded.iter().map(String::as_str).chain(from_game.iter().chain(from_memory.iter()).map(|(_, n)| n.as_str())).filter(|s| s.chars().any(is_hangul)).collect();
+    all.sort_unstable();
+    all.dedup();
+    let is_proper_prefix = |s: &str| {
+        let pos = all.partition_point(|x| *x <= s);
+        all.get(pos).is_some_and(|next| next.starts_with(s))
+    };
+
+    let mut stats = ExportStats::default();
+    for s in &recorded {
+        if s.chars().any(is_hangul) && !(is_glyph_noise(s) && !scanned.contains(s.as_str())) && seen.insert(s.clone()) {
+            index.push(s.clone());
+            stats.recorded += 1;
+        }
+    }
+    for (list, is_memory) in [(&from_game, false), (&from_memory, true)] {
+        for (orig, key) in list {
+            if !key.chars().any(is_hangul) || seen.contains(orig) || (is_memory && is_proper_prefix(key)) {
+                continue;
+            }
+            if seen.insert(key.clone()) {
+                index.push(key.clone());
+                if is_memory {
+                    stats.memory += 1;
+                } else {
+                    stats.game += 1;
+                }
+            }
         }
     }
     if index.is_empty() {
@@ -165,7 +107,52 @@ pub fn export_numbered(data_dir: &Path, game: &[u8], out_path: &Path) -> Result<
     fs::write(index_path(data_dir), lines.join("\n") + "\n")?;
     let numbered: String = lines.iter().enumerate().map(|(i, s)| format!("0.{:04}={s}\n", i + 1)).collect();
     fs::write(out_path, numbered)?;
-    Ok(index.len())
+    stats.total = index.len();
+    tracing::info!("export: {} lines (new: recorded {}, game files {}, memory {})", stats.total, stats.recorded, stats.game, stats.memory);
+    Ok(stats)
+}
+
+/// 写出和导出原文同编号的译文文件：`0.0001=译文`（没有译文的行留空），可以直接用「导入翻译」导回，
+/// 也可以交给别人/AI 接着翻。译文库里不在编号里的词条（折行片段、拼出来的提示、手写的补充）写成 `@原文=译文`。
+/// 返回 (有译文的编号行数, 编号行总数)。
+pub fn export_translations(data_dir: &Path, target: &str, out_path: &Path) -> Result<(usize, usize)> {
+    let index: Vec<String> = fs::read_to_string(index_path(data_dir)).map(|t| t.lines().map(unescape).collect()).unwrap_or_default();
+    let cache = Cache::open(data_dir, target);
+    let mut entries = cache.entries();
+    entries.sort();
+    let mut s = String::new();
+    s.push_str(&format!("# 译文（{target}）。0.NNNN=译文 与「导出原文」的编号一一对应，留空 = 还没翻译；@原文=译文 是补充词条；<空> = 这句不显示。\n"));
+    s.push_str("# 可直接用「导入翻译」导回；只翻一部分、改顺序都可以，不要改编号和 = 左边的内容。\n");
+    let mut listed: HashSet<&str> = HashSet::new();
+    let mut done = 0;
+    for (i, original) in index.iter().enumerate() {
+        listed.insert(original.as_str());
+        let found = cache.get(original).or_else(|| strip_len_prefix(original).and_then(|r| cache.get(r)));
+        let value = match found {
+            Some(t) if t.is_empty() => "<空>".to_string(),
+            Some(t) if t != *original => {
+                done += 1;
+                escape(&t)
+            }
+            _ => String::new(),
+        };
+        s.push_str(&format!("0.{:04}={value}\n", i + 1));
+    }
+    for (o, t) in &entries {
+        if listed.contains(o.as_str()) || strip_len_prefix(o).is_some_and(|r| listed.contains(r)) {
+            continue;
+        }
+        if !o.chars().any(is_hangul) || (!t.is_empty() && t == o) {
+            continue;
+        }
+        let value = if t.is_empty() { "<空>".to_string() } else { escape(t) };
+        s.push_str(&format!("@{}={value}\n", escape(o).replace('=', "\\=")));
+    }
+    if let Some(dir) = out_path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    fs::write(out_path, s)?;
+    Ok((done, index.len()))
 }
 
 /// 解析一行 `0.0001=译文`。机器翻译常把符号换成全角或插入空格，这些都认。
@@ -288,6 +275,7 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
 mod tests {
     use super::*;
     use crate::record::Recorder;
+    use std::io::Cursor;
 
     fn zip_with(name: &str, data: &[u8]) -> Vec<u8> {
         use std::io::Write;
@@ -383,7 +371,7 @@ mod tests {
 
     #[test]
     fn scan_noise_is_filtered_before_full_translation() {
-        for good in ["게임 시작", "HP 소량 회복", "활력 드링크(소)", "3D로 펼쳐지는", "조작법/^좌우이동 : 4,6 키/b기본콤보"] {
+        for good in ["게임 시작", "HP 소량 회복", "활력 드링크(소)", "3D로 펼쳐지는", "조작법/^좌우이동 : 4,6 키/b기본콤보", "차감: 5 KOIN|(100원 = 1 KOIN)"] {
             assert!(looks_like_text(good), "{good}");
         }
         for bad in ["혜륜A릭", "딕뇌$", "`굿o굿?", "빛뇜?릭"] {
@@ -419,5 +407,82 @@ mod tests {
         assert_eq!(cache.get("종료\n확인").as_deref(), Some("结束\n确认"));
         assert_eq!(cache.get("게임 시작").as_deref(), Some("开始游戏"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_merges_memory_scan_and_drops_noise() {
+        let dir = std::env::temp_dir().join(format!("wipi_mem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let r = Recorder::open(&dir);
+            // 逐字画字留下的单个音节：不是文案
+            for t in ["대", "기", "예", "게임 시작"] {
+                r.record(t);
+            }
+        }
+        let body = "당신.. 꿈에 대해 궁금하지 않나요";
+        let prefix = char::from((EUC_KR.encode(body).0.len() + 1) as u8);
+        fs::create_dir_all(cache_dir(&dir)).unwrap();
+        // 内存里扫到：带长度字节的整句、没打完的半句、已有的、真正的新句子
+        fs::write(
+            crate::memscan::scan_path(&dir),
+            format!("{prefix}{body}\n당신.. 꿈에 대\n게임 시작\n도움말 페이지 3 입니다|다음 줄\n예\n"),
+        )
+        .unwrap();
+        // 游戏包里有独立的“예”：这个单字是真文案
+        let mut bin = vec![0u8, 2];
+        bin.extend(EUC_KR.encode("예").0.iter());
+        bin.push(0);
+        let game = zip_with("inner.jar", &zip_with("data.bin", &bin));
+        let out = dir.join("out.txt");
+        let stats = export_numbered_stats(&dir, &game, &out).unwrap();
+        let index: Vec<String> = fs::read_to_string(index_path(&dir)).unwrap().lines().map(unescape).collect();
+        assert_eq!(index, vec!["예".to_string(), "게임 시작".to_string(), body.to_string(), "도움말 페이지 3 입니다|다음 줄".to_string()]);
+        assert_eq!((stats.total, stats.recorded, stats.game, stats.memory), (4, 2, 0, 2));
+        // 再导一次：编号不变，也没有新增
+        assert_eq!(export_numbered_stats(&dir, &game, &out).unwrap().total, 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translations_export_round_trips_through_import() {
+        let dir = std::env::temp_dir().join(format!("wipi_tx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let r = Recorder::open(&dir);
+            r.record("종료\n확인");
+            r.record("게임 시작");
+            r.record("아직 안 번역");
+        }
+        let game = zip_with("inner.jar", &zip_with("data.bin", &[0u8, 1, 2]));
+        let out = dir.join("out.txt");
+        export_numbered(&dir, &game, &out).unwrap();
+        {
+            let cache = Cache::open(&dir, "zh-CN");
+            cache.put("종료\n확인", "结束\n确认");
+            cache.put("게임 시작", "开始游戏");
+            cache.put("건", "姜"); // 不在编号里的补充词条
+            cache.put("(100원 = 1 KOIN)||KOIN이 부족합니다.", "(100元 = 1 KOIN)||KOIN不足。");
+            cache.put("요.", ""); // 不显示
+        }
+        let tx = dir.join("tx.txt");
+        assert_eq!(export_translations(&dir, "zh-CN", &tx).unwrap(), (2, 3));
+        let text = fs::read_to_string(&tx).unwrap();
+        assert!(text.contains("0.0001=结束\\n确认\n0.0002=开始游戏\n0.0003=\n"), "{text}");
+        assert!(text.contains("@건=姜\n") && text.contains("@요.=<空>\n"));
+        assert!(text.contains("@(100원 \\= 1 KOIN)||KOIN이 부족합니다.=(100元 = 1 KOIN)||KOIN不足。\n"));
+        // 导回另一个空白的游戏数据目录：同样的译文库
+        let other = std::env::temp_dir().join(format!("wipi_tx2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&other);
+        fs::create_dir_all(cache_dir(&other)).unwrap();
+        fs::copy(index_path(&dir), index_path(&other)).unwrap();
+        assert_eq!(import_numbered(&other, "zh-CN", &tx).unwrap().0, 5);
+        let c = Cache::open(&other, "zh-CN");
+        assert_eq!(c.get("종료\n확인").as_deref(), Some("结束\n确认"));
+        assert_eq!(c.get("(100원 = 1 KOIN)||KOIN이 부족합니다.").as_deref(), Some("(100元 = 1 KOIN)||KOIN不足。"));
+        assert_eq!(c.get("요.").as_deref(), Some(""));
+        assert_eq!(c.get("아직 안 번역"), None);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&other);
     }
 }

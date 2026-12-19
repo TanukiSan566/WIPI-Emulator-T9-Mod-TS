@@ -922,7 +922,9 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // 排错用：译文库当前状态 + 可疑条目（`|` 个数不一致、译文带了控制字符）+ 最近一局的翻译诊断 → txt/游戏名.debug.txt
+        // 导出翻译：① txt/游戏名.debug.txt 对照排错文件（译文库 + 可疑条目 + 最近一局的翻译诊断）
+        //          ② txt/游戏名.<语言>.numbered.txt 与「导出原文」同编号的 `0.0001=译文`（自用译文格式，可直接「导入翻译」）
+        // 先刷新一遍编号原文（含这局从内存扫到的新文案），保证 ② 的编号和 .export.txt 一致、没翻的行留空
         fun exportDebug(game: GameEntry) {
             if (!SharedFiles.ensureDirs(this@MainActivity)) {
                 toast(tr("请先授权访问存储，再导出一次", "Grant storage access, then export again"))
@@ -932,20 +934,29 @@ class MainActivity : ComponentActivity() {
             busy = game.name
             scope.launch {
                 val target = settings.translation.target
-                val out = File(SharedFiles.txtDir(), SharedFiles.fileKey(game, games, names) + ".debug.txt")
-                val r = withContext(Dispatchers.IO) {
+                val key = SharedFiles.fileKey(game, games, names)
+                val out = File(SharedFiles.txtDir(), "$key.debug.txt")
+                val numbered = File(SharedFiles.txtDir(), "$key.$target.numbered.txt")
+                val source = File(SharedFiles.txtDir(), "$key.export.txt")
+                val results = withContext(Dispatchers.IO) {
                     try {
                         game.dataDir.mkdirs()
-                        WipiNative.nativeExportDebug(game.dataDir.absolutePath, target, out.absolutePath)
+                        val dir = game.dataDir.absolutePath
+                        val s = WipiNative.nativeExportNumbered(dir, game.gameFile.absolutePath, source.absolutePath)
+                        val n = WipiNative.nativeExportTranslations(dir, target, numbered.absolutePath)
+                        val d = WipiNative.nativeExportDebug(dir, target, out.absolutePath)
+                        Triple(s, n, d)
                     } catch (e: Throwable) {
-                        "error:${e.message}"
+                        Triple("error:${e.message}", "error:${e.message}", "error:${e.message}")
                     }
                 }
                 busy = null
-                AppLog.i("txt: debug export ${out.name} -> $r")
+                AppLog.i("txt: translation export ${numbered.name} -> ${results.second}; debug ${out.name} -> ${results.third}; source ${source.name} -> ${results.first}")
+                val (_, n, d) = results
                 toast(
-                    if (r.startsWith("ok:")) tr("已导出排错文件（译文库 ${r.removePrefix("ok:")} 条）：${out.absolutePath}", "Exported debug file (${r.removePrefix("ok:")} entries): ${out.absolutePath}")
-                    else tr("导出失败：${r.removePrefix("error:")}", "Export failed: ${r.removePrefix("error:")}"),
+                    if (n.startsWith("ok:") && d.startsWith("ok:"))
+                        tr("已导出：\n译文 ${n.removePrefix("ok:")} 行有译文：${numbered.absolutePath}\n对照排错：${out.absolutePath}", "Exported:\nTranslations (${n.removePrefix("ok:")} lines translated): ${numbered.absolutePath}\nDebug: ${out.absolutePath}")
+                    else tr("导出失败：${(if (n.startsWith("error:")) n else d).removePrefix("error:")}", "Export failed: ${(if (n.startsWith("error:")) n else d).removePrefix("error:")}"),
                 )
             }
         }
@@ -1108,7 +1119,7 @@ class MainActivity : ComponentActivity() {
                                         importTextId = game.id
                                         textPicker.launch(arrayOf("text/*", "application/octet-stream"))
                                     })
-                                    add(GameMenuEntry(tr("导出翻译（排错）", "Export translation (debug)")) { exportDebug(game) })
+                                    add(GameMenuEntry(tr("导出翻译（译文 + 对照）", "Export translation (numbered + debug)")) { exportDebug(game) })
                                     add(GameMenuEntry(tr("测试声音", "Test sound")) { testSound() })
                                     add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game) })
                                     add(GameMenuEntry(stringResource(R.string.action_delete), danger = true, dividerBefore = true) { deleteTarget = game })

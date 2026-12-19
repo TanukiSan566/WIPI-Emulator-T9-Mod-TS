@@ -17,4 +17,5 @@ wie_lgt = { workspace = true }
 wie_skt = { workspace = true }
 wie_j2me = { workspace = true }
 wie_util = { workspace = true }
+wipi_translate = { path = "../wipi_translate" }
 wie_core_arm_portable = { workspace = true }
