@@ -124,6 +124,25 @@ fn key_name(key: KeyCode) -> &'static str {
     KEY_NAMES.iter().copied().find(|n| parse_key(n) == Some(key)).unwrap_or("?")
 }
 
+const DEFAULT_VNET_RULES_TEMPLATE: &str = "\
+# WIPI 模拟器 - 虚拟网络/增值服务规则文件 (启动游戏时自动热加载，无需重编 APK)
+# 语法: 请求关键词=hex:十六进制字节  |  ascii:纯文本  |  cstr:末尾自动补0x00的文本
+# 特殊键: DEFAULT=...  (当请求未匹配任何关键词时的默认回包)
+# 排错: 查看导出的 .log，搜索 'vnet: tx' 即可看到游戏实际发出的请求包
+
+# 恶魔猎手 手机话费支付 (已实测: 2字节长度 + SASH -> 支付完成)
+CASH|=hex:000453415348
+
+# 恶魔猎手 KOIN 余额查询 (2字节长度 + SKN_C|99999)
+CKN_C|=hex:000b534b4e5f437c3939393939
+
+# 恶魔猎手 KOIN 扣款购买 (2字节长度 + SKN_U -> 支付完成)
+CKN_U|=hex:0005534b4e5f55
+
+# 恶魔猎手 首次联网认证 (2字节长度 + IROK)
+IR2=hex:000449524f4b
+";
+
 fn parse_vnet_value(val: &str) -> Option<Vec<u8>> {
     let val = val.trim();
     if let Some(hex) = val.strip_prefix("hex:") {
@@ -148,32 +167,45 @@ fn parse_vnet_value(val: &str) -> Option<Vec<u8>> {
 }
 
 fn load_vnet_rules_from_file() {
-    let paths = [
-        "/storage/emulated/0/WIPI Emulator/vnet_rules.txt",
-        "/sdcard/WIPI Emulator/vnet_rules.txt",
-    ];
-    for path in paths {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            let mut rules = Vec::new();
-            for line in content.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if let Some((pat, resp)) = line.split_once('=') {
-                    let pat = pat.trim();
-                    if !pat.is_empty() {
-                        if let Some(bytes) = parse_vnet_value(resp) {
-                            rules.push((pat.as_bytes().to_vec(), bytes));
-                        }
-                    }
+    let primary = "/storage/emulated/0/WIPI Emulator/vnet_rules.txt";
+    let fallback = "/sdcard/WIPI Emulator/vnet_rules.txt";
+
+    let existing = [primary, fallback]
+        .into_iter()
+        .find_map(|p| std::fs::read_to_string(p).ok().map(|content| (p, content)));
+
+    let (path, content) = match existing {
+        Some(pair) => pair,
+        None => {
+            let dir = std::path::Path::new("/storage/emulated/0/WIPI Emulator");
+            if dir.is_dir() {
+                if let Err(e) = std::fs::write(primary, DEFAULT_VNET_RULES_TEMPLATE) {
+                    tracing::warn!("vnet: failed to create {primary}: {e}");
+                } else {
+                    tracing::info!("vnet: created default rules template at {primary}");
                 }
             }
-            tracing::info!("vnet: loaded {} custom rules from {path}", rules.len());
-            wie_backend::VirtualNet::set_global_rules(rules);
-            return;
+            (primary, DEFAULT_VNET_RULES_TEMPLATE.to_string())
+        }
+    };
+
+    let mut rules = Vec::new();
+    for raw_line in content.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((pat, resp)) = line.split_once('=') {
+            let pat = pat.trim();
+            if !pat.is_empty() {
+                if let Some(bytes) = parse_vnet_value(resp) {
+                    rules.push((pat.as_bytes().to_vec(), bytes));
+                }
+            }
         }
     }
+    tracing::info!("vnet: loaded {} rules from {path}", rules.len());
+    wie_backend::VirtualNet::set_global_rules(rules);
 }
 
 fn emulator_thread(

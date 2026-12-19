@@ -58,7 +58,7 @@ diff --git a/wie-backend/src/system/virtual_net.rs b/wie-backend/src/system/virt
 new file mode 100644
 --- /dev/null
 +++ b/wie-backend/src/system/virtual_net.rs
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,221 @@
 +use alloc::{
 +    collections::VecDeque,
 +    string::{String, ToString},
@@ -207,6 +207,8 @@ new file mode 100644
 +            matched
 +        } else if data.starts_with(b"GET ") || data.starts_with(b"POST ") || data.starts_with(b"HEAD ") {
 +            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_vec()
++        } else if let Some(def_resp) = self.match_response("__DEFAULT__", b"") {
++            def_resp
 +        } else {
 +            b"OK\r\n".to_vec()
 +        };
@@ -588,7 +590,7 @@ diff --git a/wie-midp/src/classes/net/wie/virtual_http.rs b/wie-midp/src/classes
 new file mode 100644
 --- /dev/null
 +++ b/wie-midp/src/classes/net/wie/virtual_http.rs
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,378 @@
 +use jvm::{Array, ClassInstanceRef, Jvm, Result, runtime::JavaLangString};
 +use jvm_class_proto::{java_class, java_methods};
 +use rustjava_runtime::classes::java::{
@@ -691,13 +693,12 @@ new file mode 100644
 +    }
 +
 +    #[method(name = "write", public)]
-+    async fn write_array_full(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>, buf: ClassInstanceRef<Array<i8>>) -> Result<i32> {
++    async fn write_array_full(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>, buf: ClassInstanceRef<Array<i8>>) -> Result<()> {
 +        if buf.is_null() {
 +            return Err(jvm.exception("java/lang/NullPointerException", "buf is null").await);
 +        }
 +        let len = jvm.array_length(&buf).await? as i32;
-+        Self::write_array(jvm, context, this, buf, 0, len).await?;
-+        Ok(len)
++        Self::write_array(jvm, context, this, buf, 0, len).await
 +    }
 +
 +    #[method(name = "write", public)]
