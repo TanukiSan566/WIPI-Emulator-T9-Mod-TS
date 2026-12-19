@@ -10,7 +10,7 @@ use wie_backend::canvas::{Font, RunAction, TextHook};
 use crate::{
     codes::{self, Coded},
     diag::Diag,
-    lang,
+    lang, lines,
     pieces::Pieces,
     record::Recorder,
     run::{Cls, RunTracker},
@@ -101,6 +101,10 @@ impl TextHook for TranslateHook {
             _ if !needs => None,
             Cls::Cont { replaced: false } => Some(RunAction::Keep),
             Cls::Start => {
+                // 游戏在 `|` 处自己换行：只替换当前这一行，下一行从它的第一个字起作为新的一句再查（见 lines.rs）
+                if let Some(line) = lines::current_line(tail) {
+                    return self.run_line(sentence, glyph, line);
+                }
                 // 带控制码的句子：只画游戏正在画的这一段对应的译文
                 if let Some((text, basis)) = self.coded.lookup(sentence, glyph) {
                     self.diag.note("CODE", sentence);
@@ -123,6 +127,38 @@ impl TextHook for TranslateHook {
 }
 
 impl TranslateHook {
+    /// `%s` 模板用：按名称查译文
+    fn name_lookup(&self, name: &str) -> Option<String> {
+        self.svc.cache.get(name).filter(|t| !t.is_empty())
+    }
+
+    /// 带 `|` 的整句在某一行的第一个字上：给出这一行（第一个 `|` 之前）的译文。
+    /// `sentence`：从这个字到字符串结尾；`line`：其中属于当前这一行的原文（可能带控制码）。
+    fn run_line(&self, sentence: &str, glyph: &str, line: &str) -> Option<RunAction> {
+        let cfg = &self.svc.cfg;
+        let plain = codes::strip(line);
+        let plain = plain.trim();
+        let found: Option<(String, String)> = if !lang::needs_translation(plain, &cfg.target, cfg.translate_latin) {
+            // 这一行没有外文（数字、空行）：照原样画
+            None
+        } else if let Some(t) = self.svc.cache.get(sentence).and_then(|whole| lines::first_of_translation(sentence, &whole)) {
+            // 整句有译文，而且译文也是同样的行数：取它的第一行
+            self.diag.note("HIT", sentence);
+            Some((t, plain.to_string()))
+        } else if let Some((t, basis)) = self.coded.lookup(sentence, glyph) {
+            self.diag.note("CODE", sentence);
+            Some((lines::first(&t).to_string(), lines::first(&basis).to_string()))
+        } else {
+            // 这一行单独查（带数字的模板、`名称 X 数量`、带控制码的词都在里面）
+            self.translate_text(plain).map(|t| (t, plain.to_string()))
+        };
+        self.run.lock().unwrap().set_replaced(found.is_some());
+        Some(match found {
+            Some((text, basis)) => RunAction::Replace { text, basis },
+            None => RunAction::Keep,
+        })
+    }
+
     /// `名称 X 数量` / `名称 数量`
     fn compound(&self, text: &str) -> Option<String> {
         let cs: Vec<char> = text.trim().chars().collect();
@@ -175,9 +211,14 @@ impl TranslateHook {
                 self.diag.note("CODE", text);
                 return Some(codes::strip(&t));
             }
+            // 去掉控制码后再按模板/折行片段找（`필요레벨 1&0` → `필요레벨 %d`）
+            if let Some(t) = self.pieces.resolve_with(plain.trim(), &|n| self.name_lookup(n)) {
+                self.diag.note("PIECE", text);
+                return Some(codes::strip(&t));
+            }
         }
         // 游戏自己折行后的一行：取整句译文里对应的那一段
-        if let Some(t) = self.pieces.resolve(text) {
+        if let Some(t) = self.pieces.resolve_with(text, &|n| self.name_lookup(n)) {
             self.diag.note("PIECE", text);
             return Some(t);
         }

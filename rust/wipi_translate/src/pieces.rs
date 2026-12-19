@@ -29,6 +29,115 @@ struct Seg {
     trans: Vec<char>,
 }
 
+/// 模板里的一个记号
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Lit(String),
+    /// `%d`：一个整数（可带负号）
+    Num,
+    /// `%s`：一个已有译文的名称（用译文库精确查）
+    Name,
+}
+
+/// `선택 %s X %d` → [Lit, Name, Lit, Num]。`squeeze`：原文一侧去掉空白（对白折行、对齐空格都不影响匹配）
+fn parse_pattern(s: &str, squeeze_lit: bool) -> Vec<Tok> {
+    let mut out = Vec::new();
+    let mut lit = String::new();
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] == '%' && matches!(cs.get(i + 1), Some('d' | 's')) {
+            if !lit.is_empty() {
+                out.push(Tok::Lit(std::mem::take(&mut lit)));
+            }
+            out.push(if cs[i + 1] == 'd' { Tok::Num } else { Tok::Name });
+            i += 2;
+        } else {
+            if !(squeeze_lit && cs[i].is_whitespace()) {
+                lit.push(cs[i]);
+            }
+            i += 1;
+        }
+    }
+    if !lit.is_empty() {
+        out.push(Tok::Lit(lit));
+    }
+    out
+}
+
+fn kinds(toks: &[Tok]) -> Vec<bool> {
+    toks.iter().filter_map(|t| match t {
+        Tok::Lit(_) => None,
+        Tok::Num => Some(true),
+        Tok::Name => Some(false),
+    }).collect()
+}
+
+fn skip_ws(text: &[char], mut pos: usize) -> usize {
+    while pos < text.len() && text[pos].is_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+/// 按记号匹配 `text`（原文里的空白可有可无）。成功时返回每个占位符取到的内容（数字原样、名称已换成译文）
+fn match_pattern(toks: &[Tok], text: &[char], pos: usize, names: &dyn Fn(&str) -> Option<String>, caps: &mut Vec<String>) -> bool {
+    let Some((tok, rest)) = toks.split_first() else {
+        return skip_ws(text, pos) == text.len();
+    };
+    match tok {
+        Tok::Lit(lit) => {
+            let mut p = pos;
+            for c in lit.chars() {
+                p = skip_ws(text, p);
+                if text.get(p) != Some(&c) {
+                    return false;
+                }
+                p += 1;
+            }
+            match_pattern(rest, text, p, names, caps)
+        }
+        Tok::Num => {
+            let mut p = skip_ws(text, pos);
+            let begin = p;
+            if text.get(p) == Some(&'-') {
+                p += 1;
+            }
+            let digits = p;
+            while p < text.len() && text[p].is_ascii_digit() {
+                p += 1;
+            }
+            if p == digits {
+                return false;
+            }
+            caps.push(text[begin..p].iter().collect());
+            if match_pattern(rest, text, p, names, caps) {
+                return true;
+            }
+            caps.pop();
+            false
+        }
+        Tok::Name => {
+            let begin = skip_ws(text, pos);
+            // 名称至少 1 个字；从短到长试，后面的记号对得上、而且这个名称有译文才算
+            for end in begin + 1..=text.len() {
+                let name: String = text[begin..end].iter().collect();
+                let name = name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let Some(t) = names(name).filter(|t| !t.is_empty()) else { continue };
+                caps.push(t);
+                if match_pattern(rest, text, end, names, caps) {
+                    return true;
+                }
+                caps.pop();
+            }
+            false
+        }
+    }
+}
+
 struct Template {
     /// 译文，数字处换成了占位
     parts: Vec<String>,
@@ -48,8 +157,8 @@ pub struct Pieces {
     /// 去掉空白后的原文，排序（用来判断“正在逐字打出的对白”）
     sorted: Vec<String>,
     templates: HashMap<String, Template>,
-    /// `%d` 模板：(原文各段, 译文各段)，原文已去空白
-    printf: Vec<(Vec<String>, Vec<String>)>,
+    /// `%d`（数字）/ `%s`（已有译文的名称）模板：(原文, 译文)
+    printf: Vec<(Vec<Tok>, Vec<Tok>)>,
     /// 菜单单项（整词精确匹配）：去空白的原文 -> 译文
     items: HashMap<String, String>,
     state: Mutex<State>,
@@ -102,7 +211,7 @@ impl Pieces {
     pub fn new(entries: &[(String, String)]) -> Self {
         let mut segs = Vec::new();
         let mut templates = HashMap::new();
-        let mut printf: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        let mut printf: Vec<(Vec<Tok>, Vec<Tok>)> = Vec::new();
         let mut items: HashMap<String, String> = HashMap::new();
         let mut add = |src: &str, trans: &str| {
             if trans.trim().is_empty() || !has_hangul(src) {
@@ -122,9 +231,12 @@ impl Pieces {
             segs.push(Seg { src: sq, trans: trans.chars().collect() });
         };
         for (o, t) in entries {
-            if o.contains("%d") && t.contains("%d") && o.matches("%d").count() == t.matches("%d").count() {
-                let sq: String = o.chars().filter(|c| !c.is_whitespace()).collect();
-                printf.push((sq.split("%d").map(String::from).collect(), t.split("%d").map(String::from).collect()));
+            if o.contains('%') && t.contains('%') {
+                let (po, pt) = (parse_pattern(o, true), parse_pattern(t, false));
+                // 只有占位符的模板（`%d`、`%s %d`）什么都能吞，至少要有一段固定文字
+                if !kinds(&po).is_empty() && kinds(&po) == kinds(&pt) && po.iter().any(|t| matches!(t, Tok::Lit(_))) {
+                    printf.push((po, pt));
+                }
             }
             // 菜单项：游戏把 `사용하기,버리기,0 등록` 一项一项分开画
             let (op, tp): (Vec<&str>, Vec<&str>) = (o.split(',').collect(), t.split(',').collect());
@@ -213,6 +325,11 @@ impl Pieces {
 
     /// 某句译文的一段（含数字模板）。认不出返回 `None`。
     pub fn resolve(&self, text: &str) -> Option<String> {
+        self.resolve_with(text, &|_| None)
+    }
+
+    /// 同 [`Pieces::resolve`]；`names` 给 `%s` 模板用：按名称查译文（译文库精确匹配）
+    pub fn resolve_with(&self, text: &str, names: &dyn Fn(&str) -> Option<String>) -> Option<String> {
         let tc = squeeze(text);
         let n = tc.len();
         if n == 0 {
@@ -244,30 +361,26 @@ impl Pieces {
             return Some(self.slice(si, p, n));
         }
         drop(st);
-        self.with_number(text).or_else(|| self.with_printf(text))
+        self.with_number(text).or_else(|| self.with_printf(text, names))
     }
 
-    /// 带 `%d` 的句子：数字原样填回译文模板
-    fn with_printf(&self, text: &str) -> Option<String> {
-        let sq: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        'outer: for (sp, tp) in &self.printf {
-            let Some(mut rest) = sq.strip_prefix(sp[0].as_str()) else { continue };
-            let mut out = tp[0].clone();
-            for i in 1..sp.len() {
-                let n = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-                if n == 0 {
-                    continue 'outer;
-                }
-                out.push_str(&rest[..n]);
-                match rest[n..].strip_prefix(sp[i].as_str()) {
-                    Some(r) => rest = r,
-                    None => continue 'outer,
-                }
-                out.push_str(&tp[i]);
+    /// 带 `%d` / `%s` 的模板：数字原样填回，名称换成它的译文
+    fn with_printf(&self, text: &str, names: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        let tc: Vec<char> = text.trim().chars().collect();
+        for (src, trans) in &self.printf {
+            let mut caps = Vec::new();
+            if !match_pattern(src, &tc, 0, names, &mut caps) {
+                continue;
             }
-            if rest.is_empty() {
-                return Some(out);
+            let mut it = caps.into_iter();
+            let mut out = String::new();
+            for tok in trans {
+                match tok {
+                    Tok::Lit(l) => out.push_str(l),
+                    Tok::Num | Tok::Name => out.push_str(&it.next()?),
+                }
             }
+            return Some(out);
         }
         None
     }
@@ -381,6 +494,45 @@ mod tests {
         let p = pieces(&[("남은 포인트 3", "剩余点数 3"), ("레벨 업 포인트", "升级点数")]);
         assert_eq!(p.resolve("남은 포인트 15").as_deref(), Some("剩余点数 15"));
         assert_eq!(p.resolve("레벨"), None);
+    }
+
+    #[test]
+    fn templates_with_numbers_and_known_names() {
+        let p = pieces(&[
+            ("공격력 %d%", "攻击力 %d%"),
+            ("힘 %d증가", "力量增加%d"),
+            ("화속성 저항력 %d%증가", "火属性抗性增加%d%"),
+            ("필요레벨 %d", "需要等级 %d"),
+            ("보유: %d KOIN", "持有：%d KOIN"),
+            ("차감: %d KOIN", "扣除：%d KOIN"),
+            ("%s Lv%d 필요", "需要 %s Lv%d"),
+            ("%d KOIN이 차감됩니다. 결제하시겠습니까?(통화료 별도, 자동저장)", "将扣除 %d KOIN。确定支付吗？(另收通话费，自动保存)"),
+        ]);
+        let names = |n: &str| match n {
+            "제로커터" => Some("零式切割".to_string()),
+            "락타샤컷 스타일" => Some("拉克塔莎发型".to_string()),
+            _ => None,
+        };
+        let r = |t: &str| p.resolve_with(t, &names);
+        assert_eq!(r("공격력 180%").as_deref(), Some("攻击力 180%"));
+        assert_eq!(r("힘 3증가").as_deref(), Some("力量增加3"));
+        assert_eq!(r("화속성 저항력 2%증가").as_deref(), Some("火属性抗性增加2%"));
+        assert_eq!(r("필요레벨 10").as_deref(), Some("需要等级 10"));
+        // 负数、对齐用的空格
+        assert_eq!(r("보유: -31073 KOIN").as_deref(), Some("持有：-31073 KOIN"));
+        assert_eq!(r("차감:     5 KOIN").as_deref(), Some("扣除：5 KOIN"));
+        assert_eq!(r("10 KOIN이 차감됩니다. 결제하시겠습니까?(통화료 별도, 자동저장)").as_deref(), Some("将扣除 10 KOIN。确定支付吗？(另收通话费，自动保存)"));
+        // 名称有译文才算；名称里可以有空格
+        assert_eq!(r("제로커터 Lv3 필요").as_deref(), Some("需要 零式切割 Lv3"));
+        assert_eq!(r("모르는스킬 Lv3 필요"), None);
+        // 不相干的句子不会被模板吞掉
+        assert_eq!(r("공격력이 올라간다"), None);
+        // 没给名称查询时，%s 模板不生效，数字模板照常
+        assert_eq!(p.resolve("제로커터 Lv3 필요"), None);
+        assert_eq!(p.resolve("공격력 150%").as_deref(), Some("攻击力 150%"));
+        let q = pieces(&[("%s X %d", "%s X %d")]);
+        let n = |n: &str| (n == "락타샤컷 스타일").then(|| "拉克塔莎发型".to_string());
+        assert_eq!(q.resolve_with("락타샤컷 스타일 X 1", &n).as_deref(), Some("拉克塔莎发型 X 1"));
     }
 
     #[test]

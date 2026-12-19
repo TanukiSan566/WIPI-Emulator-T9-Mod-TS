@@ -12,6 +12,7 @@ pub mod engine;
 pub mod export;
 pub mod hook;
 pub mod lang;
+pub mod lines;
 pub mod offline;
 pub mod pieces;
 pub mod record;
