@@ -126,86 +126,232 @@ fn key_name(key: KeyCode) -> &'static str {
 
 const DEFAULT_VNET_RULES_TEMPLATE: &str = "\
 # WIPI 模拟器 - 虚拟网络/增值服务规则文件 (启动游戏时自动热加载，无需重编 APK)
-# 语法: 请求关键词=hex:十六进制字节  |  ascii:纯文本  |  cstr:末尾自动补0x00的文本
-# 特殊键: DEFAULT=...  (当请求未匹配任何关键词时的默认回包)
+#
+# 语法说明:
+#   [目标过滤]         例如 [222.237.78.175]、[be=6010]、[121.189.62.172] 或 [*] 全局
+#   左侧匹配关键词:    普通子串 | hex:十六进制 | exact:hex:十六进制 | exact:ascii:文本
+#   右侧响应动作:      hex:十六进制 | ascii:文本 | cstr:末尾补0文本 | eof (立即断开-1) | ignore (静默)
+#   特殊键:            DEFAULT=eof  (未命中规则时的默认兜底；推荐 eof 避免卡死40秒和空包闪退)
+#
+# 单游戏专用规则:
+#   把文件放到 /storage/emulated/0/WIPI Emulator/vnet/<游戏文件名>_Patch.txt
+#   或在文件头写 # game=游戏名，启动该游戏时自动叠加并覆盖同名规则！
+#
 # 排错: 查看导出的 .log，搜索 'vnet: tx' 即可看到游戏实际发出的请求包
 
-# 恶魔猎手 手机话费支付 (已实测: 2字节长度 + SASH -> 支付完成)
+# 恶魔猎手 计费服 (222.237.78.175:10020)
+[222.237.78.175]
 CASH|=hex:000453415348
-
-# 恶魔猎手 KOIN 余额查询 (2字节长度 + SKN_C|30000|30000|30000|，注意int16上限32767)
 CKN_C|=hex:0018534b4e5f437c33303030307c33303030307c33303030307c
-
-# 恶魔猎手 KOIN 扣款购买 (2字节长度 + SKN_U -> 支付完成)
 CKN_U|=hex:0005534b4e5f55
-
-# 恶魔猎手 首次联网认证 (2字节长度 + IROK)
 IR2=hex:000449524f4b
+
+[*]
+DEFAULT=eof
 ";
 
-fn parse_vnet_value(val: &str) -> Option<Vec<u8>> {
+fn parse_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let clean: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.is_empty() || clean.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        out.push(u8::from_str_radix(&clean[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+fn parse_vnet_pattern(pat: &str) -> Option<(Vec<u8>, bool)> {
+    let pat = pat.trim();
+    if pat.is_empty() {
+        return None;
+    }
+    if let Some(rest) = pat.strip_prefix("exact:") {
+        let (bytes, _) = parse_vnet_pattern(rest)?;
+        return Some((bytes, true));
+    }
+    if let Some(hex) = pat.strip_prefix("hex:") {
+        return Some((parse_hex_bytes(hex)?, false));
+    }
+    if let Some(ascii) = pat.strip_prefix("ascii:") {
+        return Some((ascii.as_bytes().to_vec(), false));
+    }
+    Some((pat.as_bytes().to_vec(), false))
+}
+
+fn parse_vnet_action(val: &str) -> Option<wie_backend::VnetAction> {
     let val = val.trim();
+    if val.eq_ignore_ascii_case("eof") || val.eq_ignore_ascii_case("close") || val == "__EOF__" {
+        return Some(wie_backend::VnetAction::Eof);
+    }
+    if val.eq_ignore_ascii_case("ignore") || val.eq_ignore_ascii_case("silent") || val == "__IGNORE__" {
+        return Some(wie_backend::VnetAction::Ignore);
+    }
     if let Some(hex) = val.strip_prefix("hex:") {
-        let clean: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
-        if clean.len() % 2 != 0 {
-            return None;
-        }
-        let mut out = Vec::with_capacity(clean.len() / 2);
-        for i in (0..clean.len()).step_by(2) {
-            out.push(u8::from_str_radix(&clean[i..i + 2], 16).ok()?);
-        }
-        Some(out)
+        Some(wie_backend::VnetAction::Reply(parse_hex_bytes(hex)?))
     } else if let Some(ascii) = val.strip_prefix("ascii:") {
-        Some(ascii.as_bytes().to_vec())
+        Some(wie_backend::VnetAction::Reply(ascii.as_bytes().to_vec()))
     } else if let Some(text) = val.strip_prefix("cstr:") {
         let mut v = text.as_bytes().to_vec();
         v.push(0);
-        Some(v)
+        Some(wie_backend::VnetAction::Reply(v))
     } else {
-        Some(val.as_bytes().to_vec())
+        Some(wie_backend::VnetAction::Reply(val.as_bytes().to_vec()))
     }
 }
 
-fn load_vnet_rules_from_file() {
-    let primary = "/storage/emulated/0/WIPI Emulator/vnet_rules.txt";
-    let fallback = "/sdcard/WIPI Emulator/vnet_rules.txt";
-
-    let existing = [primary, fallback]
-        .into_iter()
-        .find_map(|p| std::fs::read_to_string(p).ok().map(|content| (p, content)));
-
-    let (path, content) = match existing {
-        Some(pair) => pair,
-        None => {
-            let dir = std::path::Path::new("/storage/emulated/0/WIPI Emulator");
-            if dir.is_dir() {
-                if let Err(e) = std::fs::write(primary, DEFAULT_VNET_RULES_TEMPLATE) {
-                    tracing::warn!("vnet: failed to create {primary}: {e}");
-                } else {
-                    tracing::info!("vnet: created default rules template at {primary}");
-                }
-            }
-            (primary, DEFAULT_VNET_RULES_TEMPLATE.to_string())
-        }
-    };
-
-    let mut rules = Vec::new();
+fn parse_vnet_file(content: &str, out_rules: &mut Vec<wie_backend::VnetRule>, out_default: &mut Option<wie_backend::VnetAction>) -> usize {
+    let mut current_target: Option<String> = None;
+    let mut added = 0usize;
     for raw_line in content.trim_start_matches('\u{feff}').lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some((pat, resp)) = line.split_once('=') {
-            let pat = pat.trim();
-            if !pat.is_empty() {
-                if let Some(bytes) = parse_vnet_value(resp) {
-                    rules.push((pat.as_bytes().to_vec(), bytes));
-                }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim();
+            current_target = if sec.is_empty()
+                || sec == "*"
+                || sec.eq_ignore_ascii_case("all")
+                || sec.eq_ignore_ascii_case("global")
+            {
+                None
+            } else {
+                Some(sec.to_string())
+            };
+            continue;
+        }
+        if let Some((pat_raw, val_raw)) = line.split_once('=') {
+            let pat_raw = pat_raw.trim();
+            let Some(action) = parse_vnet_action(val_raw) else {
+                continue;
+            };
+            if pat_raw.eq_ignore_ascii_case("DEFAULT") || pat_raw == "__DEFAULT__" {
+                *out_default = Some(action);
+                added += 1;
+            } else if let Some((pat, exact)) = parse_vnet_pattern(pat_raw) {
+                out_rules.push(wie_backend::VnetRule {
+                    target: current_target.clone(),
+                    pattern: pat,
+                    exact,
+                    action,
+                });
+                added += 1;
             }
         }
     }
-    tracing::info!("vnet: loaded {} rules from {path}", rules.len());
-    wie_backend::VirtualNet::set_global_rules(rules);
+    added
+}
+
+fn game_stem(filename: &str) -> String {
+    let lower = filename.to_lowercase();
+    for ext in [".zip", ".jar", ".jad"] {
+        if lower.ends_with(ext) && filename.len() > ext.len() {
+            return filename[..filename.len() - ext.len()].to_string();
+        }
+    }
+    filename.to_string()
+}
+
+fn load_game_patch_files(base_dir: &str, stem: &str, out_rules: &mut Vec<wie_backend::VnetRule>, out_default: &mut Option<wie_backend::VnetAction>) {
+    let patch_name = format!("{stem}_Patch.txt");
+    let candidates = [
+        format!("{base_dir}/vnet/{patch_name}"),
+        format!("{base_dir}/{patch_name}"),
+    ];
+    for p in candidates {
+        if let Ok(content) = std::fs::read_to_string(&p) {
+            let n = parse_vnet_file(&content, out_rules, out_default);
+            tracing::info!("vnet: loaded {n} game patch entries from {p}");
+            return;
+        }
+    }
+    // 扫描 vnet/*_Patch.txt，支持头部 `# game=游戏名或译名` 匹配
+    let vnet_dir = format!("{base_dir}/vnet");
+    if let Ok(entries) = std::fs::read_dir(&vnet_dir) {
+        let stem_lower = stem.to_lowercase();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !name.ends_with("_Patch.txt") {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let matched = content
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .take(12)
+                .any(|ln| {
+                    let ln = ln.trim();
+                    if let Some(rest) = ln.strip_prefix("# game=").or_else(|| ln.strip_prefix("#game=")) {
+                        rest.split([',', '|']).any(|g| g.trim().to_lowercase() == stem_lower)
+                    } else {
+                        false
+                    }
+                });
+            if matched {
+                let n = parse_vnet_file(&content, out_rules, out_default);
+                tracing::info!("vnet: loaded {n} game patch entries from {} (header match)", path.display());
+                return;
+            }
+        }
+    }
+}
+
+fn load_vnet_rules_from_file(filename: &str) {
+    let primary_dir = "/storage/emulated/0/WIPI Emulator";
+    let fallback_dir = "/sdcard/WIPI Emulator";
+    let primary = format!("{primary_dir}/vnet_rules.txt");
+    let fallback = format!("{fallback_dir}/vnet_rules.txt");
+
+    let (base_dir, path, content) = if let Ok(c) = std::fs::read_to_string(&primary) {
+        (primary_dir, primary, c)
+    } else if let Ok(c) = std::fs::read_to_string(&fallback) {
+        (fallback_dir, fallback, c)
+    } else {
+        let dir = std::path::Path::new(primary_dir);
+        if dir.is_dir() {
+            if let Err(e) = std::fs::write(&primary, DEFAULT_VNET_RULES_TEMPLATE) {
+                tracing::warn!("vnet: failed to create {primary}: {e}");
+            } else {
+                tracing::info!("vnet: created default rules template at {primary}");
+            }
+            let _ = std::fs::create_dir_all(dir.join("vnet"));
+        }
+        (primary_dir, primary, DEFAULT_VNET_RULES_TEMPLATE.to_string())
+    };
+
+    let mut rules = Vec::new();
+    let mut default_action = Some(wie_backend::VnetAction::Eof);
+
+    // 高优先级：先放单游戏 *_Patch.txt（匹配顺序从前到后）
+    let stem = game_stem(filename);
+    load_game_patch_files(base_dir, &stem, &mut rules, &mut default_action);
+
+    // 全局规则：vnet_rules.txt
+    let global_added = parse_vnet_file(&content, &mut rules, &mut default_action);
+    tracing::info!(
+        "vnet: loaded {} total rules (global={global_added}, default={:?}, enabled={}) from {path}",
+        rules.len(),
+        default_action.as_ref().map(|a| match a {
+            wie_backend::VnetAction::Reply(_) => "reply",
+            wie_backend::VnetAction::Eof => "eof",
+            wie_backend::VnetAction::Ignore => "ignore",
+        }),
+        wie_backend::VirtualNet::is_global_enabled(),
+    );
+    wie_backend::VirtualNet::set_global_rules_v2(rules, default_action);
+}
+
+/// 全局开关：游戏福利离线化（虚拟联网 / 增值服务总开关）
+pub fn set_vnet_enabled(enabled: bool) {
+    wie_backend::VirtualNet::set_global_enabled(enabled);
+    tracing::info!("vnet: global enabled={enabled}");
 }
 
 fn emulator_thread(
@@ -221,7 +367,7 @@ fn emulator_thread(
     error: Arc<Mutex<Option<SessionError>>>,
 ) {
     raise_thread_priority();
-    load_vnet_rules_from_file();
+    load_vnet_rules_from_file(&filename);
 
     // 游戏加载阶段的 panic 以前会让线程悄悄死掉（界面只是卡住）：这里接住，当作“加载失败”报给界面，并写进日志
     let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

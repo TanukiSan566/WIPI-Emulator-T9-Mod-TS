@@ -191,6 +191,12 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetSpeed(_en
     session::set_speed(percent.max(0) as u32);
 }
 
+/// 游戏福利离线化（虚拟联网 / 增值服务总开关）
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetVnetEnabled(_env: JNIEnv, _class: JClass, enabled: jboolean) {
+    session::set_vnet_enabled(enabled != 0);
+}
+
 // 메모리 치트 — ARM 코어로 도는 타이틀(KTF·LGT)만 지원. 모두 에뮬레이터 스레드의 응답을
 // 기다리므로 메인 스레드가 아닌 곳에서 호출할 것. 주소·값은 u32 비트 패턴을 Int로 주고받는다.
 

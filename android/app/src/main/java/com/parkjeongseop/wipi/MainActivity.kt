@@ -480,6 +480,7 @@ class MainActivity : ComponentActivity() {
             val (pcm, midi) = settings.effectiveVolumes()
             WipiNative.nativeSetVolume(pcm, midi)
             WipiNative.nativeSetSpeed(settings.gameSpeed)
+            WipiNative.nativeSetVnetEnabled(settings.offlineWelfare)
         }
         return ok
     }

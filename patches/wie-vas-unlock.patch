@@ -6,7 +6,7 @@ diff --git a/wie-backend/src/lib.rs b/wie-backend/src/lib.rs
      screen::Screen,
      storage_request::StorageRequest,
 -    system::{Event, FilesystemOverlay, KeyCode, System, normalize_guest_path},
-+    system::{Event, FilesystemOverlay, KeyCode, System, VirtualNet, normalize_guest_path},
++    system::{Event, FilesystemOverlay, KeyCode, System, VirtualNet, VnetAction, VnetRule, normalize_guest_path},
      task::YieldFuture,
      task_runner::{DefaultTaskRunner, TaskRunner},
      time::Instant,
@@ -25,7 +25,7 @@ diff --git a/wie-backend/src/system.rs b/wie-backend/src/system.rs
  pub use self::{
      event_queue::{Event, KeyCode},
      file_system::{FilesystemOverlay, normalize_guest_path},
-+    virtual_net::VirtualNet,
++    virtual_net::{VirtualNet, VnetAction, VnetRule},
  };
  
  struct SystemInner {
@@ -58,7 +58,7 @@ diff --git a/wie-backend/src/system/virtual_net.rs b/wie-backend/src/system/virt
 new file mode 100644
 --- /dev/null
 +++ b/wie-backend/src/system/virtual_net.rs
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,354 @@
 +use alloc::{
 +    collections::VecDeque,
 +    string::{String, ToString},
@@ -70,7 +70,24 @@ new file mode 100644
 +use hashbrown::HashMap;
 +use spin::{Mutex, RwLock};
 +
-+static GLOBAL_RULES: RwLock<Vec<(Vec<u8>, Vec<u8>)>> = RwLock::new(Vec::new());
++#[derive(Clone, Debug)]
++pub enum VnetAction {
++    Reply(Vec<u8>),
++    Eof,
++    Ignore,
++}
++
++#[derive(Clone, Debug)]
++pub struct VnetRule {
++    pub target: Option<String>,
++    pub pattern: Vec<u8>,
++    pub exact: bool,
++    pub action: VnetAction,
++}
++
++static GLOBAL_ENABLED: AtomicBool = AtomicBool::new(true);
++static GLOBAL_RULES: RwLock<Vec<VnetRule>> = RwLock::new(Vec::new());
++static GLOBAL_DEFAULT: RwLock<Option<VnetAction>> = RwLock::new(None);
 +
 +struct VirtualSocket {
 +    target: String,
@@ -79,6 +96,7 @@ new file mode 100644
 +    read_cb: Option<(u32, u32)>,
 +    write_cb: Option<(u32, u32)>,
 +    http_responded: bool,
++    eof: bool,
 +}
 +
 +struct SocketTable {
@@ -103,6 +121,31 @@ new file mode 100644
 +    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 +}
 +
++fn is_http_request(data: &[u8]) -> bool {
++    data.starts_with(b"GET ") || data.starts_with(b"POST ") || data.starts_with(b"HEAD ")
++}
++
++fn is_partial_http_prefix(data: &[u8]) -> bool {
++    data.len() < 5
++        && (b"GET ".starts_with(data) || b"POST ".starts_with(data) || b"HEAD ".starts_with(data))
++}
++
++fn rule_matches(rule: &VnetRule, url: &str, payload: &[u8]) -> bool {
++    if let Some(ref t) = rule.target {
++        if !contains_bytes(url.as_bytes(), t.as_bytes()) {
++            return false;
++        }
++    }
++    if rule.pattern.is_empty() {
++        return rule.target.is_some();
++    }
++    if rule.exact {
++        payload == rule.pattern.as_slice()
++    } else {
++        contains_bytes(payload, &rule.pattern) || contains_bytes(url.as_bytes(), &rule.pattern)
++    }
++}
++
 +impl VirtualNet {
 +    pub fn new() -> Self {
 +        let default_rules = vec![
@@ -122,8 +165,16 @@ new file mode 100644
 +        }
 +    }
 +
++    pub fn set_global_enabled(enabled: bool) {
++        GLOBAL_ENABLED.store(enabled, Ordering::Relaxed);
++    }
++
++    pub fn is_global_enabled() -> bool {
++        GLOBAL_ENABLED.load(Ordering::Relaxed)
++    }
++
 +    pub fn is_enabled(&self) -> bool {
-+        self.enabled.load(Ordering::Relaxed)
++        GLOBAL_ENABLED.load(Ordering::Relaxed) && self.enabled.load(Ordering::Relaxed)
 +    }
 +
 +    pub fn set_enabled(&self, enabled: bool) {
@@ -147,6 +198,7 @@ new file mode 100644
 +                read_cb: None,
 +                write_cb: None,
 +                http_responded: false,
++                eof: false,
 +            },
 +        );
 +        fd
@@ -158,26 +210,65 @@ new file mode 100644
 +            return false;
 +        };
 +        sock.target = target.to_string();
++        sock.eof = false;
++        sock.http_responded = false;
++        sock.tx.clear();
++        sock.rx.clear();
 +        tracing::info!("vnet: connect fd={fd} target={target}");
 +        true
 +    }
 +
++    /// 旧版兼容接口
 +    pub fn set_global_rules(rules: Vec<(Vec<u8>, Vec<u8>)>) {
-+        *GLOBAL_RULES.write() = rules;
++        let mut v2 = Vec::new();
++        let mut default_action = None;
++        for (pat, resp) in rules {
++            if pat == b"__DEFAULT__" {
++                default_action = Some(if resp == b"__EOF__" {
++                    VnetAction::Eof
++                } else if resp == b"__IGNORE__" {
++                    VnetAction::Ignore
++                } else {
++                    VnetAction::Reply(resp)
++                });
++            } else {
++                v2.push(VnetRule {
++                    target: None,
++                    pattern: pat,
++                    exact: false,
++                    action: VnetAction::Reply(resp),
++                });
++            }
++        }
++        *GLOBAL_RULES.write() = v2;
++        *GLOBAL_DEFAULT.write() = default_action;
 +    }
 +
-+    fn match_response(&self, url: &str, payload: &[u8]) -> Option<Vec<u8>> {
++    /// 新版接口：支持目标分组、exact 二进制匹配、eof/ignore 动作与独立默认兜底
++    pub fn set_global_rules_v2(rules: Vec<VnetRule>, default_action: Option<VnetAction>) {
++        *GLOBAL_RULES.write() = rules;
++        *GLOBAL_DEFAULT.write() = default_action;
++    }
++
++    fn match_action(&self, url: &str, payload: &[u8]) -> Option<VnetAction> {
 +        let global = GLOBAL_RULES.read();
-+        for (pat, resp) in global.iter() {
-+            if contains_bytes(payload, pat) || contains_bytes(url.as_bytes(), pat) {
-+                return Some(resp.clone());
++        // 先匹配带目标限定的规则，再匹配通用规则
++        for rule in global.iter().filter(|r| r.target.is_some()) {
++            if rule_matches(rule, url, payload) {
++                return Some(rule.action.clone());
++            }
++        }
++        for rule in global.iter().filter(|r| r.target.is_none()) {
++            if rule_matches(rule, url, payload) {
++                return Some(rule.action.clone());
 +            }
 +        }
 +        drop(global);
++
 +        let rules = self.rules.read();
 +        for (pat, resp) in rules.iter() {
 +            if contains_bytes(payload, pat) || contains_bytes(url.as_bytes(), pat) {
-+                return Some(resp.clone());
++                return Some(VnetAction::Reply(resp.clone()));
 +            }
 +        }
 +        None
@@ -201,23 +292,46 @@ new file mode 100644
 +            sock.tx.drain(..drop_n);
 +        }
 +
-+        let resp = if let Some(matched) = self
-+            .match_response(&sock.target, data)
-+            .or_else(|| self.match_response(&sock.target, &sock.tx))
-+        {
-+            matched
-+        } else if data.starts_with(b"GET ") || data.starts_with(b"POST ") || data.starts_with(b"HEAD ") {
-+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_vec()
-+        } else if let Some(def_resp) = self.match_response("__DEFAULT__", b"") {
-+            def_resp
++        let matched = self
++            .match_action(&sock.target, data)
++            .or_else(|| self.match_action(&sock.target, &sock.tx));
++
++        let action = if let Some(act) = matched {
++            sock.tx.clear();
++            act
++        } else if is_http_request(data) || is_http_request(&sock.tx) {
++            sock.tx.clear();
++            VnetAction::Reply(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_vec())
++        } else if is_partial_http_prefix(&sock.tx) {
++            VnetAction::Ignore
 +        } else {
-+            b"OK\r\n".to_vec()
++            sock.tx.clear();
++            GLOBAL_DEFAULT.read().clone().unwrap_or(VnetAction::Eof)
 +        };
 +
-+        tracing::info!("vnet: rx queued fd={fd} len={} text={:?}", resp.len(), preview_ascii(&resp));
-+        sock.rx.extend(resp);
-+        sock.http_responded = true;
-+        (data.len(), sock.read_cb)
++        match action {
++            VnetAction::Reply(resp) => {
++                tracing::info!("vnet: rx queued fd={fd} len={} text={:?}", resp.len(), preview_ascii(&resp));
++                sock.rx.extend(resp);
++                sock.eof = false;
++                sock.http_responded = true;
++            }
++            VnetAction::Eof => {
++                tracing::info!("vnet: unmatched/eof fd={fd} target={} -> EOF(-1)", sock.target);
++                sock.eof = true;
++                sock.http_responded = true;
++            }
++            VnetAction::Ignore => {
++                tracing::info!("vnet: ignored fd={fd} target={}", sock.target);
++            }
++        }
++
++        let notify = if !sock.rx.is_empty() || sock.eof {
++            sock.read_cb
++        } else {
++            None
++        };
++        (data.len(), notify)
 +    }
 +
 +    pub fn ensure_http_response(&self, fd: i32) {
@@ -228,7 +342,10 @@ new file mode 100644
 +        if sock.http_responded || !sock.rx.is_empty() {
 +            return;
 +        }
-+        let resp = self.match_response(&sock.target, &sock.tx).unwrap_or_else(|| b"OK".to_vec());
++        let resp = match self.match_action(&sock.target, &sock.tx) {
++            Some(VnetAction::Reply(b)) => b,
++            _ => b"OK".to_vec(),
++        };
 +        tracing::info!(
 +            "vnet: http rx prepared fd={fd} target={} len={} text={:?}",
 +            sock.target,
@@ -248,6 +365,21 @@ new file mode 100644
 +        sock.rx.drain(..n).collect()
 +    }
 +
++    /// Some(bytes) => 正常数据或仍打开等待(空Vec)
++    /// None => 对端已EOF关闭，调用方应返回 -1
++    pub fn read_socket_or_eof(&self, fd: i32, max_len: usize) -> Option<Vec<u8>> {
++        let mut table = self.sockets.lock();
++        let sock = table.entries.get_mut(&fd)?;
++        if !sock.rx.is_empty() {
++            let n = max_len.min(sock.rx.len());
++            return Some(sock.rx.drain(..n).collect());
++        }
++        if sock.eof {
++            return None;
++        }
++        Some(Vec::new())
++    }
++
 +    pub fn rx_len(&self, fd: i32) -> usize {
 +        let table = self.sockets.lock();
 +        table.entries.get(&fd).map_or(0, |s| s.rx.len())
@@ -259,7 +391,7 @@ new file mode 100644
 +            return (false, false);
 +        };
 +        sock.read_cb = if cb != 0 { Some((cb, param)) } else { None };
-+        (true, !sock.rx.is_empty())
++        (true, !sock.rx.is_empty() || sock.eof)
 +    }
 +
 +    pub fn set_write_cb(&self, fd: i32, cb: u32, param: u32) -> bool {
@@ -1047,7 +1179,7 @@ diff --git a/wie-skvm/src/classes/com/skt/m/sms.rs b/wie-skvm/src/classes/com/sk
 diff --git a/wie-wipi-c/src/api/net.rs b/wie-wipi-c/src/api/net.rs
 --- a/wie-wipi-c/src/api/net.rs
 +++ b/wie-wipi-c/src/api/net.rs
-@@ -1,82 +1,294 @@
+@@ -1,82 +1,297 @@
 -use alloc::{boxed::Box, vec::Vec};
 +use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 +use core::str;
@@ -1275,7 +1407,10 @@ diff --git a/wie-wipi-c/src/api/net.rs b/wie-wipi-c/src/api/net.rs
 +    if length <= 0 {
 +        return Ok(0);
 +    }
-+    let chunk = context.system().virtual_net().read_socket(fd, (length as usize).min(65536));
++    let Some(chunk) = context.system().virtual_net().read_socket_or_eof(fd, (length as usize).min(65536)) else {
++        tracing::info!("vnet: MC_netSocketRead(fd={fd}, max={length}) -> EOF(-1)");
++        return Ok(-1);
++    };
 +    if !chunk.is_empty() {
 +        context.write_bytes(buffer, &chunk)?;
 +    }

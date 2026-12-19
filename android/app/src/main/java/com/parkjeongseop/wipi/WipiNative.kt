@@ -55,6 +55,9 @@ object WipiNative {
     /** 게임 속도 (퍼센트, 100 = 원래 속도). nativeStart 뒤에 호출. */
     external fun nativeSetSpeed(percent: Int)
 
+    /** 游戏福利离线化（虚拟联网 / 增值服务总开关） */
+    external fun nativeSetVnetEnabled(enabled: Boolean)
+
     // 메모리 치트 — ARM 코어로 도는 타이틀(KTF·LGT)만 지원. 모두 에뮬레이터 스레드의 응답을 기다리므로
     // (일시정지 중 최대 50ms, 검색은 더 길 수 있음) 메인 스레드에서 부르지 말 것.
     // 주소·값은 u32 비트 패턴을 Int로 주고받는다.

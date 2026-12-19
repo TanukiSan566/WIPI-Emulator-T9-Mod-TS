@@ -106,6 +106,16 @@ class Settings(context: Context) {
         set(value) = prefs.edit { putBoolean("saveLog", value) }
 
     /** 翻译诊断日志：游戏结束时把「译文库条目数、游戏画出的文字是否命中」写进会话日志（AppLog 直接读这个键） */
+    /** 游戏福利离线化：开启后启用虚拟联网/增值服务规则，未匹配二进制请求立即返回 EOF 防卡死 */
+    private val offlineWelfareState = mutableStateOf(prefs.getBoolean("offlineWelfare", true))
+    var offlineWelfare: Boolean
+        get() = offlineWelfareState.value
+        set(value) {
+            offlineWelfareState.value = value
+            prefs.edit { putBoolean("offlineWelfare", value) }
+            WipiNative.nativeSetVnetEnabled(value)
+        }
+
     var translateDiag: Boolean
         get() = prefs.getBoolean("translateDiag", true)
         set(value) = prefs.edit { putBoolean("translateDiag", value) }
@@ -347,6 +357,7 @@ private fun SettingsPage(
     var saveTxt by remember { mutableStateOf(settings.saveTxt) }
     var saveLog by remember { mutableStateOf(settings.saveLog) }
     var translateDiag by remember { mutableStateOf(settings.translateDiag) }
+    var offlineWelfare by remember { mutableStateOf(settings.offlineWelfare) }
 
     // 从系统授权页回来时刷新权限状态
     val context = LocalContext.current
@@ -552,6 +563,25 @@ private fun SettingsPage(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+
+            CategoryHeader(tr("离线福利与网络", "Offline Benefits & Network"))
+            ListItem(
+                headlineContent = { Text(tr("游戏福利离线化", "Offline Benefits Mode")) },
+                supportingContent = {
+                    Text(
+                        tr(
+                            "开启后模拟老服务器联网/计费/短信成功，并加载 vnet_rules.txt 与单游戏 *_Patch.txt；未适配的私有协议自动断开(EOF)以防止卡死 40 秒。",
+                            "Simulates offline billing/network/SMS success and loads vnet_rules.txt plus per-game *_Patch.txt. Unmatched binary sockets return EOF cleanly instead of hanging.",
+                        ),
+                    )
+                },
+                trailingContent = {
+                    Switch(checked = offlineWelfare, onCheckedChange = {
+                        offlineWelfare = it
+                        settings.offlineWelfare = it
+                    })
+                },
             )
 
             CategoryHeader(stringResource(R.string.settings_performance_header))
