@@ -922,6 +922,48 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // 排错用：译文库当前状态 + 可疑条目（`|` 个数不一致、译文带了控制字符）+ 最近一局的翻译诊断 → txt/游戏名.debug.txt
+        fun exportDebug(game: GameEntry) {
+            if (!SharedFiles.ensureDirs(this@MainActivity)) {
+                toast(tr("请先授权访问存储，再导出一次", "Grant storage access, then export again"))
+                SharedFiles.requestAccess(this@MainActivity)
+                return
+            }
+            busy = game.name
+            scope.launch {
+                val target = settings.translation.target
+                val out = File(SharedFiles.txtDir(), SharedFiles.fileKey(game, games, names) + ".debug.txt")
+                val r = withContext(Dispatchers.IO) {
+                    try {
+                        game.dataDir.mkdirs()
+                        WipiNative.nativeExportDebug(game.dataDir.absolutePath, target, out.absolutePath)
+                    } catch (e: Throwable) {
+                        "error:${e.message}"
+                    }
+                }
+                busy = null
+                AppLog.i("txt: debug export ${out.name} -> $r")
+                toast(
+                    if (r.startsWith("ok:")) tr("已导出排错文件（译文库 ${r.removePrefix("ok:")} 条）：${out.absolutePath}", "Exported debug file (${r.removePrefix("ok:")} entries): ${out.absolutePath}")
+                    else tr("导出失败：${r.removePrefix("error:")}", "Export failed: ${r.removePrefix("error:")}"),
+                )
+            }
+        }
+
+        // 测试声音：不经过游戏，直接放三声哔（约 1.6 秒）。听得到 = 输出通路没问题；听不到 = 手机媒体音量/静音/输出设备
+        fun testSound() {
+            val r = try {
+                WipiNative.nativeTestSound()
+            } catch (e: Throwable) {
+                "error:${e.message}"
+            }
+            AppLog.i("test sound -> $r")
+            toast(
+                if (r == "started") tr("正在播放测试音（三声哔）。听不到的话，请检查手机的媒体音量和静音开关", "Playing a test tone (three beeps). If you hear nothing, check the media volume and silent switch")
+                else tr("测试声音失败：$r", "Test sound failed: $r"),
+            )
+        }
+
         // 游戏文件存在应用私有目录，文件管理器进不去：复制一份到「WIPI Emulator/games」再打开该文件夹
         fun openGameLocation(game: GameEntry) {
             if (!SharedFiles.ensureDirs(this@MainActivity)) {
@@ -1066,6 +1108,8 @@ class MainActivity : ComponentActivity() {
                                         importTextId = game.id
                                         textPicker.launch(arrayOf("text/*", "application/octet-stream"))
                                     })
+                                    add(GameMenuEntry(tr("导出翻译（排错）", "Export translation (debug)")) { exportDebug(game) })
+                                    add(GameMenuEntry(tr("测试声音", "Test sound")) { testSound() })
                                     add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game) })
                                     add(GameMenuEntry(stringResource(R.string.action_delete), danger = true, dividerBefore = true) { deleteTarget = game })
                                 }

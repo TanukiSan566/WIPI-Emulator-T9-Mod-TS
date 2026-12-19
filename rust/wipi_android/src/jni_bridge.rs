@@ -535,6 +535,37 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateDia
     to_jstring(&mut env, &msg)
 }
 
+/// 音频诊断报告（最后一局的）：输出流配置、流错误、游戏放过的序列、渲染速度和电平。호스트가 로그에 붙인다.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeAudioDiag<'a>(mut env: JNIEnv<'a>, _class: JClass) -> JString<'a> {
+    let msg = wipi_core::platform::audio_diag();
+    to_jstring(&mut env, &msg)
+}
+
+/// 「测试声音」：不经过游戏，直接用同一条输出通路放三声哔（后台播放，立即返回 "started"）
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTestSound<'a>(mut env: JNIEnv<'a>, _class: JClass) -> JString<'a> {
+    let msg = wipi_core::platform::audio_test_tone();
+    to_jstring(&mut env, &msg)
+}
+
+/// 「导出翻译（排错）」：译文库当前状态 + 可疑条目 + 最近一局的翻译诊断 → 文本文件。반환 "ok:<译文库条数>" | "error:..."
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeExportDebug<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    data_dir: JString,
+    target: JString,
+    out_path: JString,
+) -> JString<'a> {
+    let (d, t, o) = (jstr(&mut env, &data_dir), jstr(&mut env, &target), jstr(&mut env, &out_path));
+    let msg = match wipi_translate::debug::export_debug(std::path::Path::new(&d), &t, std::path::Path::new(&o), &wipi_translate::diag_report()) {
+        Ok(n) => format!("ok:{n}"),
+        Err(e) => format!("error:{e}"),
+    };
+    to_jstring(&mut env, &msg)
+}
+
 /// 외부에서 번역한 `translated.<언어>.txt`(원문과 줄 번호 동일)를 가져온다. 반환 "ok:<바뀐 줄>" | "error:..."
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateImport<'a>(

@@ -7,6 +7,7 @@
 pub mod cache;
 pub mod codes;
 pub mod config;
+pub mod debug;
 pub mod diag;
 pub mod engine;
 pub mod export;

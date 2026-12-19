@@ -238,6 +238,11 @@ impl Pieces {
                     printf.push((po, pt));
                 }
             }
+            // 译文把原文行首的控制字符（`7G-9 획득…` 里的 `7`）当成了正文：游戏实际画的是不带它的那一段，
+            // 再登记一份去掉控制字符的版本，否则按比例切译文时整体错一位
+            if let Some((ro, rt)) = crate::debug::strip_leaked_prefix(o, t) {
+                add(&ro, &rt);
+            }
             // 菜单项：游戏把 `사용하기,버리기,0 등록` 一项一项分开画
             let (op, tp): (Vec<&str>, Vec<&str>) = (o.split(',').collect(), t.split(',').collect());
             if op.len() > 1 && op.len() == tp.len() && op.iter().all(|x| x.chars().count() <= 16 && !x.contains(['.', '?', '!'])) {
@@ -533,6 +538,13 @@ mod tests {
         let q = pieces(&[("%s X %d", "%s X %d")]);
         let n = |n: &str| (n == "락타샤컷 스타일").then(|| "拉克塔莎发型".to_string());
         assert_eq!(q.resolve_with("락타샤컷 스타일 X 1", &n).as_deref(), Some("拉克塔莎发型 X 1"));
+    }
+
+    #[test]
+    fn leaked_control_prefix_does_not_shift_the_slice() {
+        // 译文把行首的控制字符 `7` 翻进了正文；游戏画的是不带 `7` 的那一整行
+        let p = pieces(&[("7G-9 획득(*키를 이용하여 무기를 체인지 할 수 있습니다.)", "获得7G-9(可用*键切换武器。)")]);
+        assert_eq!(p.resolve("G-9 획득(*키를 이용하여 무기를 체인지 할 수 있습니다.)").as_deref(), Some("获得G-9(可用*键切换武器。)"));
     }
 
     #[test]

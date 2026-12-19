@@ -115,6 +115,15 @@ object WipiNative {
     /** 翻译诊断报告：译文库条目数 + 游戏画出的文字是否命中（游戏结束后仍可取到最后一局的） */
     external fun nativeTranslateDiag(): String
 
+    /** 音频诊断报告（最后一局的）：输出流配置、流错误、游戏放过的序列、渲染速度和电平 */
+    external fun nativeAudioDiag(): String
+
+    /** 「测试声音」：不经过游戏，直接放三声哔。立即返回 "started"，后台播放约 1.6 秒 */
+    external fun nativeTestSound(): String
+
+    /** 「导出翻译（排错）」：译文库 + 可疑条目 + 最近一局的翻译诊断 → outPath。"ok:条数" | "error:..." */
+    external fun nativeExportDebug(dataDir: String, target: String, outPath: String): String
+
     /** translated.<언어>.txt → 번역 저장소. "ok:바뀐 줄" | "error:..." */
     external fun nativeTranslateImport(dataDir: String, target: String): String
 

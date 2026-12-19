@@ -88,6 +88,16 @@ fn real_now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as _
 }
 
+/// 音频诊断报告（最后一局的）：输出流配置、流错误、游戏放过的序列、渲染速度和电平
+pub fn audio_diag() -> String {
+    audio::diag_report()
+}
+
+/// 「测试声音」：不经过游戏，直接用同一条输出通路放三声哔。立即返回，后台播放
+pub fn audio_test_tone() -> String {
+    audio::play_test_tone()
+}
+
 impl MobilePlatform {
     /// 游戏结束时调用：立即停掉所有声音
     pub fn shutdown_audio(&self) {

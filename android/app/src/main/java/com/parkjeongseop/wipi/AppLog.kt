@@ -162,6 +162,13 @@ object AppLog {
             } catch (e: Throwable) {
                 // 原生库没加载等情况：忽略
             }
+            // 音频诊断：输出流配置、流错误、游戏放过的序列、渲染速度（排查「有电平但没声音」）
+            try {
+                val audio = WipiNative.nativeAudioDiag()
+                if (audio.isNotBlank()) file.appendText("\n----- audio diag -----\n" + audio)
+            } catch (e: Throwable) {
+                // 原生库没加载等情况：忽略
+            }
             val worker = Thread {
                 try {
                     val lines = logcatSince(since)

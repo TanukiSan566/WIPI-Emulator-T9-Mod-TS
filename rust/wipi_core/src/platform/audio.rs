@@ -17,14 +17,15 @@ use std::{
     num::NonZero,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{Receiver, Sender, channel},
     },
+    time::{Duration, Instant},
 };
 
-use rodio::{DeviceSinkBuilder, Player, Source};
+use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
-use wie_backend::{AudioCommand, AudioEventData, AudioHandle, AudioSequence};
+use wie_backend::{AudioCommand, AudioEventData, AudioHandle, AudioSequence, TimedAudioEvent};
 
 const SAMPLE_RATE: u32 = 44100;
 /// 时间轴推进的粒度，等于 rustysynth 的块大小（约 1.45ms），所以每次 render 刚好一块。
@@ -41,6 +42,175 @@ const MIDI_STOP_FADE: u32 = SAMPLE_RATE * 12 / 100;
 const PCM_STOP_FADE: u32 = SAMPLE_RATE / 200;
 /// 序列自然播完后，合成器继续渲染的尾音时长
 const MIDI_TAIL: u32 = SAMPLE_RATE * 3 / 2;
+
+// ───────────────────────────── 诊断（写进会话日志，见 diag_report） ─────────────────────────────
+//
+// 日志里只看到“引擎在渲染、电平正常”，却听不到声音时，需要知道：输出流到底是按什么配置打开的、
+// 流有没有报过错（rodio 没开 tracing 特性，流错误只会 eprintln，在 Android 上等于丢失）、
+// 游戏到底放了哪些序列、渲染速度是不是真的追得上实时。这些都记在这里。
+
+#[derive(Default)]
+struct Stats {
+    /// 输出流：打开成功时的配置，或失败原因
+    sink: String,
+    soundfont: String,
+    stream_errors: u64,
+    last_error: String,
+    play_cmds: u64,
+    stop_cmds: u64,
+    midi_events: u64,
+    note_ons: u64,
+    voices_started: u64,
+    /// 已渲染的帧数 / 其中最大电平
+    frames: u64,
+    peak: f32,
+    /// 第一次渲染的时刻，用来算“渲染速度 / 实时速度”
+    first_render: Option<Instant>,
+    last_render: Option<Instant>,
+    started: Option<Instant>,
+    /// 前若干条事件：游戏放了什么、测试音什么时候播
+    events: Vec<String>,
+}
+
+static STATS: Mutex<Option<Stats>> = Mutex::new(None);
+const MAX_EVENTS: usize = 40;
+
+fn with_stats(f: impl FnOnce(&mut Stats)) {
+    if let Ok(mut g) = STATS.lock() {
+        f(g.get_or_insert_with(Stats::default));
+    }
+}
+
+fn note(what: String) {
+    with_stats(|st| {
+        if st.events.len() < MAX_EVENTS {
+            let t = st.started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
+            st.events.push(format!("[+{t:.1}s] {what}"));
+        }
+    });
+}
+
+fn reset_stats() {
+    if let Ok(mut g) = STATS.lock() {
+        *g = Some(Stats { started: Some(Instant::now()), ..Stats::default() });
+    }
+}
+
+/// 音频诊断报告（游戏结束后仍可取到最后一局的）
+pub fn diag_report() -> String {
+    let g = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = g.as_ref() else {
+        return String::new();
+    };
+    let wall = match (st.first_render, st.last_render) {
+        (Some(a), Some(b)) => b.duration_since(a).as_secs_f32(),
+        _ => 0.0,
+    };
+    let rendered = st.frames as f32 / SAMPLE_RATE as f32;
+    let mut out = String::new();
+    out.push_str(&format!("sink: {}\n", if st.sink.is_empty() { "(not opened)" } else { &st.sink }));
+    out.push_str(&format!("soundfont: {}\n", if st.soundfont.is_empty() { "-" } else { &st.soundfont }));
+    out.push_str(&format!(
+        "stream_errors={} last_error={}\n",
+        st.stream_errors,
+        if st.last_error.is_empty() { "-" } else { &st.last_error }
+    ));
+    out.push_str(&format!(
+        "play_cmds={} stop_cmds={} midi_events={} note_ons={} pcm_voices_started={}\n",
+        st.play_cmds, st.stop_cmds, st.midi_events, st.note_ons, st.voices_started
+    ));
+    out.push_str(&format!(
+        "rendered={rendered:.1}s wall={wall:.1}s ratio={:.2} peak_max={:.3}\n",
+        if wall > 0.5 { rendered / wall } else { 0.0 },
+        st.peak
+    ));
+    for e in &st.events {
+        out.push_str(e);
+        out.push('\n');
+    }
+    out
+}
+
+/// 打开默认输出：带错误回调（把流错误记下来），失败时退回 rodio 自带的多配置重试
+fn open_sink() -> Result<MixerDeviceSink, String> {
+    let first = DeviceSinkBuilder::from_default_device().and_then(|b| {
+        b.with_error_callback(|err| {
+            tracing::warn!("audio stream error: {err}");
+            with_stats(|st| {
+                st.stream_errors += 1;
+                st.last_error = err.to_string();
+            });
+            note(format!("stream error: {err}"));
+        })
+        .open_stream()
+    });
+    let sink = match first {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            note(format!("default sink failed ({e}); retrying with fallbacks"));
+            DeviceSinkBuilder::open_default_sink().map_err(|e2| format!("{e2}"))
+        }
+    }?;
+    let c = sink.config();
+    let info = format!("ok rate={} ch={} buf={:?} fmt={:?}", c.sample_rate(), c.channel_count(), c.buffer_size(), c.sample_format());
+    with_stats(|st| st.sink = info.clone());
+    tracing::info!("audio sink: {info}");
+    Ok(sink)
+}
+
+/// 「测试声音」：不经过游戏、音色库、游戏内音量，直接用同一条输出路径放三声短促的哔声。
+/// 立即返回；真正的播放在后台线程里（约 1.6 秒）。能听到 → 输出通路没问题，问题在游戏的声音数据/音色/游戏内设置；
+/// 听不到 → 手机媒体音量、静音、输出设备或系统对本应用的限制。
+pub fn play_test_tone() -> String {
+    std::thread::Builder::new()
+        .name("wie-audio-test".into())
+        .spawn(|| {
+            note("test tone: start".to_string());
+            let sink = match open_sink() {
+                Ok(s) => s,
+                Err(e) => {
+                    with_stats(|st| st.sink = format!("FAILED: {e}"));
+                    note(format!("test tone: cannot open output: {e}"));
+                    return;
+                }
+            };
+            let (tx, rx) = channel();
+            let (done_tx, done_rx) = channel();
+            let player = Player::connect_new(sink.mixer());
+            let mut engine = Engine::new(None, Some(rx), Some(done_tx));
+            engine.record_stats = false;
+            player.append(EngineSource::new(engine));
+            let _ = tx.send(Control::Backend(AudioCommand::Play { handle: u32::MAX as _, sequence: tone_sequence(), repeat: false }));
+            std::thread::sleep(Duration::from_millis(1800));
+            let _ = tx.send(Control::Shutdown);
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            drop(player);
+            drop(sink);
+            note("test tone: finished (3 beeps, 880/1100/1320 Hz)".to_string());
+        })
+        .map(|_| "started".to_string())
+        .unwrap_or_else(|e| format!("error:{e}"))
+}
+
+/// 三声哔：每声 300ms，间隔 100ms，带 5ms 淡入淡出（避免爆音），振幅约 0.5
+fn tone_sequence() -> Arc<AudioSequence> {
+    const RATE: u32 = 22050;
+    let events = [(0u64, 880.0f32), (400, 1100.0), (800, 1320.0)]
+        .iter()
+        .map(|&(time, freq)| {
+            let n = (RATE as usize * 300) / 1000;
+            let fade = (RATE as usize * 5) / 1000;
+            let samples = (0..n)
+                .map(|i| {
+                    let edge = i.min(n - 1 - i).min(fade) as f32 / fade as f32;
+                    ((i as f32 * freq * std::f32::consts::TAU / RATE as f32).sin() * 16000.0 * edge) as i16
+                })
+                .collect();
+            TimedAudioEvent { time, data: AudioEventData::Wave { channels: 1, sampling_rate: RATE, samples } }
+        })
+        .collect();
+    Arc::new(AudioSequence { duration: 1100, events })
+}
 
 /// 发给音频线程的控制消息
 enum Control {
@@ -59,6 +229,7 @@ pub struct AudioEngine {
 impl AudioEngine {
     pub fn new(soundfont_path: Option<&Path>) -> Self {
         tracing::info!("AudioEngine::new(soundfont: {soundfont_path:?})");
+        reset_stats();
 
         let soundfont = soundfont_path.and_then(|path| match load_soundfont(path) {
             Ok(sf) => {
@@ -68,6 +239,14 @@ impl AudioEngine {
             Err(e) => {
                 tracing::warn!("Failed to load soundfont {path:?}: {e} - MIDI will be silent");
                 None
+            }
+        });
+
+        with_stats(|st| {
+            st.soundfont = match (&soundfont, soundfont_path) {
+                (Some(_), _) => "loaded".to_string(),
+                (None, Some(p)) => format!("FAILED to load {p:?} (MIDI is silent)"),
+                (None, None) => "none given (MIDI is silent)".to_string(),
             }
         });
 
@@ -81,10 +260,11 @@ impl AudioEngine {
     }
 
     fn audio_thread(rx: Receiver<Control>, soundfont: Option<Arc<SoundFont>>) {
-        let output = match DeviceSinkBuilder::open_default_sink() {
+        let output = match open_sink() {
             Ok(x) => x,
             Err(e) => {
                 tracing::warn!("Failed to open audio output: {e} - audio disabled");
+                with_stats(|st| st.sink = format!("FAILED: {e}"));
                 while rx.recv().is_ok() {}
                 return;
             }
@@ -93,7 +273,9 @@ impl AudioEngine {
 
         let (done_tx, done_rx) = channel();
         let player = Player::connect_new(output.mixer());
-        player.append(EngineSource::new(Engine::new(soundfont.as_ref(), Some(rx), Some(done_tx))));
+        let mut engine = Engine::new(soundfont.as_ref(), Some(rx), Some(done_tx));
+        engine.record_stats = true;
+        player.append(EngineSource::new(engine));
 
         // 引擎收到 Shutdown（或发送端全部释放）后通知这里；然后释放 player 和输出，关闭 AAudio 流
         let _ = done_rx.recv();
@@ -224,6 +406,11 @@ struct Engine {
     /// 诊断：最近 5 秒输出的最大电平
     peak: f32,
     peak_frames: u64,
+    /// 是否把计数写进全局诊断（游戏的引擎写；测试音和单元测试的引擎不写）
+    record_stats: bool,
+    /// 还没并入全局诊断的计数（每秒并入一次）
+    pending_frames: u64,
+    pending_peak: f32,
     // 每块的临时缓冲
     left: Vec<f32>,
     right: Vec<f32>,
@@ -258,6 +445,9 @@ impl Engine {
             shut: false,
             peak: 0.0,
             peak_frames: 0,
+            record_stats: false,
+            pending_frames: 0,
+            pending_peak: 0.0,
             left: vec![0.0; BLOCK_FRAMES],
             right: vec![0.0; BLOCK_FRAMES],
             mix_left: vec![0.0; BLOCK_FRAMES],
@@ -287,10 +477,22 @@ impl Engine {
         while let Some(control) = self.pending.pop_front() {
             match control {
                 Control::Backend(AudioCommand::Play { handle, sequence, repeat }) => {
+                    if self.record_stats {
+                        let midi = sequence.events.iter().filter(|e| matches!(e.data, AudioEventData::Midi(_))).count();
+                        let wave = sequence.events.len() - midi;
+                        with_stats(|st| st.play_cmds += 1);
+                        note(format!("play handle={handle} events={} (midi={midi} wave={wave}) duration={}ms repeat={repeat}", sequence.events.len(), sequence.duration));
+                    }
                     self.stop(handle);
                     self.start(handle, sequence, repeat);
                 }
-                Control::Backend(AudioCommand::Stop { handle }) => self.stop(handle),
+                Control::Backend(AudioCommand::Stop { handle }) => {
+                    if self.record_stats {
+                        with_stats(|st| st.stop_cmds += 1);
+                        note(format!("stop handle={handle}"));
+                    }
+                    self.stop(handle)
+                }
                 Control::SetVolume { pcm, midi } => {
                     self.pcm_volume = pcm.clamp(0.0, 1.0);
                     self.midi_volume = midi.clamp(0.0, 1.0);
@@ -408,6 +610,13 @@ impl Engine {
             return;
         };
 
+        if self.record_stats {
+            let is_note_on = status & 0xf0 == 0x90 && data.get(2).copied().unwrap_or(0) > 0;
+            with_stats(|st| {
+                st.midi_events += 1;
+                st.note_ons += is_note_on as u64;
+            });
+        }
         let channel = status & 0x0f;
         self.playbacks[playback_index].channels |= 1 << channel;
         self.slots[slot].synth.process_midi_message(
@@ -429,6 +638,9 @@ impl Engine {
             return;
         }
 
+        if self.record_stats {
+            with_stats(|st| st.voices_started += 1);
+        }
         if self.voices.len() >= MAX_PCM_VOICES {
             self.voices.remove(0);
         }
@@ -612,9 +824,28 @@ impl Engine {
             for i in 0..BLOCK_FRAMES {
                 chunk[i * 2] = self.mix_left[i].clamp(-1.0, 1.0);
                 chunk[i * 2 + 1] = self.mix_right[i].clamp(-1.0, 1.0);
-                self.peak = self.peak.max(chunk[i * 2].abs()).max(chunk[i * 2 + 1].abs());
+                let level = chunk[i * 2].abs().max(chunk[i * 2 + 1].abs());
+                self.peak = self.peak.max(level);
+                self.pending_peak = self.pending_peak.max(level);
             }
             self.peak_frames += BLOCK_FRAMES as u64;
+            if self.record_stats {
+                self.pending_frames += BLOCK_FRAMES as u64;
+                if self.pending_frames >= SAMPLE_RATE as u64 {
+                    let (frames, peak) = (self.pending_frames, self.pending_peak);
+                    self.pending_frames = 0;
+                    self.pending_peak = 0.0;
+                    with_stats(|st| {
+                        let now = Instant::now();
+                        // 第一次并入时已经渲染了 frames 帧：把起点往前推，算速度才不偏
+                        let begin = now.checked_sub(Duration::from_secs_f32(frames as f32 / SAMPLE_RATE as f32)).unwrap_or(now);
+                        st.first_render.get_or_insert(begin);
+                        st.last_render = Some(now);
+                        st.frames += frames;
+                        st.peak = st.peak.max(peak);
+                    });
+                }
+            }
             if self.peak_frames >= SAMPLE_RATE as u64 * 5 {
                 if !self.playbacks.is_empty() || !self.voices.is_empty() {
                     tracing::info!("audio: level peak={:.3} playbacks={} pcm_voices={} midi_vol={} pcm_vol={}", self.peak, self.playbacks.len(), self.voices.len(), self.midi_volume, self.pcm_volume);
@@ -796,9 +1027,37 @@ mod tests {
         play(&mut engine, 1, wave_sequence(2000, 0), false);
         render_ms(&mut engine, 50);
         play(&mut engine, 1, wave_sequence(60, 0), false);
-        render_ms(&mut engine, 30);
+        // 新的一段 60ms 要先播完，再量“上一次有没有被叠着继续响”
+        render_ms(&mut engine, 80);
         let tail = render_ms(&mut engine, 300);
         assert!(rms(&tail) < 1e-4, "重播应当替换上一次，而不是叠加");
+    }
+
+    #[test]
+    fn test_tone_is_three_audible_beeps_that_end() {
+        let mut engine = Engine::new(None, None, None);
+        play(&mut engine, 7, tone_sequence(), false);
+        let out = render_ms(&mut engine, 1500);
+        let at = |ms: u64| rms(&out[ms_to_frames(ms) as usize * 2..ms_to_frames(ms + 20) as usize * 2]);
+        for beat in 0..3 {
+            assert!(at(beat * 400 + 100) > 0.1, "第 {beat} 声哔没有响");
+        }
+        // 哔与哔之间的空隙是静音的，整段结束后也是静音
+        assert!(at(340) < 1e-3, "空隙应当静音");
+        assert!(at(1300) < 1e-3, "结束后应当静音");
+        let peak = out.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!((0.3..0.7).contains(&peak), "振幅应当适中，峰值 {peak}");
+    }
+
+    #[test]
+    fn diag_report_has_the_sections_the_log_needs() {
+        reset_stats();
+        with_stats(|st| st.sink = "ok rate=48000 ch=2".to_string());
+        note("play handle=1 events=7".to_string());
+        let r = diag_report();
+        for key in ["sink: ok rate=48000", "soundfont:", "stream_errors=0", "play_cmds=0", "rendered=0.0s", "play handle=1 events=7"] {
+            assert!(r.contains(key), "诊断里缺少 {key}：\n{r}");
+        }
     }
 
     #[test]
