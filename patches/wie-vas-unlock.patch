@@ -1,3 +1,15 @@
+diff --git a/wie-backend/src/lib.rs b/wie-backend/src/lib.rs
+--- a/wie-backend/src/lib.rs
++++ b/wie-backend/src/lib.rs
+@@ -22,7 +22,7 @@
+     platform::{Filesystem, Platform},
+     screen::Screen,
+     storage_request::StorageRequest,
+-    system::{Event, FilesystemOverlay, KeyCode, System, normalize_guest_path},
++    system::{Event, FilesystemOverlay, KeyCode, System, VirtualNet, normalize_guest_path},
+     task::YieldFuture,
+     task_runner::{DefaultTaskRunner, TaskRunner},
+     time::Instant,
 diff --git a/wie-backend/src/system.rs b/wie-backend/src/system.rs
 --- a/wie-backend/src/system.rs
 +++ b/wie-backend/src/system.rs
@@ -46,7 +58,7 @@ diff --git a/wie-backend/src/system/virtual_net.rs b/wie-backend/src/system/virt
 new file mode 100644
 --- /dev/null
 +++ b/wie-backend/src/system/virtual_net.rs
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,219 @@
 +use alloc::{
 +    collections::VecDeque,
 +    string::{String, ToString},
@@ -57,6 +69,8 @@ new file mode 100644
 +
 +use hashbrown::HashMap;
 +use spin::{Mutex, RwLock};
++
++static GLOBAL_RULES: RwLock<Vec<(Vec<u8>, Vec<u8>)>> = RwLock::new(Vec::new());
 +
 +struct VirtualSocket {
 +    target: String,
@@ -92,7 +106,7 @@ new file mode 100644
 +impl VirtualNet {
 +    pub fn new() -> Self {
 +        let default_rules = vec![
-+            (b"CASH|".to_vec(), b"SASH\x00\x00".to_vec()),
++            (b"CASH|".to_vec(), b"\x00\x04SASH".to_vec()),
 +            (b"CKN_C|".to_vec(), b"\x00\x02OK".to_vec()),
 +            (b"IR2\t".to_vec(), b"IROK\x00\x00".to_vec()),
 +            (b"IR2 ".to_vec(), b"IROK\x00\x00".to_vec()),
@@ -147,7 +161,18 @@ new file mode 100644
 +        true
 +    }
 +
++    pub fn set_global_rules(rules: Vec<(Vec<u8>, Vec<u8>)>) {
++        *GLOBAL_RULES.write() = rules;
++    }
++
 +    fn match_response(&self, url: &str, payload: &[u8]) -> Option<Vec<u8>> {
++        let global = GLOBAL_RULES.read();
++        for (pat, resp) in global.iter() {
++            if contains_bytes(payload, pat) || contains_bytes(url.as_bytes(), pat) {
++                return Some(resp.clone());
++            }
++        }
++        drop(global);
 +        let rules = self.rules.read();
 +        for (pat, resp) in rules.iter() {
 +            if contains_bytes(payload, pat) || contains_bytes(url.as_bytes(), pat) {

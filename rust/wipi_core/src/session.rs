@@ -124,6 +124,58 @@ fn key_name(key: KeyCode) -> &'static str {
     KEY_NAMES.iter().copied().find(|n| parse_key(n) == Some(key)).unwrap_or("?")
 }
 
+fn parse_vnet_value(val: &str) -> Option<Vec<u8>> {
+    let val = val.trim();
+    if let Some(hex) = val.strip_prefix("hex:") {
+        let clean: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
+        if clean.len() % 2 != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(clean.len() / 2);
+        for i in (0..clean.len()).step_by(2) {
+            out.push(u8::from_str_radix(&clean[i..i + 2], 16).ok()?);
+        }
+        Some(out)
+    } else if let Some(ascii) = val.strip_prefix("ascii:") {
+        Some(ascii.as_bytes().to_vec())
+    } else if let Some(text) = val.strip_prefix("cstr:") {
+        let mut v = text.as_bytes().to_vec();
+        v.push(0);
+        Some(v)
+    } else {
+        Some(val.as_bytes().to_vec())
+    }
+}
+
+fn load_vnet_rules_from_file() {
+    let paths = [
+        "/storage/emulated/0/WIPI Emulator/vnet_rules.txt",
+        "/sdcard/WIPI Emulator/vnet_rules.txt",
+    ];
+    for path in paths {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let mut rules = Vec::new();
+            for line in content.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((pat, resp)) = line.split_once('=') {
+                    let pat = pat.trim();
+                    if !pat.is_empty() {
+                        if let Some(bytes) = parse_vnet_value(resp) {
+                            rules.push((pat.as_bytes().to_vec(), bytes));
+                        }
+                    }
+                }
+            }
+            tracing::info!("vnet: loaded {} custom rules from {path}", rules.len());
+            wie_backend::VirtualNet::set_global_rules(rules);
+            return;
+        }
+    }
+}
+
 fn emulator_thread(
     platform: Arc<MobilePlatform>,
     filename: String,
@@ -137,6 +189,7 @@ fn emulator_thread(
     error: Arc<Mutex<Option<SessionError>>>,
 ) {
     raise_thread_priority();
+    load_vnet_rules_from_file();
 
     // 游戏加载阶段的 panic 以前会让线程悄悄死掉（界面只是卡住）：这里接住，当作“加载失败”报给界面，并写进日志
     let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
