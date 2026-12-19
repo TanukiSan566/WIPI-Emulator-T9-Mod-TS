@@ -255,13 +255,53 @@ new file mode 100644
 diff --git a/wie-ktf/src/runtime/wipi_c/method_table.rs b/wie-ktf/src/runtime/wipi_c/method_table.rs
 --- a/wie-ktf/src/runtime/wipi_c/method_table.rs
 +++ b/wie-ktf/src/runtime/wipi_c/method_table.rs
-@@ -327,25 +327,25 @@
-         gen_stub(8, "MC_netGetMaxPacketLength"),
-         gen_stub(9, "MC_netSocketSendTo"),
-         gen_stub(10, "MC_netSocketRcvFrom"),
+@@ -299,23 +299,16 @@
+     ]
+ }
+ 
+-async fn net_reserved1(_: &mut dyn WIPICContext, fd: i32, address: u32, port: u32, a3: u32, cb: u32, param: u32) -> Result<i32> {
+-    tracing::warn!("stub MC_netReserved1({fd}, {address:#x}, {port}, {a3:#x}, {cb:#x}, {param:#x})");
+-    Ok(-1)
+-}
+-
+-async fn net_reserved2(_: &mut dyn WIPICContext, fd: i32, buffer: u32, length: i32) -> Result<i32> {
+-    tracing::warn!("stub MC_netReserved2({fd}, {buffer:#x}, {length})");
+-    Ok(-1)
+-}
+-
+-async fn net_reserved3(_: &mut dyn WIPICContext, fd: i32, buffer: u32, length: i32) -> Result<i32> {
+-    tracing::warn!("stub MC_netReserved3({fd}, {buffer:#x}, {length})");
+-    Ok(-1)
++fn gen_net_ext_stub(slot: u32) -> WIPICMethodBody {
++    let body = move |_: &mut dyn WIPICContext, a0: WIPICWord, a1: WIPICWord, a2: WIPICWord, a3: WIPICWord| async move {
++        tracing::warn!("vnet: stub net slot {slot}({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}) -> 0");
++        Ok::<i32, _>(0)
++    };
++    body.into_body()
+ }
+ 
+ pub fn get_net_method_table() -> Vec<WIPICMethodBody> {
+-    vec![
++    let mut table = vec![
+         net::connect.into_body(),
+         net::close.into_body(),
+         net::socket.into_body(),
+@@ -323,33 +316,37 @@
+         net::socket_write.into_body(),
+         net::socket_read.into_body(),
+         net::socket_close.into_body(),
+-        gen_stub(7, "MC_netSocketBind"),
+-        gen_stub(8, "MC_netGetMaxPacketLength"),
+-        gen_stub(9, "MC_netSocketSendTo"),
+-        gen_stub(10, "MC_netSocketRcvFrom"),
 -        gen_stub(11, "MC_netGetHostAddr"),
+-        gen_stub(12, "MC_netSocketAccept"),
++        net::socket_bind.into_body(),
++        net::get_max_packet_length.into_body(),
++        net::socket_write.into_body(),
++        net::socket_read.into_body(),
 +        net::get_host_addr.into_body(),
-         gen_stub(12, "MC_netSocketAccept"),
++        gen_net_ext_stub(12),
          net::set_read_callback.into_body(),
          net::set_write_callback.into_body(),
 -        gen_stub(15, "MC_netHttpOpen"),
@@ -279,6 +319,10 @@ diff --git a/wie-ktf/src/runtime/wipi_c/method_table.rs b/wie-ktf/src/runtime/wi
 -        gen_stub(27, "MC_netHttpGetType"),
 -        gen_stub(28, "MC_netHttpGetEncoding"),
 -        gen_stub(29, "MC_netHttpClose"),
+-        net_reserved1.into_body(),
+-        net_reserved2.into_body(),
+-        net_reserved3.into_body(),
+-    ]
 +        net::http_open.into_body(),
 +        net::http_connect.into_body(),
 +        net::http_set_request_method.into_body(),
@@ -294,10 +338,18 @@ diff --git a/wie-ktf/src/runtime/wipi_c/method_table.rs b/wie-ktf/src/runtime/wi
 +        net::http_get_type.into_body(),
 +        net::http_get_encoding.into_body(),
 +        net::http_close.into_body(),
-         net_reserved1.into_body(),
-         net_reserved2.into_body(),
-         net_reserved3.into_body(),
-@@ -402,6 +402,11 @@
++        net::reserved1.into_body(),
++        net::reserved2.into_body(),
++        net::reserved3.into_body(),
++    ];
++    for slot in 33..64u32 {
++        table.push(gen_net_ext_stub(slot));
++    }
++    table
+ }
+ 
+ fn gen_unk_stub(id: u32, index: u32) -> WIPICMethodBody {
+@@ -402,6 +399,11 @@
  
  pub fn get_stub_method_table(interface: WIPICWord) -> Vec<WIPICMethodBody> {
      (0..64).map(|_| gen_stub(interface, "stub")).collect::<Vec<_>>()
@@ -309,7 +361,7 @@ diff --git a/wie-ktf/src/runtime/wipi_c/method_table.rs b/wie-ktf/src/runtime/wi
  }
  
  pub fn get_method_body(table_id: WIPICTableId, function_id: u16) -> Option<WIPICMethodBody> {
-@@ -451,7 +456,7 @@
+@@ -451,7 +453,7 @@
              WIPICKernelMethodId::Reserved9 => Some(gen_stub(41, "MC_knlReserved9")),
              WIPICKernelMethodId::Reserved10 => Some(gen_stub(42, "MC_knlReserved10")),
              WIPICKernelMethodId::Reserved11 => Some(gen_stub(43, "MC_knlReserved11")),
@@ -510,7 +562,7 @@ diff --git a/wie-midp/src/classes/net/wie/virtual_http.rs b/wie-midp/src/classes
 new file mode 100644
 --- /dev/null
 +++ b/wie-midp/src/classes/net/wie/virtual_http.rs
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,379 @@
 +use jvm::{Array, ClassInstanceRef, Jvm, Result, runtime::JavaLangString};
 +use jvm_class_proto::{java_class, java_methods};
 +use rustjava_runtime::classes::java::{
@@ -613,12 +665,13 @@ new file mode 100644
 +    }
 +
 +    #[method(name = "write", public)]
-+    async fn write_array_full(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>, buf: ClassInstanceRef<Array<i8>>) -> Result<()> {
++    async fn write_array_full(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>, buf: ClassInstanceRef<Array<i8>>) -> Result<i32> {
 +        if buf.is_null() {
 +            return Err(jvm.exception("java/lang/NullPointerException", "buf is null").await);
 +        }
 +        let len = jvm.array_length(&buf).await? as i32;
-+        Self::write_array(jvm, context, this, buf, 0, len).await
++        Self::write_array(jvm, context, this, buf, 0, len).await?;
++        Ok(len)
 +    }
 +
 +    #[method(name = "write", public)]
@@ -966,7 +1019,7 @@ diff --git a/wie-skvm/src/classes/com/skt/m/sms.rs b/wie-skvm/src/classes/com/sk
 diff --git a/wie-wipi-c/src/api/net.rs b/wie-wipi-c/src/api/net.rs
 --- a/wie-wipi-c/src/api/net.rs
 +++ b/wie-wipi-c/src/api/net.rs
-@@ -1,82 +1,247 @@
+@@ -1,82 +1,294 @@
 -use alloc::{boxed::Box, vec::Vec};
 +use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 +use core::str;
@@ -1011,7 +1064,8 @@ diff --git a/wie-wipi-c/src/api/net.rs b/wie-wipi-c/src/api/net.rs
 +        }
 +    }
 +    let [a, b, c, d] = address.to_le_bytes();
-+    format!("{a}.{b}.{c}.{d}:{port}")
++    let be_port = (port as u16).swap_bytes();
++    format!("{a}.{b}.{c}.{d}:{port} (be={be_port})")
 +}
 +
  pub async fn connect(context: &mut dyn WIPICContext, cb: WIPICWord, param: WIPICWord) -> Result<i32> {
@@ -1074,6 +1128,15 @@ diff --git a/wie-wipi-c/src/api/net.rs b/wie-wipi-c/src/api/net.rs
 +    let fd = context.system().virtual_net().open_socket();
 +    tracing::info!("vnet: MC_netSocket({domain}, {socket_type}) -> fd={fd}");
 +    Ok(fd)
++}
++
++pub async fn socket_bind(_context: &mut dyn WIPICContext, fd: i32, address: WIPICWord, port: WIPICWord) -> Result<i32> {
++    tracing::info!("vnet: MC_netSocketBind(fd={fd}, addr={address:#x}, port={port}) -> 0");
++    Ok(0)
++}
++
++pub async fn get_max_packet_length(_context: &mut dyn WIPICContext, _fd: i32) -> Result<i32> {
++    Ok(1460)
  }
  
  pub async fn socket_connect(
@@ -1121,6 +1184,43 @@ diff --git a/wie-wipi-c/src/api/net.rs b/wie-wipi-c/src/api/net.rs
 +        spawn_net_cb(context, cb, vec![fd as u32, 0, param])?;
 +    }
 +    Ok(0)
++}
++
++pub async fn reserved1(
++    context: &mut dyn WIPICContext,
++    fd: i32,
++    address: WIPICWord,
++    port: WIPICWord,
++    a3: WIPICWord,
++    cb: WIPICWord,
++    param: WIPICWord,
++) -> Result<i32> {
++    tracing::info!("vnet: MC_netReserved1(fd={fd}, addr={address:#x}, port={port}, a3={a3:#x}, cb={cb:#x}, param={param:#x})");
++    socket_connect(context, fd, address, port, cb, param).await
++}
++
++pub async fn reserved2(context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
++    if buffer != 0 && length > 0 {
++        let probe_len = (length as usize).min(32);
++        let mut probe = vec![0u8; probe_len];
++        let _ = context.read_bytes(buffer, &mut probe);
++        tracing::info!("vnet: MC_netReserved2(fd={fd}, buf={buffer:#x}, len={length}) pre={:02x?}", probe);
++    } else {
++        tracing::info!("vnet: MC_netReserved2(fd={fd}, buf={buffer:#x}, len={length})");
++    }
++    socket_write(context, fd, buffer, length).await
++}
++
++pub async fn reserved3(context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
++    if buffer != 0 && length > 0 {
++        let probe_len = (length as usize).min(32);
++        let mut probe = vec![0u8; probe_len];
++        let _ = context.read_bytes(buffer, &mut probe);
++        tracing::info!("vnet: MC_netReserved3(fd={fd}, buf={buffer:#x}, len={length}) pre={:02x?}", probe);
++    } else {
++        tracing::info!("vnet: MC_netReserved3(fd={fd}, buf={buffer:#x}, len={length})");
++    }
++    socket_read(context, fd, buffer, length).await
 +}
 +
 +pub async fn socket_write(context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
