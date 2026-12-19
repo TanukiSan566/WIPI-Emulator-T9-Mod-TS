@@ -195,8 +195,14 @@ fn same_prefix(p: char, t: &str) -> Option<usize> {
 /// 这些片段不在导出的编号里，用这种整行写出原文的形式补进译文库。原文里的换行写 `\n`。
 fn parse_glossary(line: &str) -> Option<(String, &str)> {
     let rest = line.trim_start_matches(['\u{feff}', ' ', '\t']).strip_prefix(['@', '＠'])?;
-    let sep = rest.find(['=', '＝'])?;
-    let key = unescape(rest[..sep].trim_matches([' ', '\t']));
+    // 原文里本身带 `=` 时写成 `\=`（如 `(100원 \= 1 KOIN)`）；分隔符是第一个没有被转义的 `=`
+    let mut prev_backslash = false;
+    let sep = rest.char_indices().find(|&(_, c)| {
+        let hit = matches!(c, '=' | '＝') && !prev_backslash;
+        prev_backslash = c == '\\' && !prev_backslash;
+        hit
+    })?.0;
+    let key = unescape(rest[..sep].trim_matches([' ', '\t'])).replace("\\=", "=");
     let value = &rest[sep..];
     let value = &value[value.chars().next()?.len_utf8()..];
     (!key.is_empty()).then_some((key, value))
@@ -342,6 +348,15 @@ mod tests {
         import_numbered(&dir, "zh-CN", &out).unwrap();
         assert_eq!(Cache::open(&dir, "zh-CN").get(body).as_deref(), Some("这么强势，可是很难嫁出去的哦。"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glossary_key_may_contain_escaped_equals() {
+        let (k, v) = parse_glossary("@(100원 \\= 1 KOIN)||KOIN이 부족합니다.=(100元 = 1 KOIN)||KOIN不足。").unwrap();
+        assert_eq!(k, "(100원 = 1 KOIN)||KOIN이 부족합니다.");
+        assert_eq!(v, "(100元 = 1 KOIN)||KOIN不足。");
+        let (k, v) = parse_glossary("@건=姜").unwrap();
+        assert_eq!((k.as_str(), v), ("건", "姜"));
     }
 
     #[test]

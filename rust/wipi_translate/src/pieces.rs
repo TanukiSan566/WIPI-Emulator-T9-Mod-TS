@@ -48,6 +48,10 @@ pub struct Pieces {
     /// 去掉空白后的原文，排序（用来判断“正在逐字打出的对白”）
     sorted: Vec<String>,
     templates: HashMap<String, Template>,
+    /// `%d` 模板：(原文各段, 译文各段)，原文已去空白
+    printf: Vec<(Vec<String>, Vec<String>)>,
+    /// 菜单单项（整词精确匹配）：去空白的原文 -> 译文
+    items: HashMap<String, String>,
     state: Mutex<State>,
 }
 
@@ -98,6 +102,8 @@ impl Pieces {
     pub fn new(entries: &[(String, String)]) -> Self {
         let mut segs = Vec::new();
         let mut templates = HashMap::new();
+        let mut printf: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        let mut items: HashMap<String, String> = HashMap::new();
         let mut add = |src: &str, trans: &str| {
             if trans.trim().is_empty() || !has_hangul(src) {
                 return;
@@ -116,6 +122,19 @@ impl Pieces {
             segs.push(Seg { src: sq, trans: trans.chars().collect() });
         };
         for (o, t) in entries {
+            if o.contains("%d") && t.contains("%d") && o.matches("%d").count() == t.matches("%d").count() {
+                let sq: String = o.chars().filter(|c| !c.is_whitespace()).collect();
+                printf.push((sq.split("%d").map(String::from).collect(), t.split("%d").map(String::from).collect()));
+            }
+            // 菜单项：游戏把 `사용하기,버리기,0 등록` 一项一项分开画
+            let (op, tp): (Vec<&str>, Vec<&str>) = (o.split(',').collect(), t.split(',').collect());
+            if op.len() > 1 && op.len() == tp.len() && op.iter().all(|x| x.chars().count() <= 16 && !x.contains(['.', '?', '!'])) {
+                for (po, pt) in op.iter().zip(&tp) {
+                    if has_hangul(po) && !pt.trim().is_empty() {
+                        items.entry(squeeze(po).iter().collect()).or_insert_with(|| pt.trim().to_string());
+                    }
+                }
+            }
             if o.contains('/') && t.contains('/') && o.split('/').count() == t.split('/').count() && o.split('/').count() > 2 {
                 for (po, pt) in o.split('/').zip(t.split('/')) {
                     add(strip_marker(po), strip_marker(pt));
@@ -127,7 +146,7 @@ impl Pieces {
         let mut sorted: Vec<String> = segs.iter().map(|s| s.src.iter().collect()).collect();
         sorted.sort();
         sorted.dedup();
-        Self { segs, sorted, templates, state: Mutex::new(State::default()) }
+        Self { segs, sorted, templates, printf, items, state: Mutex::new(State::default()) }
     }
 
     /// 切分点：原文第 `x` 个字对应译文的哪里
@@ -200,6 +219,9 @@ impl Pieces {
             return None;
         }
         let key: String = tc.iter().collect();
+        if let Some(t) = self.items.get(&key) {
+            return Some(t.clone());
+        }
         let mut st = self.state.lock().unwrap();
         let cands = self.candidates(&mut st, &key, &tc);
         // ① 紧跟在最近某句的上一行之后
@@ -222,7 +244,32 @@ impl Pieces {
             return Some(self.slice(si, p, n));
         }
         drop(st);
-        self.with_number(text)
+        self.with_number(text).or_else(|| self.with_printf(text))
+    }
+
+    /// 带 `%d` 的句子：数字原样填回译文模板
+    fn with_printf(&self, text: &str) -> Option<String> {
+        let sq: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        'outer: for (sp, tp) in &self.printf {
+            let Some(mut rest) = sq.strip_prefix(sp[0].as_str()) else { continue };
+            let mut out = tp[0].clone();
+            for i in 1..sp.len() {
+                let n = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+                if n == 0 {
+                    continue 'outer;
+                }
+                out.push_str(&rest[..n]);
+                match rest[n..].strip_prefix(sp[i].as_str()) {
+                    Some(r) => rest = r,
+                    None => continue 'outer,
+                }
+                out.push_str(&tp[i]);
+            }
+            if rest.is_empty() {
+                return Some(out);
+            }
+        }
+        None
     }
 
     /// 被折到下一行的不含韩文的残片（句尾的 `.` `!!` `~`，或一串数字、英文）：紧接在上一行之后时，给出译文里对应的那一段
@@ -334,6 +381,14 @@ mod tests {
         let p = pieces(&[("남은 포인트 3", "剩余点数 3"), ("레벨 업 포인트", "升级点数")]);
         assert_eq!(p.resolve("남은 포인트 15").as_deref(), Some("剩余点数 15"));
         assert_eq!(p.resolve("레벨"), None);
+    }
+
+    #[test]
+    fn menu_items_and_printf_templates() {
+        let p = pieces(&[("사용하기,버리기,0 등록,# 등록", "使用,丢弃,0 登记,# 登记"), ("현금 %d원(%d KOIN)이 필요합니다.", "需要现金%d元(%d KOIN)。")]);
+        assert_eq!(p.resolve("버리기").as_deref(), Some("丢弃"));
+        assert_eq!(p.resolve("0 등록").as_deref(), Some("0 登记"));
+        assert_eq!(p.resolve("현금 200원(2 KOIN)이 필요합니다.").as_deref(), Some("需要现金200元(2 KOIN)。"));
     }
 
     #[test]

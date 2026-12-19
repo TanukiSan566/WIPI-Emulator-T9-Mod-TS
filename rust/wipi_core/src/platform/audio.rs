@@ -221,6 +221,9 @@ struct Engine {
     pcm_volume: f32,
     midi_volume: f32,
     shut: bool,
+    /// 诊断：最近 5 秒输出的最大电平
+    peak: f32,
+    peak_frames: u64,
     // 每块的临时缓冲
     left: Vec<f32>,
     right: Vec<f32>,
@@ -253,6 +256,8 @@ impl Engine {
             pcm_volume: 1.0,
             midi_volume: 1.0,
             shut: false,
+            peak: 0.0,
+            peak_frames: 0,
             left: vec![0.0; BLOCK_FRAMES],
             right: vec![0.0; BLOCK_FRAMES],
             mix_left: vec![0.0; BLOCK_FRAMES],
@@ -607,6 +612,15 @@ impl Engine {
             for i in 0..BLOCK_FRAMES {
                 chunk[i * 2] = self.mix_left[i].clamp(-1.0, 1.0);
                 chunk[i * 2 + 1] = self.mix_right[i].clamp(-1.0, 1.0);
+                self.peak = self.peak.max(chunk[i * 2].abs()).max(chunk[i * 2 + 1].abs());
+            }
+            self.peak_frames += BLOCK_FRAMES as u64;
+            if self.peak_frames >= SAMPLE_RATE as u64 * 5 {
+                if !self.playbacks.is_empty() || !self.voices.is_empty() {
+                    tracing::info!("audio: level peak={:.3} playbacks={} pcm_voices={} midi_vol={} pcm_vol={}", self.peak, self.playbacks.len(), self.voices.len(), self.midi_volume, self.pcm_volume);
+                }
+                self.peak = 0.0;
+                self.peak_frames = 0;
             }
         }
     }

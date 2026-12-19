@@ -123,6 +123,30 @@ impl TextHook for TranslateHook {
 }
 
 impl TranslateHook {
+    /// `名称 X 数量` / `名称 数量`
+    fn compound(&self, text: &str) -> Option<String> {
+        let cs: Vec<char> = text.trim().chars().collect();
+        let mut end = cs.len();
+        while end > 0 && cs[end - 1].is_ascii_digit() {
+            end -= 1;
+        }
+        if end == 0 || end == cs.len() {
+            return None;
+        }
+        let num: String = cs[end..].iter().collect();
+        let head: String = cs[..end].iter().collect();
+        let head = head.trim_end();
+        let (name, times) = match head.strip_suffix(['X', 'x', '×']) {
+            Some(n) => (n.trim_end(), true),
+            None => (head, false),
+        };
+        if !name.chars().any(|c| ('가'..='힣').contains(&c)) {
+            return None;
+        }
+        let t = self.svc.cache.get(name).filter(|t| !t.is_empty())?;
+        Some(if times { format!("{t} X {num}") } else { format!("{t} {num}") })
+    }
+
     /// 一段文字（整句）的译文；没有就 `None`（画原文）
     fn translate_text(&self, text: &str) -> Option<String> {
         let cfg = &self.svc.cfg;
@@ -154,6 +178,11 @@ impl TranslateHook {
         }
         // 游戏自己折行后的一行：取整句译文里对应的那一段
         if let Some(t) = self.pieces.resolve(text) {
+            self.diag.note("PIECE", text);
+            return Some(t);
+        }
+        // 游戏在名称后面拼了数量（`소형체력포션 X 5`、`교복바지 1`）：名称查译文，数量原样接上
+        if let Some(t) = self.compound(text) {
             self.diag.note("PIECE", text);
             return Some(t);
         }
