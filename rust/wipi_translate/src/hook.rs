@@ -8,7 +8,7 @@ use std::{
 use wie_backend::canvas::{Font, RunAction, TextHook};
 
 use crate::{
-    codes::Coded,
+    codes::{self, Coded},
     diag::Diag,
     lang,
     pieces::Pieces,
@@ -143,6 +143,14 @@ impl TranslateHook {
         if let Some((t, _)) = self.coded.lookup(text, text) {
             self.diag.note("CODE", text);
             return Some(t);
+        }
+        // 游戏把控制码留在了这一段的前后（`월드맵&0`），而译文库里存的是不带控制码的词（`월드맵`）
+        if codes::has_code(text) {
+            let plain = codes::strip(text);
+            if let Some(t) = self.svc.cache.get(plain.trim()).filter(|t| !t.is_empty()) {
+                self.diag.note("CODE", text);
+                return Some(codes::strip(&t));
+            }
         }
         // 游戏自己折行后的一行：取整句译文里对应的那一段
         if let Some(t) = self.pieces.resolve(text) {

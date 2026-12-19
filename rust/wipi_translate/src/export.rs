@@ -184,6 +184,24 @@ fn parse_line(line: &str) -> Option<(usize, &str)> {
     Some((id, &value[value.chars().next()?.len_utf8()..]))
 }
 
+/// 译者常把长度字节当成标点抄进译文：ASCII 的 `(`、`!` 被换成全角的 `（`、`！`。算同一个字符
+fn same_prefix(p: char, t: &str) -> Option<usize> {
+    let first = t.chars().next()?;
+    let full = ('!'..='~').contains(&p).then(|| char::from_u32(p as u32 - '!' as u32 + '！' as u32)).flatten();
+    (first == p || Some(first) == full).then_some(first.len_utf8())
+}
+
+/// 补充词条：`@原文=译文`。游戏有时把一句话拆成几段分别画（单字名牌、页尾的“예”“아니오”、拼出来的任务提示），
+/// 这些片段不在导出的编号里，用这种整行写出原文的形式补进译文库。原文里的换行写 `\n`。
+fn parse_glossary(line: &str) -> Option<(String, &str)> {
+    let rest = line.trim_start_matches(['\u{feff}', ' ', '\t']).strip_prefix(['@', '＠'])?;
+    let sep = rest.find(['=', '＝'])?;
+    let key = unescape(rest[..sep].trim_matches([' ', '\t']));
+    let value = &rest[sep..];
+    let value = &value[value.chars().next()?.len_utf8()..];
+    (!key.is_empty()).then_some((key, value))
+}
+
 /// 译文写成 `<空>` / `[空]` / `（空）` 表示这一句不显示任何字
 fn is_hide_marker(t: &str) -> bool {
     matches!(t.trim(), "<空>" | "<empty>" | "[空]" | "【空】" | "（空）" | "(空)")
@@ -224,7 +242,7 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
         }
         // 译者常把长度字节当成标点抄进译文开头（`*不过比起上次…`）：游戏画的原文不带它，译文也不该带，否则画面上多一个杂符
         let t = match (original.chars().next(), strip_len_prefix(original)) {
-            (Some(p), Some(_)) if t.starts_with(p) => &t[p.len_utf8()..],
+            (Some(p), Some(_)) => same_prefix(p, t).map_or(t, |n| &t[n..]),
             _ => t,
         };
         let value = if hide { "" } else { t };
@@ -237,6 +255,20 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
             }
         }
         if wrote {
+            changed += 1;
+        }
+    }
+    // 补充词条（见 parse_glossary）：原文直接写在行里，不需要编号
+    for (key, value) in text.lines().filter_map(parse_glossary) {
+        let t = unescape(&value.replace("＼n", "\\n").replace("\\ n", "\\n"));
+        let t = t.trim_end_matches('\r');
+        let value = if is_hide_marker(t) { "" } else { t };
+        if value.is_empty() && !is_hide_marker(t) {
+            continue;
+        }
+        matched += 1;
+        if cache.get(&key).as_deref() != Some(value) {
+            cache.put(&key, value);
             changed += 1;
         }
     }
@@ -289,6 +321,48 @@ mod tests {
         assert_eq!(cache.get(body).as_deref(), Some("你..难道不好奇梦的事吗"));
         // 没有前缀的原文：译文开头不动
         assert_eq!(cache.get("게임 시작").as_deref(), Some("开始游戏"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_width_copy_of_the_length_prefix_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("wipi_fw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let body = "그렇게 기가 세면 시집가기는 힘들다고요.";
+        let prefix = char::from((EUC_KR.encode(body).0.len() + 1) as u8);
+        {
+            let r = Recorder::open(&dir);
+            r.record(&format!("{prefix}{body}"));
+        }
+        let game = zip_with("inner.jar", &zip_with("data.bin", &[0u8, 1, 2]));
+        let out = dir.join("out.txt");
+        export_numbered(&dir, &game, &out).unwrap();
+        // `(` 被抄成全角 `（`
+        fs::write(&out, "0.0001=（这么强势，可是很难嫁出去的哦。\n").unwrap();
+        import_numbered(&dir, "zh-CN", &out).unwrap();
+        assert_eq!(Cache::open(&dir, "zh-CN").get(body).as_deref(), Some("这么强势，可是很难嫁出去的哦。"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glossary_lines_need_no_number() {
+        let dir = std::env::temp_dir().join(format!("wipi_gl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let r = Recorder::open(&dir);
+            r.record("게임 시작");
+        }
+        let game = zip_with("inner.jar", &zip_with("data.bin", &[0u8, 1, 2]));
+        let out = dir.join("out.txt");
+        export_numbered(&dir, &game, &out).unwrap();
+        fs::write(&out, "0.0001=开始游戏\n@건=姜\n＠ 예 ＝是\n@요.=<空>\n@빈칸=\n@줄\\n바꿈=第一行\\n第二行\n").unwrap();
+        assert_eq!(import_numbered(&dir, "zh-CN", &out).unwrap(), (5, 5));
+        let cache = Cache::open(&dir, "zh-CN");
+        assert_eq!(cache.get("건").as_deref(), Some("姜"));
+        assert_eq!(cache.get("예").as_deref(), Some("是"));
+        assert_eq!(cache.get("요.").as_deref(), Some(""));
+        assert_eq!(cache.get("빈칸"), None);
+        assert_eq!(cache.get("줄\n바꿈").as_deref(), Some("第一行\n第二行"));
         let _ = fs::remove_dir_all(&dir);
     }
 

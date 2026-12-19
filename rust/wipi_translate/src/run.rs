@@ -17,6 +17,14 @@ pub enum Cls {
     Cont { replaced: bool },
 }
 
+/// 游戏折行时会跳过行尾的空格/换行再画下一行的第一个字：`tail` 比期待的少了开头的几个空白字符，仍是同一句
+fn skips_blank(expect: &str, tail: &str) -> bool {
+    match expect.strip_suffix(tail) {
+        Some(skipped) => !tail.is_empty() && !skipped.is_empty() && skipped.chars().count() <= 3 && skipped.chars().all(|c| c.is_whitespace() || c.is_control()),
+        None => false,
+    }
+}
+
 #[derive(Default)]
 pub struct RunTracker {
     /// 期待的下一个 `tail`
@@ -37,7 +45,8 @@ impl RunTracker {
                 Cls::Start => Cls::Start,
             };
         }
-        let cls = if self.expect.as_deref() == Some(tail) { Cls::Cont { replaced: self.replaced } } else { Cls::Start };
+        let continues = self.expect.as_deref().is_some_and(|expect| expect == tail || skips_blank(expect, tail));
+        let cls = if continues { Cls::Cont { replaced: self.replaced } } else { Cls::Start };
         self.expect = tail.strip_prefix(glyph).map(str::to_string);
         self.last = Some((glyph.to_string(), tail.to_string(), cls));
         if cls == Cls::Start {
@@ -76,6 +85,17 @@ mod tests {
         }
         // 下一帧又从头开始
         assert_eq!(t.classify("이", s), Cls::Start);
+    }
+
+    #[test]
+    fn a_skipped_blank_at_a_row_break_does_not_start_a_new_sentence() {
+        let mut t = RunTracker::default();
+        assert_eq!(t.classify("가", "가 나다"), Cls::Start);
+        t.set_replaced(true);
+        // the game wraps after "가": the space is skipped, the next row starts at "나"
+        assert_eq!(t.classify("나", "나다"), Cls::Cont { replaced: true });
+        // but a real jump (other text) is a new sentence
+        assert_eq!(t.classify("라", "라마"), Cls::Start);
     }
 
     #[test]
