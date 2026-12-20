@@ -222,7 +222,13 @@ class MainActivity : ComponentActivity() {
             entry.dataDir.mkdirs()
             if (start(entry, games)) {
                 errorMessage = null
-                cheats = CheatState(this@MainActivity, entry.id)
+                cheats = CheatState(
+                    this@MainActivity,
+                    entry.id,
+                    gameEntry = entry,
+                    displayName = displayNames[entry.name] ?: entry.name,
+                    fileKey = SharedFiles.fileKey(entry, games, displayNames),
+                )
                 screen = Screen.Emulator
             } else {
                 // 동기 실패는 형식 문제가 아니라 시작 자체 실패 (형식 오류는 로드 후 kind로 안내됨)

@@ -82,6 +82,15 @@ object WipiNative {
 
     external fun nativeCheatUnfreeze(address: Int)
 
+    /** 启用/更新/关闭外部预设作弊脚本。返回 ok:... / off / miss:... / err:... / unsupported */
+    external fun nativeCheatSetPreset(id: String, script: String, enabled: Boolean): String
+
+    /** 单次执行外部预设作弊脚本。返回 ok:... / miss:... / err:... / unsupported */
+    external fun nativeCheatRunPreset(script: String): String
+
+    /** 关闭所有预设作弊 */
+    external fun nativeCheatClearPresets()
+
     /** 직전 1초 동안 에뮬레이터 스레드가 게임을 실행한 비율(0~100). 100에 가까우면 기기 성능이 한계 */
     external fun nativeCpuLoad(): Int
 

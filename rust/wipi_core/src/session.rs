@@ -669,6 +669,23 @@ pub fn cheat_unfreeze(address: u32) {
     with_cheats(move |cheats, _| cheats.unfreeze(address));
 }
 
+/// 启用/更新/关闭外部预设作弊脚本（返回值: ok:... / off / miss:... / err:... / unsupported）
+pub fn cheat_set_preset(id: String, script: String, enabled: bool) -> String {
+    with_cheats(move |cheats, target| cheats.set_preset(target, &id, &script, enabled))
+        .unwrap_or_else(|| "unsupported".to_string())
+}
+
+/// 单次执行预设作弊脚本
+pub fn cheat_run_preset(script: String) -> String {
+    with_cheats(move |cheats, target| cheats.run_preset_once(target, &script))
+        .unwrap_or_else(|| "unsupported".to_string())
+}
+
+/// 关闭所有预设作弊
+pub fn cheat_clear_presets() {
+    with_cheats(|cheats, _| cheats.clear_presets());
+}
+
 /// Asks the scheduler to treat the emulator thread as the one the user is looking at. Without it
 /// iOS is free to run the thread on an efficiency core, several times slower than a performance
 /// core, and the interpreter has no headroom to give away.

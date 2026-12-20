@@ -4,6 +4,8 @@
 package com.parkjeongseop.wipi
 
 import android.content.Context
+import android.net.Uri
+import java.io.File
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -92,8 +94,16 @@ fun parseCheatValue(text: String): Int? =
     text.trim().toLongOrNull()?.takeIf { it in Int.MIN_VALUE.toLong()..0xFFFF_FFFFL }?.toInt()
 
 /** 게임 한 판(세션) 동안의 치트 상태. 화면을 닫았다 열어도 검색 진행이 유지된다. */
-class CheatState(context: Context, private val gameId: String) {
+// ── preset list tab support ──
+class CheatState(
+    context: Context,
+    private val gameId: String,
+    private val gameEntry: GameEntry? = null,
+    private val displayName: String? = null,
+    private val fileKey: String? = null,
+) {
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val paramPrefs = context.getSharedPreferences(PRESET_PARAM_PREFS, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     // 네이티브 호출은 에뮬레이터 스레드의 응답을 기다리므로 백그라운드에서, 요청 순서대로 하나씩
@@ -116,9 +126,23 @@ class CheatState(context: Context, private val gameId: String) {
     var current by mutableStateOf<Map<Int, Int>>(emptyMap())
         private set
 
+    // 外部 Cheat/*.txt 预设状态
+    var presetFile by mutableStateOf<CheatPresetFile?>(null)
+        private set
+    var presetReloadTick by mutableIntStateOf(0)
+        private set
+    var presetEnabled by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var presetStatus by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    private var presetParams by mutableStateOf<Map<String, String>>(emptyMap())
+    private var presetsInitialized = false
+
     init {
         saved += load()
+        presetParams = loadPresetParams()
         native({ WipiNative.nativeCheatSupported() }) { supported = it }
+        reloadPresets(context)
     }
 
     fun close() = scope.cancel()
@@ -233,12 +257,153 @@ class CheatState(context: Context, private val gameId: String) {
         prefs.edit { putString(gameId, array.toString()) }
     }
 
+    // ── 外部 Cheat/*.txt 预设操作 ──
+
+    private fun paramStorageKey(entry: CheatPresetEntry, paramKey: String) = "${entry.id}::$paramKey"
+
+    fun presetParamValue(entry: CheatPresetEntry, param: CheatPresetParam): String =
+        presetParams[paramStorageKey(entry, param.key)] ?: param.defaultValue
+
+    private fun resolvedParamMap(entry: CheatPresetEntry): Map<String, String> =
+        entry.params.associate { it.key to presetParamValue(entry, it) }
+
+    fun setPresetParam(entry: CheatPresetEntry, paramKey: String, value: String) {
+        val k = paramStorageKey(entry, paramKey)
+        presetParams = presetParams + (k to value)
+        savePresetParams()
+        if (entry.mode == "toggle" && entry.id in presetEnabled) {
+            togglePreset(entry, true)
+        }
+    }
+
+    fun reloadPresets(context: Context) {
+        val appCtx = context.applicationContext
+        val previouslyEnabled = presetEnabled.toSet()
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                CheatFileLocator.findForGame(appCtx, gameId, gameEntry, displayName, fileKey)
+            }
+            presetFile = loaded
+            presetReloadTick++
+            if (loaded == null) {
+                if (previouslyEnabled.isNotEmpty()) clearAllPresets()
+                return@launch
+            }
+            if (!presetsInitialized) {
+                presetsInitialized = true
+                return@launch
+            }
+            // 热重载时对仍存在的已启用项重新下发最新脚本
+            val byId = loaded.entries.associateBy { it.id }
+            val stillValid = previouslyEnabled.filter { it in byId.keys }.toSet()
+            if (stillValid.size != previouslyEnabled.size) {
+                val dropped = previouslyEnabled - stillValid
+                dropped.forEach { id -> native({ WipiNative.nativeCheatSetPreset(id, "", false) }) }
+                presetEnabled = stillValid
+            }
+            stillValid.forEach { id ->
+                byId[id]?.let { togglePreset(it, true) }
+            }
+        }
+    }
+
+    fun selectPresetFile(context: Context, file: File?) {
+        CheatFileLocator.rememberManualFile(context, gameId, file)
+        clearAllPresets()
+        reloadPresets(context)
+    }
+
+    fun importPresetFromUri(context: Context, uri: Uri) {
+        val appCtx = context.applicationContext
+        scope.launch {
+            val savedFile = withContext(Dispatchers.IO) {
+                try {
+                    val dir = SharedFiles.cheatDir()
+                    if (!dir.exists()) dir.mkdirs()
+                    val fallbackName = (fileKey ?: displayName ?: gameEntry?.name ?: gameId) + "_Cheat.txt"
+                    val name = appCtx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }?.takeIf { it.isNotBlank() } ?: fallbackName
+                    val safe = SharedFiles.safeName(name.substringBeforeLast('.')) + ".txt"
+                    val target = if (dir.isDirectory && SharedFiles.hasAccess(appCtx)) {
+                        File(dir, safe)
+                    } else {
+                        File(File(appCtx.filesDir, "cheats").apply { mkdirs() }, safe)
+                    }
+                    appCtx.contentResolver.openInputStream(uri)?.use { input ->
+                        target.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    target
+                } catch (e: Exception) {
+                    AppLog.w("cheat: importPresetFromUri failed: $e")
+                    null
+                }
+            }
+            if (savedFile != null) {
+                selectPresetFile(appCtx, savedFile)
+            }
+        }
+    }
+
+    fun togglePreset(entry: CheatPresetEntry, enable: Boolean) {
+        if (!enable) {
+            presetEnabled = presetEnabled - entry.id
+            native({ WipiNative.nativeCheatSetPreset(entry.id, "", false) }) { status ->
+                presetStatus = presetStatus + (entry.id to status)
+            }
+            return
+        }
+        val script = CheatPresetParser.buildScript(entry, resolvedParamMap(entry))
+        presetEnabled = presetEnabled + entry.id
+        native({ WipiNative.nativeCheatSetPreset(entry.id, script, true) }) { status ->
+            presetStatus = presetStatus + (entry.id to status)
+            if (!status.startsWith("ok:")) {
+                presetEnabled = presetEnabled - entry.id
+            }
+        }
+    }
+
+    fun runPresetOnce(entry: CheatPresetEntry) {
+        val script = CheatPresetParser.buildScript(entry, resolvedParamMap(entry))
+        native({ WipiNative.nativeCheatRunPreset(script) }) { status ->
+            presetStatus = presetStatus + (entry.id to status)
+        }
+    }
+
+    fun clearAllPresets() {
+        presetEnabled = emptySet()
+        presetStatus = emptyMap()
+        native({ WipiNative.nativeCheatClearPresets() })
+    }
+
+    private fun loadPresetParams(): Map<String, String> = try {
+        val obj = JSONObject(paramPrefs.getString(gameId, "{}"))
+        val out = HashMap<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            out[k] = obj.optString(k, "")
+        }
+        out
+    } catch (_: Exception) {
+        emptyMap()
+    }
+
+    private fun savePresetParams() {
+        val obj = JSONObject()
+        presetParams.forEach { (k, v) -> obj.put(k, v) }
+        paramPrefs.edit { putString(gameId, obj.toString()) }
+    }
+
     companion object {
         private const val PREFS = "cheats"
+        private const val PRESET_PARAM_PREFS = "cheat_preset_params"
 
         /** 게임을 지울 때 그 게임의 저장된 치트도 지운다 */
         fun forget(context: Context, gameId: String) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { remove(gameId) }
+            context.getSharedPreferences(PRESET_PARAM_PREFS, Context.MODE_PRIVATE).edit { remove(gameId) }
+            CheatFileLocator.rememberManualFile(context, gameId, null)
         }
     }
 }
@@ -247,7 +412,24 @@ class CheatState(context: Context, private val gameId: String) {
 @Composable
 fun CheatScreen(state: CheatState, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
-    LaunchedEffect(state) { state.refresh() }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var selectedTab by rememberSaveable { mutableIntStateOf(if (state.presetFile?.entries?.isNotEmpty() == true) 0 else 1) }
+    var userPickedTab by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state.presetFile) {
+        if (!userPickedTab && state.presetFile?.entries?.isNotEmpty() == true) {
+            selectedTab = 0
+        }
+    }
+    LaunchedEffect(state) {
+        state.refresh()
+        state.reloadPresets(context)
+    }
+
+    val presetCount = state.presetFile?.entries?.size ?: 0
+    val tabTitles = listOf(
+        if (presetCount > 0) stringResource(R.string.cheat_tab_presets) + " ($presetCount)" else stringResource(R.string.cheat_tab_presets),
+        stringResource(R.string.cheat_tab_search),
+    )
 
     Scaffold(
         topBar = {
@@ -259,14 +441,35 @@ fun CheatScreen(state: CheatState, onClose: () -> Unit) {
             )
         },
     ) { innerPadding ->
-        when (state.supported) {
-            null -> Box(Modifier.fillMaxSize().padding(innerPadding), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-            false -> Text(
-                stringResource(R.string.cheat_unsupported),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(innerPadding).padding(16.dp),
-            )
-            true -> CheatList(state, innerPadding)
+        Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            SingleChoiceSegmentedButtonRow(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            ) {
+                tabTitles.forEachIndexed { index, label ->
+                    SegmentedButton(
+                        selected = selectedTab == index,
+                        onClick = {
+                            userPickedTab = true
+                            selectedTab = index
+                        },
+                        shape = SegmentedButtonDefaults.itemShape(index, tabTitles.size),
+                        icon = {},
+                    ) { Text(label) }
+                }
+            }
+            if (selectedTab == 0) {
+                CheatPresetTab(state)
+            } else {
+                when (state.supported) {
+                    null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                    false -> Text(
+                        stringResource(R.string.cheat_unsupported),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                    true -> CheatList(state, PaddingValues(0.dp))
+                }
+            }
         }
     }
 }

@@ -59,6 +59,8 @@
     <string name="license_role_rustysynth">软件 MIDI 合成器</string>
     <string name="license_role_soundfont">MIDI 音色库</string>
     <string name="cheat_title">金手指</string>
+    <string name="cheat_tab_presets">预设列表</string>
+    <string name="cheat_tab_search">数值搜索</string>
     <string name="settings_keypad_header">屏幕按键</string>
     <string name="settings_keypad_layout">按键布局</string>
     <string name="settings_keypad_layout_footer">手柄布局把方向键和数字键左右并排，给游戏画面留出更多空间。</string>

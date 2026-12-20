@@ -42,6 +42,8 @@ object SharedFiles {
 
     fun logDir(): File = File(root(), "log")
 
+    fun cheatDir(): File = File(root(), "Cheat")
+
     fun hasAccess(context: Context): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
@@ -83,7 +85,10 @@ object SharedFiles {
             val txt = txtDir()
             val log = logDir()
             val ok = (txt.isDirectory || txt.mkdirs()) && (log.isDirectory || log.mkdirs())
-            if (ok) writeReadme()
+            if (ok) {
+                writeReadme()
+                CheatFileLocator.ensureCheatDir()
+            }
             ok
         } catch (e: Exception) {
             false

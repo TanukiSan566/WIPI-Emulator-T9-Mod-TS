@@ -51,6 +51,7 @@ pub struct Cheats {
     auto: bool,
     /// 고정 중인 주소 → (폭, 값). 매 tick 전에 다시 써 넣는다.
     frozen: BTreeMap<u32, (usize, u32)>,
+    presets: BTreeMap<String, ActivePreset>,
     slots: HeapSlots,
 }
 
@@ -254,10 +255,10 @@ impl Cheats {
     }
 
     pub fn has_frozen(&self) -> bool {
-        !self.frozen.is_empty()
+        !self.frozen.is_empty() || !self.presets.is_empty()
     }
 
-    /// 고정 중인 값을 다시 써 넣는다.
+    /// 고정 중인 값과 활성화된 프리셋 치트를 다시 써 넣는다.
     pub fn apply(&self, mut target: Target) {
         for (&address, &(width, value)) in &self.frozen {
             let target = match &mut target {
@@ -266,6 +267,58 @@ impl Cheats {
             };
             self.write(target, address, width, value);
         }
+        for preset in self.presets.values() {
+            let mut target = match &mut target {
+                Target::Memory(memory) => Target::Memory(&mut **memory),
+                Target::Heap(heap) => Target::Heap(*heap),
+            };
+            execute_preset_actions(self, &mut target, &preset.vars, &preset.actions);
+        }
+    }
+
+    /// 预设作弊项启用/更新/关闭。返回状态字符串（ok:... / off / miss:... / err:...）。
+    pub fn set_preset(&mut self, mut target: Target, id: &str, script: &str, enabled: bool) -> String {
+        if !enabled {
+            self.presets.remove(id);
+            return "off".to_string();
+        }
+        let preset = match parse_preset_script(script) {
+            Ok(p) => p,
+            Err(e) => {
+                self.presets.remove(id);
+                return format!("err:{e}");
+            }
+        };
+        let mut preset = preset;
+        if let Err(miss) = resolve_preset_aobs(&target, &mut preset) {
+            self.presets.remove(id);
+            return format!("miss:{miss}");
+        }
+        let total = preset.actions.len();
+        let applied = execute_preset_actions(self, &mut target, &preset.vars, &preset.actions);
+        let base_hint = format_vars_hint(&preset.vars);
+        self.presets.insert(id.to_string(), preset);
+        format!("ok:{applied}/{total}{base_hint}")
+    }
+
+    /// 单次执行预设作弊脚本（不写入锁定表）。
+    pub fn run_preset_once(&self, mut target: Target, script: &str) -> String {
+        let mut preset = match parse_preset_script(script) {
+            Ok(p) => p,
+            Err(e) => return format!("err:{e}"),
+        };
+        if let Err(miss) = resolve_preset_aobs(&target, &mut preset) {
+            return format!("miss:{miss}");
+        }
+        let total = preset.actions.len();
+        let applied = execute_preset_actions(self, &mut target, &preset.vars, &preset.actions);
+        let base_hint = format_vars_hint(&preset.vars);
+        format!("ok:{applied}/{total}{base_hint}")
+    }
+
+    /// 关闭所有已启用的预设作弊。
+    pub fn clear_presets(&mut self) {
+        self.presets.clear();
     }
 }
 
@@ -275,6 +328,505 @@ fn read_memory(memory: &dyn GuestMemory, address: u32, width: usize) -> Option<u
 
     Some(u32::from_le_bytes(bytes))
 }
+
+// ── preset cheat engine (external Cheat/*.txt) ──
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug)]
+enum AddrBase {
+    Fixed(u32),
+    Var(String),
+    Deref(Box<AddrExpr>),
+}
+
+#[derive(Clone, Debug)]
+struct AddrExpr {
+    base: AddrBase,
+    offset: i64,
+}
+
+#[derive(Clone, Debug)]
+enum PresetAction {
+    Write { width: usize, target: AddrExpr, value: u32 },
+    WriteHex { target: AddrExpr, bytes: Vec<u8> },
+    Copy { width: usize, dst: AddrExpr, src: AddrExpr },
+    MinClamp { width: usize, target: AddrExpr, min_val: u32 },
+    MaxClamp { width: usize, target: AddrExpr, max_val: u32 },
+    Add { width: usize, target: AddrExpr, delta: i64 },
+    If {
+        width: usize,
+        lhs: AddrExpr,
+        op: CmpOp,
+        rhs: u32,
+        then: Box<PresetAction>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct AobDecl {
+    name: String,
+    pattern: Vec<Option<u8>>,
+    match_index: usize,
+    offset: i64,
+}
+
+#[derive(Clone, Debug)]
+struct ActivePreset {
+    aobs: Vec<AobDecl>,
+    vars: HashMap<String, u32>,
+    actions: Vec<PresetAction>,
+}
+
+fn format_vars_hint(vars: &HashMap<String, u32>) -> String {
+    if vars.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<_> = vars.iter().collect();
+    pairs.sort_by_key(|(k, _)| *k);
+    let summary = pairs
+        .into_iter()
+        .take(2)
+        .map(|(k, v)| format!("{k}=0x{v:08X}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(" ({summary})")
+}
+
+fn parse_unsigned_i64(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok().map(|v| v as i64)
+    } else {
+        s.parse::<u64>().ok().map(|v| v as i64)
+    }
+}
+
+fn parse_num_i64(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Some(neg) = s.strip_prefix('-') {
+        parse_unsigned_i64(neg.trim())?.checked_neg()
+    } else {
+        parse_unsigned_i64(s.strip_prefix('+').unwrap_or(s).trim())
+    }
+}
+
+fn parse_num_u32(s: &str) -> Option<u32> {
+    parse_num_i64(s).map(|v| v as u32)
+}
+
+fn parse_hex_data(s: &str) -> Option<Vec<u8>> {
+    let clean: String = s.chars().filter(|c| !c.is_whitespace() && *c != ',' && *c != ':').collect();
+    if clean.is_empty() || clean.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        out.push(u8::from_str_radix(&clean[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+fn parse_aob_decl(rest: &str) -> Result<AobDecl, String> {
+    let (name_raw, rhs_raw) = rest.split_once('=').ok_or_else(|| "aob 缺少 '='".to_string())?;
+    let name = name_raw.trim().trim_start_matches('$').to_string();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("非法变量名: {name}"));
+    }
+    let mut pattern = Vec::new();
+    let mut match_index = 0usize;
+    let mut offset = 0i64;
+    for tok in rhs_raw.split_whitespace() {
+        if let Some(idx_str) = tok.strip_prefix('@') {
+            match_index = idx_str.parse::<usize>().map_err(|_| format!("非法匹配序号: {tok}"))?;
+        } else if tok.starts_with('+') || tok.starts_with('-') {
+            offset = parse_num_i64(tok).ok_or_else(|| format!("非法偏移: {tok}"))?;
+        } else if tok == "?" || tok == "??" {
+            pattern.push(None);
+        } else {
+            let clean = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")).unwrap_or(tok);
+            if clean.is_empty() || clean.len() % 2 != 0 {
+                return Err(format!("非法特征码字节: {tok}"));
+            }
+            for i in (0..clean.len()).step_by(2) {
+                let pair = &clean[i..i + 2];
+                if pair == "??" {
+                    pattern.push(None);
+                } else {
+                    let b = u8::from_str_radix(pair, 16).map_err(|_| format!("非法十六进制: {pair}"))?;
+                    pattern.push(Some(b));
+                }
+            }
+        }
+    }
+    if pattern.is_empty() {
+        return Err("aob 特征码不能为空".to_string());
+    }
+    Ok(AobDecl {
+        name,
+        pattern,
+        match_index,
+        offset,
+    })
+}
+
+fn parse_addr_expr(s: &str) -> Option<AddrExpr> {
+    let mut cur = s.trim();
+    if cur.is_empty() {
+        return None;
+    }
+    let mut offset = 0i64;
+    loop {
+        let mut depth = 0i32;
+        let mut split_at = None;
+        for (i, ch) in cur.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                '+' | '-' if depth == 0 && i > 0 => split_at = Some(i),
+                _ => {}
+            }
+        }
+        let Some(idx) = split_at else { break };
+        let head = cur[..idx].trim();
+        let tail = cur[idx..].trim();
+        let part = parse_num_i64(tail)?;
+        offset = offset.checked_add(part)?;
+        cur = head;
+    }
+    let base = if cur.starts_with('[') && cur.ends_with(']') {
+        let inner = parse_addr_expr(&cur[1..cur.len() - 1])?;
+        AddrBase::Deref(Box::new(inner))
+    } else if let Some(var) = cur.strip_prefix('$') {
+        let name = var.trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        AddrBase::Var(name.to_string())
+    } else {
+        AddrBase::Fixed(parse_num_u32(cur)?)
+    };
+    Some(AddrExpr { base, offset })
+}
+
+fn parse_width_cmd(cmd: &str, prefix: &str) -> Option<usize> {
+    let suffix = cmd.strip_prefix(prefix)?;
+    match suffix {
+        "1" => Some(1),
+        "2" => Some(2),
+        "4" => Some(4),
+        _ => None,
+    }
+}
+
+fn parse_condition(cond: &str) -> Result<(usize, AddrExpr, CmpOp, u32), String> {
+    let mut parts = cond.split_whitespace();
+    let cmd = parts.next().ok_or_else(|| "if 条件为空".to_string())?.to_ascii_lowercase();
+    let width = parse_width_cmd(&cmd, "w")
+        .or_else(|| parse_width_cmd(&cmd, "u"))
+        .ok_or_else(|| format!("if 不支持的宽度: {cmd}"))?;
+    let rest = cond.trim()[cmd.len()..].trim();
+    let ops = [
+        ("==", CmpOp::Eq),
+        ("!=", CmpOp::Ne),
+        ("<=", CmpOp::Le),
+        (">=", CmpOp::Ge),
+        ("<", CmpOp::Lt),
+        (">", CmpOp::Gt),
+    ];
+    for (sym, op) in ops {
+        if let Some((lhs_s, rhs_s)) = rest.split_once(sym) {
+            let lhs = parse_addr_expr(lhs_s).ok_or_else(|| format!("非法条件地址: {}", lhs_s.trim()))?;
+            let rhs = parse_num_u32(rhs_s).ok_or_else(|| format!("非法条件数值: {}", rhs_s.trim()))?;
+            return Ok((width, lhs, op, rhs));
+        }
+    }
+    Err(format!("if 缺少比较符: {cond}"))
+}
+
+fn parse_preset_action(line: &str) -> Result<PresetAction, String> {
+    let line = line.trim();
+    let (cmd_raw, rest) = line
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| format!("缺少参数: {line}"))?;
+    let cmd = cmd_raw.to_ascii_lowercase();
+    let rest = rest.trim();
+
+    if cmd == "if" {
+        let (cond, then_s) = rest.split_once("->").ok_or_else(|| "if 缺少 '->'".to_string())?;
+        let (width, lhs, op, rhs) = parse_condition(cond)?;
+        let then = parse_preset_action(then_s)?;
+        return Ok(PresetAction::If {
+            width,
+            lhs,
+            op,
+            rhs,
+            then: Box::new(then),
+        });
+    }
+
+    let (lhs_s, rhs_s) = rest.split_once('=').ok_or_else(|| format!("缺少 '=': {line}"))?;
+    let target = parse_addr_expr(lhs_s).ok_or_else(|| format!("非法地址: {}", lhs_s.trim()))?;
+
+    if cmd == "hex" {
+        let bytes = parse_hex_data(rhs_s).ok_or_else(|| format!("非法十六进制数据: {}", rhs_s.trim()))?;
+        return Ok(PresetAction::WriteHex { target, bytes });
+    }
+    if let Some(width) = parse_width_cmd(&cmd, "w") {
+        let value = parse_num_u32(rhs_s).ok_or_else(|| format!("非法数值: {}", rhs_s.trim()))?;
+        return Ok(PresetAction::Write { width, target, value });
+    }
+    if let Some(width) = parse_width_cmd(&cmd, "copy") {
+        let src = parse_addr_expr(rhs_s).ok_or_else(|| format!("非法源地址: {}", rhs_s.trim()))?;
+        return Ok(PresetAction::Copy { width, dst: target, src });
+    }
+    if let Some(width) = parse_width_cmd(&cmd, "min") {
+        let min_val = parse_num_u32(rhs_s).ok_or_else(|| format!("非法最小值: {}", rhs_s.trim()))?;
+        return Ok(PresetAction::MinClamp { width, target, min_val });
+    }
+    if let Some(width) = parse_width_cmd(&cmd, "max") {
+        let max_val = parse_num_u32(rhs_s).ok_or_else(|| format!("非法最大值: {}", rhs_s.trim()))?;
+        return Ok(PresetAction::MaxClamp { width, target, max_val });
+    }
+    if let Some(width) = parse_width_cmd(&cmd, "add") {
+        let delta = parse_num_i64(rhs_s).ok_or_else(|| format!("非法增量: {}", rhs_s.trim()))?;
+        return Ok(PresetAction::Add { width, target, delta });
+    }
+
+    Err(format!("未知指令: {cmd}"))
+}
+
+fn parse_preset_script(script: &str) -> Result<ActivePreset, String> {
+    let mut aobs = Vec::new();
+    let mut actions = Vec::new();
+    for (idx, raw) in script.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with("//") {
+            continue;
+        }
+        let line_no = idx + 1;
+        let first_word = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        if first_word == "aob" {
+            let rest = line[first_word.len()..].trim();
+            aobs.push(parse_aob_decl(rest).map_err(|e| format!("L{line_no}: {e}"))?);
+        } else {
+            actions.push(parse_preset_action(line).map_err(|e| format!("L{line_no}: {e}"))?);
+        }
+    }
+    if actions.is_empty() {
+        return Err("没有可执行的作弊指令".to_string());
+    }
+    Ok(ActivePreset {
+        aobs,
+        vars: HashMap::new(),
+        actions,
+    })
+}
+
+fn scan_aob(target: &Target, pattern: &[Option<u8>], match_index: usize) -> Option<u32> {
+    let Target::Memory(memory) = target else {
+        return None;
+    };
+    if pattern.is_empty() {
+        return None;
+    }
+    let plen = pattern.len();
+    let mut seen = 0usize;
+    let mut buffer = vec![0u8; CHUNK + plen];
+    for range in memory.data_ranges().unwrap_or_default() {
+        let mut addr = range.start;
+        while addr < range.end {
+            let rem = (range.end - addr) as usize;
+            if rem < plen {
+                break;
+            }
+            let to_read = rem.min(CHUNK + plen - 1);
+            if memory.read_bytes(addr, &mut buffer[..to_read]).is_err() {
+                break;
+            }
+            let limit = to_read - plen + 1;
+            for i in 0..limit {
+                let mut matched = true;
+                for (j, want) in pattern.iter().enumerate() {
+                    if matches!(want, Some(b) if buffer[i + j] != *b) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    if seen == match_index {
+                        return Some(addr + i as u32);
+                    }
+                    seen += 1;
+                }
+            }
+            let step = to_read.saturating_sub(plen - 1);
+            if step == 0 {
+                break;
+            }
+            addr = addr.saturating_add(step as u32);
+        }
+    }
+    None
+}
+
+fn resolve_preset_aobs(target: &Target, preset: &mut ActivePreset) -> Result<(), String> {
+    preset.vars.clear();
+    for decl in &preset.aobs {
+        let base = scan_aob(target, &decl.pattern, decl.match_index).ok_or_else(|| format!("aob {}", decl.name))?;
+        let adjusted = i64::from(base)
+            .checked_add(decl.offset)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| format!("aob {} offset", decl.name))?;
+        preset.vars.insert(decl.name.clone(), adjusted);
+    }
+    Ok(())
+}
+
+fn target_read_u32(cheats: &Cheats, target: &Target, address: u32, width: usize) -> Option<u32> {
+    let width = sanitize_width(width);
+    match target {
+        Target::Memory(memory) => read_memory(&**memory, address, width),
+        Target::Heap(heap) => {
+            let (slot, _) = cheats.slots.get(address)?;
+            let values = heap.get_integers(std::slice::from_ref(slot)).ok()?;
+            values.into_iter().next().flatten().map(|v| mask(v as u32, width))
+        }
+    }
+}
+
+fn target_write_u32(cheats: &Cheats, target: &mut Target, address: u32, width: usize, value: u32) -> bool {
+    let width = sanitize_width(width);
+    match target {
+        Target::Memory(memory) => memory.write_bytes(address, &value.to_le_bytes()[..width]).is_ok(),
+        Target::Heap(heap) => {
+            let Some((slot, _)) = cheats.slots.get(address) else { return false };
+            heap.put_integer(slot, signed(value, width)).unwrap_or(false)
+        }
+    }
+}
+
+fn target_write_bytes(target: &mut Target, address: u32, bytes: &[u8]) -> bool {
+    match target {
+        Target::Memory(memory) => memory.write_bytes(address, bytes).is_ok(),
+        Target::Heap(_) => false,
+    }
+}
+
+fn resolve_addr(target: &Target, vars: &HashMap<String, u32>, expr: &AddrExpr) -> Option<u32> {
+    let base = match &expr.base {
+        AddrBase::Fixed(v) => *v,
+        AddrBase::Var(name) => *vars.get(name)?,
+        AddrBase::Deref(inner) => {
+            let ptr_addr = resolve_addr(target, vars, inner)?;
+            if ptr_addr == 0 {
+                return None;
+            }
+            let Target::Memory(memory) = target else {
+                return None;
+            };
+            let ptr = read_memory(&**memory, ptr_addr, 4)?;
+            if ptr == 0 {
+                return None;
+            }
+            ptr
+        }
+    };
+    let result = i64::from(base).checked_add(expr.offset)?;
+    u32::try_from(result).ok()
+}
+
+fn max_unsigned_for_width(width: usize) -> u32 {
+    match width {
+        1 => 0xFF,
+        2 => 0xFFFF,
+        _ => u32::MAX,
+    }
+}
+
+fn execute_action(cheats: &Cheats, target: &mut Target, vars: &HashMap<String, u32>, action: &PresetAction) -> bool {
+    match action {
+        PresetAction::Write { width, target: expr, value } => {
+            let Some(addr) = resolve_addr(target, vars, expr) else { return false };
+            target_write_u32(cheats, target, addr, *width, *value)
+        }
+        PresetAction::WriteHex { target: expr, bytes } => {
+            let Some(addr) = resolve_addr(target, vars, expr) else { return false };
+            target_write_bytes(target, addr, bytes)
+        }
+        PresetAction::Copy { width, dst, src } => {
+            let (Some(src_addr), Some(dst_addr)) = (resolve_addr(target, vars, src), resolve_addr(target, vars, dst)) else {
+                return false;
+            };
+            let Some(val) = target_read_u32(cheats, target, src_addr, *width) else { return false };
+            target_write_u32(cheats, target, dst_addr, *width, val)
+        }
+        PresetAction::MinClamp { width, target: expr, min_val } => {
+            let Some(addr) = resolve_addr(target, vars, expr) else { return false };
+            let Some(cur) = target_read_u32(cheats, target, addr, *width) else { return false };
+            let want = mask(*min_val, *width);
+            if cur < want {
+                target_write_u32(cheats, target, addr, *width, want)
+            } else {
+                true
+            }
+        }
+        PresetAction::MaxClamp { width, target: expr, max_val } => {
+            let Some(addr) = resolve_addr(target, vars, expr) else { return false };
+            let Some(cur) = target_read_u32(cheats, target, addr, *width) else { return false };
+            let want = mask(*max_val, *width);
+            if cur > want {
+                target_write_u32(cheats, target, addr, *width, want)
+            } else {
+                true
+            }
+        }
+        PresetAction::Add { width, target: expr, delta } => {
+            let Some(addr) = resolve_addr(target, vars, expr) else { return false };
+            let Some(cur) = target_read_u32(cheats, target, addr, *width) else { return false };
+            let max_u = i64::from(max_unsigned_for_width(*width));
+            let next = i64::from(cur).saturating_add(*delta).clamp(0, max_u) as u32;
+            target_write_u32(cheats, target, addr, *width, next)
+        }
+        PresetAction::If { width, lhs, op, rhs, then } => {
+            let Some(addr) = resolve_addr(target, vars, lhs) else { return false };
+            let Some(cur) = target_read_u32(cheats, target, addr, *width) else { return false };
+            let rhs_m = mask(*rhs, *width);
+            let ok = match op {
+                CmpOp::Eq => cur == rhs_m,
+                CmpOp::Ne => cur != rhs_m,
+                CmpOp::Lt => cur < rhs_m,
+                CmpOp::Le => cur <= rhs_m,
+                CmpOp::Gt => cur > rhs_m,
+                CmpOp::Ge => cur >= rhs_m,
+            };
+            if ok {
+                execute_action(cheats, target, vars, then)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn execute_preset_actions(cheats: &Cheats, target: &mut Target, vars: &HashMap<String, u32>, actions: &[PresetAction]) -> usize {
+    let mut applied = 0usize;
+    for action in actions {
+        if execute_action(cheats, target, vars, action) {
+            applied += 1;
+        }
+    }
+    applied
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -476,5 +1028,55 @@ mod tests {
         assert!(!cheats.write(Target::Heap(&heap), lives_number, 1, 1));
         assert_eq!(cheats.read(Target::Heap(&heap), 0, 4), None);
         assert_eq!(cheats.read(Target::Heap(&heap), 1000, 4), None);
+    }
+
+    #[test]
+    fn preset_cheats_memory() {
+        let mut memory = TestMemory {
+            bytes: vec![0; 0x20000],
+            ranges: vec![BASE..BASE + 0x18000],
+        };
+        let mut cheats = Cheats::default();
+        // 指针链: [BASE+0x10] -> BASE+0x200, maxHP at +0x04, HP at +0x00
+        cheats.write(Target::Memory(&mut memory), BASE + 0x10, 4, BASE + 0x200);
+        cheats.write(Target::Memory(&mut memory), BASE + 0x200, 4, 50);
+        cheats.write(Target::Memory(&mut memory), BASE + 0x204, 4, 500);
+
+        // 跨越 0x10000 边界放置 AOB 特征码
+        memory.write_bytes(BASE + 0xFFFE, &[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]).unwrap();
+
+        let script = "\
+aob sig = DE AD ?? EF 01 02
+copy4 [0x1010]+0x0 = [0x1010]+0x4
+w2 $sig+0x10 = 777
+hex $sig+0x14 = 0A 0B 0C
+if w4 [0x1010]+0x0 == 500 -> w1 $sig+0x18 = 1
+";
+        let status = cheats.set_preset(Target::Memory(&mut memory), "p1", script, true);
+        assert!(status.starts_with("ok:4/4"), "status={status}");
+        assert_eq!(cheats.read(Target::Memory(&mut memory), BASE + 0x200, 4), Some(500));
+        assert_eq!(cheats.read(Target::Memory(&mut memory), BASE + 0xFFFE + 0x10, 2), Some(777));
+        assert_eq!(cheats.read(Target::Memory(&mut memory), BASE + 0xFFFE + 0x14, 1), Some(0x0A));
+        assert_eq!(cheats.read(Target::Memory(&mut memory), BASE + 0xFFFE + 0x16, 1), Some(0x0C));
+        assert_eq!(cheats.read(Target::Memory(&mut memory), BASE + 0xFFFE + 0x18, 1), Some(1));
+
+        // 扣血后 apply() 会再次锁满
+        cheats.write(Target::Memory(&mut memory), BASE + 0x200, 4, 12);
+        cheats.apply(Target::Memory(&mut memory));
+        assert_eq!(cheats.read(Target::Memory(&mut memory), BASE + 0x200, 4), Some(500));
+
+        // 单次加减与钳制
+        let once = cheats.run_preset_once(Target::Memory(&mut memory), "add4 0x1204 = 100\nmin4 0x1200 = 600");
+        assert!(once.starts_with("ok:2/2"), "once={once}");
+        assert_eq!(cheats.read(Target::Memory(&mut memory), BASE + 0x204, 4), Some(600));
+        assert_eq!(cheats.read(Target::Memory(&mut memory), BASE + 0x200, 4), Some(600));
+
+        // 未命中 AOB 返回 miss
+        let miss = cheats.set_preset(Target::Memory(&mut memory), "p2", "aob nope = 11 22 33 44 55\nw4 $nope = 1", true);
+        assert!(miss.starts_with("miss:"), "miss={miss}");
+
+        // 关闭预设
+        assert_eq!(cheats.set_preset(Target::Memory(&mut memory), "p1", "", false), "off");
+        assert!(!cheats.has_frozen());
     }
 }

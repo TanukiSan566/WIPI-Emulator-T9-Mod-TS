@@ -59,6 +59,8 @@
     <string name="license_role_rustysynth">Software MIDI synthesizer</string>
     <string name="license_role_soundfont">MIDI soundfont</string>
     <string name="cheat_title">Cheats</string>
+    <string name="cheat_tab_presets">Presets</string>
+    <string name="cheat_tab_search">Search</string>
     <string name="settings_keypad_header">Keypad</string>
     <string name="settings_keypad_layout">Keypad layout</string>
     <string name="settings_keypad_layout_footer">The gamepad layouts put the direction keys and number keys side by side, leaving more room for the game screen.</string>

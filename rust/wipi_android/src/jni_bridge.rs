@@ -265,6 +265,36 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeCheatUnfreez
     session::cheat_unfreeze(address as u32);
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeCheatSetPreset<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    id: JString,
+    script: JString,
+    enabled: jboolean,
+) -> JString<'a> {
+    let id = jstr(&mut env, &id);
+    let script = jstr(&mut env, &script);
+    let msg = session::cheat_set_preset(id, script, enabled != 0);
+    to_jstring(&mut env, &msg)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeCheatRunPreset<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    script: JString,
+) -> JString<'a> {
+    let script = jstr(&mut env, &script);
+    let msg = session::cheat_run_preset(script);
+    to_jstring(&mut env, &msg)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeCheatClearPresets(_env: JNIEnv, _class: JClass) {
+    session::cheat_clear_presets();
+}
+
 /// Share of the last second the emulator thread spent running the game, 0..100.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeCpuLoad(_env: JNIEnv, _class: JClass) -> jni::sys::jint {
