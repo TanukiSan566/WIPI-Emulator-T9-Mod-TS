@@ -32,6 +32,11 @@ pub struct RunTracker {
     replaced: bool,
     /// 上一次调用及其结果。同一个字在一次绘制里可能被模拟器调用两次（带像素运算的游戏），这时不能推进状态
     last: Option<(String, String, Cls)>,
+    /// 当前这一串（一页对白）开头的 `tail`，和到目前为止画了多少个字（不含空白）
+    start_tail: Option<String>,
+    count: usize,
+    /// 刚结束的一串：(开头的 `tail`, 画了多少个字)。游戏一页画了多少字，就是这一页的容量
+    finished: Option<(String, usize)>,
 }
 
 impl RunTracker {
@@ -47,12 +52,25 @@ impl RunTracker {
         }
         let continues = self.expect.as_deref().is_some_and(|expect| expect == tail || skips_blank(expect, tail));
         let cls = if continues { Cls::Cont { replaced: self.replaced } } else { Cls::Start };
+        if cls == Cls::Start {
+            if let Some(start) = self.start_tail.take() {
+                self.finished = Some((start, self.count));
+            }
+            self.start_tail = Some(tail.to_string());
+            self.count = 0;
+        }
+        self.count += glyph.chars().filter(|c| !c.is_whitespace()).count();
         self.expect = tail.strip_prefix(glyph).map(str::to_string);
         self.last = Some((glyph.to_string(), tail.to_string(), cls));
         if cls == Cls::Start {
             self.replaced = false;
         }
         cls
+    }
+
+    /// 取走刚结束的一串：(开头的 `tail`, 一共画了多少个字)
+    pub fn take_finished(&mut self) -> Option<(String, usize)> {
+        self.finished.take()
     }
 
     /// 开头那个字处理完后调用：这一句是不是已经整句替换了
@@ -113,5 +131,23 @@ mod tests {
         assert_eq!(t.classify("가", "가나다"), Cls::Start);
         t.set_replaced(true);
         assert_eq!(t.classify("가나", "가나다"), Cls::Start);
+    }
+
+    #[test]
+    fn finished_run_reports_how_many_glyphs_a_page_drew() {
+        let mut t = RunTracker::default();
+        let s = "하나 둘 셋 넷 다섯";
+        let chars: Vec<char> = s.chars().collect();
+        // 一页：把前 7 个字（含空格）画完，然后游戏翻页，下一页从剩余部分开始
+        for i in 0..7 {
+            let tail: String = chars[i..].iter().collect();
+            t.classify(&chars[i].to_string(), &tail);
+        }
+        assert!(t.take_finished().is_none());
+        // 翻页：中间总有别的文字（名牌、状态栏）被画出来，所以下一页的开头一定被当作新的一句
+        assert_eq!(t.classify("名", "名"), Cls::Start);
+        let (start, count) = t.take_finished().expect("finished");
+        assert_eq!(start, s);
+        assert_eq!(count, chars[..7].iter().filter(|c| !c.is_whitespace()).count());
     }
 }

@@ -1,7 +1,11 @@
 //! wie `draw_text`에 꽂히는 번역 훅: 원문 기록 → 저장소 조회 → 없으면 번역 요청.
 
 use std::{
-    sync::{Arc, Mutex},
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -42,27 +46,62 @@ pub struct TranslateHook {
     pager: Mutex<Pager>,
 }
 
-/// 从翻页学“一页放得下多少个韩文字”：对白翻页后，新一页开头的剩余原文是上一页开头剩余原文的后缀，
-/// 两者长度之差就是上一页的字数。逐帧重画同一页时剩余原文不变，不会误判。
+/// 上一个游戏/上一次学到的页容量：同一台机器上的游戏对白框大小相近，新游戏第一页就不用等翻页才知道
+static LAST_CAP: AtomicUsize = AtomicUsize::new(0);
+
+/// 学“一页放得下多少个韩文字”，两条路：
+/// - 翻页：对白翻页后，新一页开头的剩余原文是上一页开头剩余原文的后缀，两者长度之差就是上一页的字数。
+///   逐帧重画同一页时剩余原文不变，不会误判；
+/// - 画页：游戏每帧一个字一个字地画这一页，数它画了几个字（同一页连续两次数出一样才采信，逐字打出时每帧都在变，不采信）。
 #[derive(Default)]
 struct Pager {
     last: Vec<char>,
     cap: usize,
+    /// 页开头剩余原文 -> 上一次数出的字数
+    seen: HashMap<String, (usize, bool)>,
 }
 
 impl Pager {
-    /// 记下这一页开头的剩余原文（去空白），返回目前学到的页容量（还没学到是 0）
+    fn set(&mut self, page: usize) {
+        self.cap = if self.cap == 0 { page } else { (self.cap * 3 + page + 2) / 4 };
+        LAST_CAP.store(self.cap, Ordering::Relaxed);
+    }
+
+    /// 目前学到的页容量（这个游戏还没学到时用上一次学到的，都没有是 0）
+    fn cap(&self) -> usize {
+        if self.cap > 0 { self.cap } else { LAST_CAP.load(Ordering::Relaxed) }
+    }
+
+    /// 记下这一页开头的剩余原文（去空白），返回目前学到的页容量
     fn observe(&mut self, tail: &[char]) -> usize {
         if tail != self.last.as_slice() {
             if self.last.len() > tail.len() && self.last.ends_with(tail) {
                 let page = self.last.len() - tail.len();
                 if (6..=400).contains(&page) {
-                    self.cap = if self.cap == 0 { page } else { (self.cap * 3 + page + 2) / 4 };
+                    self.set(page);
                 }
             }
             self.last = tail.to_vec();
         }
-        self.cap
+        self.cap()
+    }
+
+    /// 游戏刚画完一页：`tail` 是这一页开头的剩余原文（去空白），`count` 是这一页画了多少个字，`n` 是 `tail` 的字数
+    fn learn_run(&mut self, tail: String, count: usize, n: usize) {
+        if self.seen.len() > 256 {
+            self.seen.clear();
+        }
+        let confirmed = matches!(self.seen.get(&tail), Some(&(c, _)) if c == count);
+        self.seen.insert(tail, (count, confirmed));
+        // 后面还有页的，画了几个字就是页容量
+        if confirmed && (6..=400).contains(&count) && n > count + 4 {
+            self.set(count);
+        }
+    }
+
+    /// 这一页游戏实际画了多少个字（连续两次数出一样才算数）
+    fn exact(&self, tail: &str) -> Option<usize> {
+        self.seen.get(tail).and_then(|&(c, ok)| ok.then_some(c))
     }
 }
 
@@ -123,7 +162,14 @@ impl TextHook for TranslateHook {
         let needs = lang::needs_translation(sentence, &cfg.target, cfg.translate_latin);
         // 先判断是不是已替换句子的延续：句尾只剩标点（`.` `..` `?` `!!`）的尾巴不含外文，
         // 以前在这里直接放行，结果原文标点被画在译文后面。
-        let cls = self.run.lock().unwrap().classify(glyph, tail);
+        let (cls, finished) = {
+            let mut run = self.run.lock().unwrap();
+            let cls = run.classify(glyph, tail);
+            (cls, run.take_finished())
+        };
+        if let Some((start, count)) = finished {
+            self.learn_page(&start, count);
+        }
         match cls {
             // 整句已经在开头那个字的位置画完了，后面的字（含句尾标点）不再画
             Cls::Cont { replaced: true } => Some(RunAction::Replace { text: String::new(), basis: String::new() }),
@@ -142,11 +188,15 @@ impl TextHook for TranslateHook {
                 }
                 // 多页对白：这一页只画属于这一页的那段译文（整句一次画出来会超出对话框被裁掉，后面几页只剩碎片）
                 let squeezed: Vec<char> = sentence.chars().filter(|c| !c.is_whitespace()).collect();
-                let cap = self.pager.lock().unwrap().observe(&squeezed);
-                if let Some(text) = self.pieces.page(sentence, cap) {
+                let (cap, exact) = {
+                    let mut pager = self.pager.lock().unwrap();
+                    let cap = pager.observe(&squeezed);
+                    (cap, pager.exact(&squeezed.iter().collect::<String>()))
+                };
+                if let Some(text) = self.pieces.page(sentence, cap, exact) {
                     self.diag.note("PIECE", sentence);
                     self.run.lock().unwrap().set_replaced(true);
-                    let basis: String = sentence.chars().filter(|c| !c.is_whitespace()).take(cap).collect();
+                    let basis: String = sentence.chars().filter(|c| !c.is_whitespace()).take(exact.unwrap_or(cap).max(1)).collect();
                     return Some(RunAction::Replace { text, basis });
                 }
                 let found = self.translate_text(sentence);
@@ -165,6 +215,17 @@ impl TextHook for TranslateHook {
 }
 
 impl TranslateHook {
+    /// 游戏刚画完一页对白（`start` 是这一页开头起到句尾的原文，`count` 是这一页画了几个字）：记下页的字数、学页容量。
+    /// `|` 分行的说明不算（每行单独画）
+    fn learn_page(&self, start: &str, count: usize) {
+        if start.contains('|') || count == 0 || !self.pieces.ends_known(start) {
+            return;
+        }
+        let squeezed: String = start.chars().filter(|c| !c.is_whitespace()).collect();
+        let n = squeezed.chars().count();
+        self.pager.lock().unwrap().learn_run(squeezed, count, n);
+    }
+
     /// `%s` 模板用：按名称查译文
     fn name_lookup(&self, name: &str) -> Option<String> {
         self.svc.cache.get(name).filter(|t| !t.is_empty())

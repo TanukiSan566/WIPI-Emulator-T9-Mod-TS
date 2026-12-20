@@ -18,7 +18,9 @@ const MIN_FREE: usize = 4;
 /// 记住最近几句的“上一行画到哪”
 const RECENT: usize = 8;
 /// 译文切分点向标点靠拢的最大距离（字）
-const SNAP: usize = 2;
+const SNAP: usize = 3;
+/// 切分点落在数字/英文串中间、或下一页会以标点开头时，向两侧找合法切分点的最大距离（字）
+const SAFE_REACH: usize = 8;
 /// 缓存的最大条目数
 const MEMO_MAX: usize = 4096;
 
@@ -150,6 +152,9 @@ struct State {
     recent: Vec<(usize, usize)>,
     /// 同一个片段的候选位置缓存
     memo: HashMap<String, Vec<(usize, usize)>>,
+    /// 多页对白：句号 -> (这一页从原文第几个字开始, 这一页译文的起止下标)。
+    /// 下一页从上一页译文结束的地方接着分，所以相邻页首尾相接：不重复、不漏字；同一页逐帧重画结果不变
+    chains: HashMap<usize, (usize, usize, usize, bool)>,
 }
 
 /// 剩下的原文比一页多出不到这么多字，就当作最后一页（页长是估计值，有出入）
@@ -187,6 +192,40 @@ fn strip_marker(part: &str) -> &str {
 
 fn is_clause_end(c: char) -> bool {
     matches!(c, '，' | '。' | '！' | '？' | '、' | '；' | '：' | '…' | '~' | '～' | '）' | '”' | ',' | '.' | '!' | '?' | ';' | ':' | ')')
+}
+
+/// 不能出现在一页开头的标点（右括号、句读）
+fn is_closing(c: char) -> bool {
+    is_clause_end(c) || matches!(c, '」' | '』' | '》' | '】' | ']' | '"' | '’' | '”')
+}
+
+/// 不能出现在一页末尾的标点（左括号、引号）
+fn is_opening(c: char) -> bool {
+    matches!(c, '（' | '(' | '“' | '‘' | '「' | '『' | '《' | '【' | '[')
+}
+
+/// 数字、英文字母和 `% & #`（`130%`、`HP`、`%d`、`&o`）连成的串不能被切开
+fn is_tok(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '%' | '&' | '#')
+}
+
+/// `tr[c-1]` 和 `tr[c]` 之间不能断开吗（`0 < c < len`）
+fn bad_boundary(tr: &[char], c: usize) -> bool {
+    if c == 0 || c >= tr.len() {
+        return false;
+    }
+    let (l, r) = (tr[c - 1], tr[c]);
+    if is_tok(l) && is_tok(r) {
+        return true;
+    }
+    // `1.5`、`10:30`、`1,000`
+    if l.is_ascii_digit() && matches!(r, '.' | ':' | ',') && tr.get(c + 1).is_some_and(|n| n.is_ascii_digit()) {
+        return true;
+    }
+    if matches!(l, '.' | ':' | ',') && r.is_ascii_digit() && c >= 2 && tr[c - 2].is_ascii_digit() {
+        return true;
+    }
+    is_closing(r) || is_opening(l)
 }
 
 /// 数字串 → 占位后的字符串，以及依次取出的数字
@@ -269,7 +308,8 @@ impl Pieces {
         Self { segs, sorted, templates, printf, items, state: Mutex::new(State::default()) }
     }
 
-    /// 切分点：原文第 `x` 个字对应译文的哪里
+    /// 切分点：原文第 `x` 个字对应译文的哪里。
+    /// 先按比例估一个位置，再向标点靠拢；无论如何不会切在数字/英文/`%d` 中间，也不会让下一页以标点开头
     fn cut(seg: &Seg, x: usize) -> usize {
         let (s, t) = (seg.src.len(), seg.trans.len());
         if x == 0 {
@@ -282,14 +322,35 @@ impl Pieces {
         if c == 0 || c >= t {
             return c;
         }
-        if is_clause_end(seg.trans[c - 1]) {
+        Self::snap(&seg.trans, c, SNAP)
+    }
+
+    /// 把估计的切分点 `c` 挪到一个合适的位置（`0 < c < len`）：优先靠近的句读，其次是最近的合法位置
+    fn snap(tr: &[char], c: usize, reach: usize) -> usize {
+        let t = tr.len();
+        if c == 0 || c >= t {
+            return c.min(t);
+        }
+        let clause = |c: usize| c > 0 && c < t && is_clause_end(tr[c - 1]) && !bad_boundary(tr, c);
+        if clause(c) {
             return c;
         }
-        for d in 1..=SNAP {
-            if c + d <= t && is_clause_end(seg.trans[c + d - 1]) {
+        for d in 1..=reach {
+            if c + d <= t && clause(c + d) {
                 return c + d;
             }
-            if c > d && is_clause_end(seg.trans[c - d - 1]) {
+            if c > d && clause(c - d) {
+                return c - d;
+            }
+        }
+        if !bad_boundary(tr, c) {
+            return c;
+        }
+        for d in 1..=SAFE_REACH {
+            if c + d < t && !bad_boundary(tr, c + d) {
+                return c + d;
+            }
+            if c > d && !bad_boundary(tr, c - d) {
                 return c - d;
             }
         }
@@ -441,26 +502,89 @@ impl Pieces {
     }
 
     /// 多页对白（带头像的气泡）：原文还剩 `text` 没显示，游戏一页放得下大约 `cap` 个字（去空白后的韩文字数）。
-    /// 给出**这一页**对应的那一段译文。`text` 必须是某句已有译文的原文的后缀（整句也算）、而且比一页长得多；
-    /// 否则（最后一页、认不出来）返回 `None`，由调用方走原来的整段/折行路径。
-    /// 译文按和 [`Pieces::tail`]、[`Pieces::resolve`] 同一套切分点切，所以前后页首尾相接。
-    pub fn page(&self, text: &str, cap: usize) -> Option<String> {
+    /// `exact`：这一页游戏**实际画了**多少个字（数出来且确认过的才给）；有它就能准确判断是不是最后一页、后面还有几页。
+    /// 给出**这一页**对应的那一段译文。`text` 必须是某句已有译文的原文的后缀（整句也算）。
+    ///
+    /// 译文不是按“韩文位置的比例”各切各的（那样相邻两页的切分点对不上，会重复或漏字，也会切在数字中间），
+    /// 而是**链式分配**：这一页从上一页译文结束的地方开始，拿走“剩余译文 ÷ 剩余页数”那么多（在句读处收尾，
+    /// 不切开数字/英文串）；最后一页拿走全部余下的译文。同一页逐帧重画时结果不变。
+    /// 单页句子、还没学到页容量且没有上一页记录时返回 `None`，由调用方走原来的整段/折行路径。
+    pub fn page(&self, text: &str, cap: usize, exact: Option<usize>) -> Option<String> {
         let tc = squeeze(text);
         let n = tc.len();
-        if cap == 0 || n <= cap + PAGE_SLACK {
+        if n == 0 {
             return None;
         }
         let key: String = tc.iter().collect();
         let mut st = self.state.lock().unwrap();
         let (si, p) = self.candidates(&mut st, &key, &tc).into_iter().find(|&(si, p)| p + n == self.segs[si].src.len())?;
         let seg = &self.segs[si];
-        let a = Self::cut(seg, p);
-        let mut b = Self::cut(seg, p + cap).max(a);
-        // 这一页之后只剩标点或不足 2 个字：并进这一页，免得下一页只画一个句号
-        if seg.trans[b..].iter().filter(|c| !is_clause_end(**c) && !c.is_whitespace()).count() < 2 {
-            b = seg.trans.len();
+        let t = seg.trans.len();
+        let prev = st.chains.get(&si).copied();
+        // 同一页重画（只有这一页刚数出准确字数、之前是估的时候才重新分）
+        let same = matches!(prev, Some((cp, ..)) if cp == p);
+        if let Some((_, a, b, had_exact)) = prev
+            && same
+            && (had_exact || exact.is_none())
+        {
+            return Some(seg.trans[a..b].iter().collect());
         }
-        (b > a).then(|| seg.trans[a..b].iter().collect())
+        let size = exact.unwrap_or(cap);
+        let last = size == 0 || n <= size + if exact.is_some() { 0 } else { PAGE_SLACK };
+        if last && prev.is_none() {
+            return None;
+        }
+        let a = match prev {
+            Some((_, a, ..)) if same => a,
+            // 接着上一页往下分；中间跳过了几页（直接翻过去）时按比例补上
+            Some((cp, _, pb, _)) if p > cp => {
+                if cap > 0 && p - cp > cap * 8 / 5 {
+                    Self::cut(seg, p).max(pb)
+                } else {
+                    pb
+                }
+            }
+            // 新的一轮（`p == 0` 重新读这句话）或中途才开始看到
+            _ => Self::cut(seg, p),
+        }
+        .min(t);
+        let b = if last {
+            t
+        } else {
+            let per_page = if cap > 0 { cap } else { size };
+            let pages_left = match exact {
+                Some(c0) => 1 + (n - c0).div_ceil(per_page),
+                None => n.div_ceil(per_page),
+            }
+            .max(2);
+            let rem = t - a;
+            let share = ((rem + pages_left / 2) / pages_left).max(rem.min(2));
+            let target = (a + share).min(t);
+            // 尽量在句读处断页（范围放宽到半页）；但一页的译文不能比游戏原来这一页的字数还多，放不下
+            let mut b = Self::snap(&seg.trans, target, SNAP.max(share / 2)).max(a);
+            if b - a > per_page.max(share) {
+                b = Self::snap(&seg.trans, target, SNAP).max(a);
+            }
+            // 这一页之后只剩标点或不足 2 个字：并进这一页，免得下一页只画一个句号
+            if seg.trans[b..].iter().filter(|c| !is_clause_end(**c) && !c.is_whitespace()).count() < 2 {
+                b = t;
+            }
+            b
+        };
+        st.chains.insert(si, (p, a, b, exact.is_some()));
+        Some(seg.trans[a..b].iter().collect())
+    }
+
+    /// `text` 是不是某句已有译文的原文的后缀（含整句）：多页对白的“这一页起到句尾”
+    pub fn ends_known(&self, text: &str) -> bool {
+        let tc = squeeze(text);
+        let n = tc.len();
+        if n == 0 {
+            return false;
+        }
+        let key: String = tc.iter().collect();
+        let mut st = self.state.lock().unwrap();
+        self.candidates(&mut st, &key, &tc).iter().any(|&(si, p)| p + n == self.segs[si].src.len())
     }
 
     /// `text` 是某句已有译文的原文的真后缀吗（句尾被游戏折到下一行的韩文残片：`수 있다.`、`시켜준다.`）。
@@ -636,5 +760,106 @@ mod tests {
         ]);
         let r = p.resolve("좌측상단에는 현재 전투중인 데몬의 체력과 레벨, 이름, 속성이 표시된다.").unwrap();
         assert!(!r.chars().any(|c| ('가'..='힣').contains(&c)), "{r}");
+    }
+
+    /// 模拟游戏翻页：每页取 `size(k)` 个非空字符，返回每页的剩余原文
+    fn game_pages(ko: &str, size: impl Fn(usize) -> usize) -> Vec<String> {
+        let cs: Vec<char> = ko.chars().collect();
+        let (mut out, mut i, mut k) = (Vec::new(), 0usize, 0usize);
+        while i < cs.len() {
+            out.push(cs[i..].iter().collect::<String>());
+            let (mut cnt, want) = (0, size(k));
+            while i < cs.len() && cnt < want {
+                if !cs[i].is_whitespace() {
+                    cnt += 1;
+                }
+                i += 1;
+            }
+            while i < cs.len() && cs[i].is_whitespace() {
+                i += 1;
+            }
+            k += 1;
+        }
+        out
+    }
+
+    const SAMPLES: &[(&str, &str)] = &[
+        (
+            "또 화속성은 수속성에 공격을 하면70%의 피해를 주고 공격을 당하면 130%의 피해를 받지만 뇌속성에 공격을 하면 130%의 피해를 주고 공격을 당하면 70%의 피해를 받아.",
+            "火属性攻击水属性造成70%伤害，被攻击承受130%伤害；但攻击雷属性造成130%伤害，被攻击承受70%伤害。",
+        ),
+        (
+            "그러면 뇌속성은 수속성에 공격을 하면 130%의 피해를 주고 공격을 받을 때는 70%의 피해만 받겠네? 다만 화속성에 공격을 하면 70%의 피해를 주고 공격을 당하면 130%의 피해를 받지만 말이야.",
+            "那么雷属性攻击水属性造成130%伤害，被攻击时只承受70%伤害对吧？不过攻击火属性造成70%伤害，被攻击承受130%伤害哦。",
+        ),
+        (
+            "사용법은 (9) 키를 오래 누르고 있으면 기가 모이는데 기가 다 모일 때 9번 키를 떼면 머신건을 쏴. 그리고 MP 1.5배의 데미지를 줄 수 있으니까 꼭 써 봐.",
+            "用法是长按(9)键聚气，聚满时松开9号键就会发射机关枪。而且能造成MP的1.5倍伤害，一定要试试。",
+        ),
+    ];
+
+    /// 翻页：各页拼起来正好是完整译文（不重复、不漏字），页首不是标点，不切开数字，同一页重画结果不变
+    #[test]
+    fn pages_tile_the_translation_without_gaps_or_splits() {
+        for (ko, zh) in SAMPLES {
+            for cap in [14usize, 20, 27, 33] {
+                for seed in 0..8usize {
+                    let p = pieces(&[(ko, zh)]);
+                    let pages = game_pages(ko, |k| (cap + (k * 7 + seed * 3) % 5).saturating_sub(2).max(6));
+                    let mut joined = String::new();
+                    for tail in &pages {
+                        let got = p.page(tail, cap, None).or_else(|| (!joined.is_empty() || pages.len() == 1).then(|| zh.to_string()).filter(|_| pages.len() == 1));
+                        if let Some(g) = got {
+                            assert_eq!(p.page(tail, cap, None).unwrap_or_else(|| g.clone()), g, "redraw changed the page");
+                            joined.push_str(&g);
+                        }
+                    }
+                    if pages.len() > 1 {
+                        assert_eq!(&joined, zh, "cap {cap} seed {seed}");
+                    }
+                    // 边界检查：把每页的译文按顺序切开看
+                    let chars: Vec<char> = zh.chars().collect();
+                    let mut at = 0;
+                    let q = pieces(&[(ko, zh)]);
+                    for tail in &pages {
+                        if let Some(g) = q.page(tail, cap, None) {
+                            at += g.chars().count();
+                            if at > 0 && at < chars.len() {
+                                assert!(!bad_boundary(&chars, at), "cap {cap} seed {seed}: split inside token at {at}: {zh}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 只剩标点的页不应出现（`。` `，` 单独占一页）
+    #[test]
+    fn no_page_is_only_punctuation() {
+        for (ko, zh) in SAMPLES {
+            let p = pieces(&[(ko, zh)]);
+            let mut joined = String::new();
+            for tail in game_pages(ko, |_| 27) {
+                // 游戏这一页实际画了几个字（钩子数出来的）
+                let exact = squeeze(&tail).len().min(27);
+                let g = p.page(&tail, 27, Some(exact)).unwrap_or_else(|| zh.to_string());
+                assert!(g.chars().any(|c| !is_closing(c) && !c.is_whitespace()), "{g:?}");
+                joined.push_str(&g);
+            }
+            assert_eq!(&joined, zh);
+        }
+    }
+
+    #[test]
+    fn cut_never_splits_numbers_or_starts_with_punctuation() {
+        let zh: Vec<char> = "造成130%伤害，并回复1.5倍的HP；%d次。".chars().collect();
+        for c in 1..zh.len() {
+            let s = Pieces::snap(&zh, c, SNAP);
+            assert!(s == c || !bad_boundary(&zh, s) || bad_boundary(&zh, c), "{c}->{s}");
+            if s > 0 && s < zh.len() && bad_boundary(&zh, c) {
+                assert!(!bad_boundary(&zh, s), "{c}->{s} still bad");
+            }
+        }
     }
 }
