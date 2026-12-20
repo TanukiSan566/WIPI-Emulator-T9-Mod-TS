@@ -38,6 +38,32 @@ pub struct TranslateHook {
     diag: Diag,
     /// 逐字绘制的游戏：当前这个字是一句的开头还是延续（见 run.rs）
     run: Mutex<RunTracker>,
+    /// 多页对白每页放得下多少个字（从游戏自己的翻页学到）
+    pager: Mutex<Pager>,
+}
+
+/// 从翻页学“一页放得下多少个韩文字”：对白翻页后，新一页开头的剩余原文是上一页开头剩余原文的后缀，
+/// 两者长度之差就是上一页的字数。逐帧重画同一页时剩余原文不变，不会误判。
+#[derive(Default)]
+struct Pager {
+    last: Vec<char>,
+    cap: usize,
+}
+
+impl Pager {
+    /// 记下这一页开头的剩余原文（去空白），返回目前学到的页容量（还没学到是 0）
+    fn observe(&mut self, tail: &[char]) -> usize {
+        if tail != self.last.as_slice() {
+            if self.last.len() > tail.len() && self.last.ends_with(tail) {
+                let page = self.last.len() - tail.len();
+                if (6..=400).contains(&page) {
+                    self.cap = if self.cap == 0 { page } else { (self.cap * 3 + page + 2) / 4 };
+                }
+            }
+            self.last = tail.to_vec();
+        }
+        self.cap
+    }
 }
 
 impl TranslateHook {
@@ -53,7 +79,7 @@ impl TranslateHook {
             svc.cfg.enabled,
             rec.is_some()
         ));
-        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, lineidx, coded, diag, run: Mutex::new(RunTracker::default()) }
+        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, lineidx, coded, diag, run: Mutex::new(RunTracker::default()), pager: Mutex::new(Pager::default()) }
     }
 
     pub fn diag_report(&self) -> String {
@@ -112,6 +138,15 @@ impl TextHook for TranslateHook {
                 if let Some((text, basis)) = self.coded.lookup(sentence, glyph) {
                     self.diag.note("CODE", sentence);
                     self.run.lock().unwrap().set_replaced(true);
+                    return Some(RunAction::Replace { text, basis });
+                }
+                // 多页对白：这一页只画属于这一页的那段译文（整句一次画出来会超出对话框被裁掉，后面几页只剩碎片）
+                let squeezed: Vec<char> = sentence.chars().filter(|c| !c.is_whitespace()).collect();
+                let cap = self.pager.lock().unwrap().observe(&squeezed);
+                if let Some(text) = self.pieces.page(sentence, cap) {
+                    self.diag.note("PIECE", sentence);
+                    self.run.lock().unwrap().set_replaced(true);
+                    let basis: String = sentence.chars().filter(|c| !c.is_whitespace()).take(cap).collect();
                     return Some(RunAction::Replace { text, basis });
                 }
                 let found = self.translate_text(sentence);

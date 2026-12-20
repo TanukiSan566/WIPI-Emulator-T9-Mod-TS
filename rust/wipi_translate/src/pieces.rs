@@ -152,6 +152,9 @@ struct State {
     memo: HashMap<String, Vec<(usize, usize)>>,
 }
 
+/// 剩下的原文比一页多出不到这么多字，就当作最后一页（页长是估计值，有出入）
+const PAGE_SLACK: usize = 4;
+
 pub struct Pieces {
     segs: Vec<Seg>,
     /// 去掉空白后的原文，排序（用来判断“正在逐字打出的对白”）
@@ -435,6 +438,29 @@ impl Pieces {
             }
         }
         Some(out)
+    }
+
+    /// 多页对白（带头像的气泡）：原文还剩 `text` 没显示，游戏一页放得下大约 `cap` 个字（去空白后的韩文字数）。
+    /// 给出**这一页**对应的那一段译文。`text` 必须是某句已有译文的原文的后缀（整句也算）、而且比一页长得多；
+    /// 否则（最后一页、认不出来）返回 `None`，由调用方走原来的整段/折行路径。
+    /// 译文按和 [`Pieces::tail`]、[`Pieces::resolve`] 同一套切分点切，所以前后页首尾相接。
+    pub fn page(&self, text: &str, cap: usize) -> Option<String> {
+        let tc = squeeze(text);
+        let n = tc.len();
+        if cap == 0 || n <= cap + PAGE_SLACK {
+            return None;
+        }
+        let key: String = tc.iter().collect();
+        let mut st = self.state.lock().unwrap();
+        let (si, p) = self.candidates(&mut st, &key, &tc).into_iter().find(|&(si, p)| p + n == self.segs[si].src.len())?;
+        let seg = &self.segs[si];
+        let a = Self::cut(seg, p);
+        let mut b = Self::cut(seg, p + cap).max(a);
+        // 这一页之后只剩标点或不足 2 个字：并进这一页，免得下一页只画一个句号
+        if seg.trans[b..].iter().filter(|c| !is_clause_end(**c) && !c.is_whitespace()).count() < 2 {
+            b = seg.trans.len();
+        }
+        (b > a).then(|| seg.trans[a..b].iter().collect())
     }
 
     /// `text` 是某句已有译文的原文的真后缀吗（句尾被游戏折到下一行的韩文残片：`수 있다.`、`시켜준다.`）。
