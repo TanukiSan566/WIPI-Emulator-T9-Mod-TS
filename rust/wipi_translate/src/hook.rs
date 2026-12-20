@@ -30,6 +30,8 @@ pub struct TranslateHook {
     state: Mutex<State>,
     /// 已有译文的索引：折行的一行、`/` 分段的整页文字、带数字的模板。也用来认出“正在逐字打出的对白”，打完前先留空，不闪韩文
     pieces: Pieces,
+    /// 带 `|` 的译文按行建的索引（见 lines.rs）
+    lineidx: lines::LineIndex,
     /// 带内嵌控制码（`&y` `&0`）的句子：按控制码分段对应译文（见 codes.rs）
     coded: Coded,
     /// 诊断：游戏画出的文字有没有命中译文库（见 diag.rs）
@@ -43,6 +45,7 @@ impl TranslateHook {
         let entries = svc.cache.entries();
         let pieces = Pieces::new(&entries);
         let coded = Coded::new(&entries);
+        let lineidx = lines::LineIndex::new(&entries);
         let diag = Diag::new(format!(
             "cache_entries={} target={} enabled={} record_source={}",
             svc.cache.len(),
@@ -50,7 +53,7 @@ impl TranslateHook {
             svc.cfg.enabled,
             rec.is_some()
         ));
-        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, coded, diag, run: Mutex::new(RunTracker::default()) }
+        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, lineidx, coded, diag, run: Mutex::new(RunTracker::default()) }
     }
 
     pub fn diag_report(&self) -> String {
@@ -138,19 +141,26 @@ impl TranslateHook {
         let cfg = &self.svc.cfg;
         let plain = codes::strip(line);
         let plain = plain.trim();
+        // 这一行自己带控制码（`&o巴伦&0`）时不能取整句译文的第一行：它连同控制码一起画出来会显示成 `&o` 乱码，
+        // 而游戏换色后的每一段还会再来查一次、再画一遍（叠在一起）。带控制码的行一律按控制码分段取（codes.rs）
+        let line_has_code = codes::has_code(line);
+        let whole = if line_has_code { None } else { self.svc.cache.get(sentence).or_else(|| self.lineidx.get(sentence)) };
         let found: Option<(String, String)> = if !lang::needs_translation(plain, &cfg.target, cfg.translate_latin) {
             // 这一行没有外文（数字、空行）：照原样画
             None
-        } else if let Some(t) = self.svc.cache.get(sentence).and_then(|whole| lines::first_of_translation(sentence, &whole)) {
-            // 整句有译文，而且译文也是同样的行数：取它的第一行
+        } else if let Some(t) = whole.and_then(|w| lines::first_of_translation(sentence, &w)) {
+            // 整句（或从这一行起的后半句）有译文，而且译文也是同样的行数：取它的第一行
             self.diag.note("HIT", sentence);
-            Some((t, plain.to_string()))
+            Some((lines::clean(&t), plain.to_string()))
         } else if let Some((t, basis)) = self.coded.lookup(sentence, glyph) {
             self.diag.note("CODE", sentence);
-            Some((lines::first(&t).to_string(), lines::first(&basis).to_string()))
+            Some((lines::clean(lines::first(&t)), lines::first(&basis).to_string()))
+        } else if let Some(t) = self.lineidx.get(plain) {
+            self.diag.note("LINE", plain);
+            Some((lines::clean(&t), plain.to_string()))
         } else {
             // 这一行单独查（带数字的模板、`名称 X 数量`、带控制码的词都在里面）
-            self.translate_text(plain).map(|t| (t, plain.to_string()))
+            self.translate_text(plain).map(|t| (lines::clean(&t), plain.to_string()))
         };
         self.run.lock().unwrap().set_replaced(found.is_some());
         Some(match found {
@@ -197,6 +207,11 @@ impl TranslateHook {
         // 已有的译文（导入的、以前翻过的）不管实时翻译开没开都要用；实时翻译只决定“没有译文时要不要去请求”
         if let Some(t) = self.svc.cache.get(text) {
             self.diag.note("HIT", text);
+            return Some(t);
+        }
+        // 带 `|` 的整段译文里的某一行（帮助页等把每行分开画的游戏）
+        if let Some(t) = self.lineidx.get(text) {
+            self.diag.note("LINE", text);
             return Some(t);
         }
         // 带控制码的句子（整句或其中一段）

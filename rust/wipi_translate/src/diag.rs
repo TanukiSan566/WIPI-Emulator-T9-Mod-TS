@@ -7,9 +7,9 @@ use std::{collections::HashSet, sync::Mutex};
 use crate::record::escape;
 
 /// 最多记多少句不同的文字（防止日志无限变大）
-const MAX_LINES: usize = 300;
+const MAX_LINES: usize = 1500;
 /// 每句最多显示多少个字符
-const MAX_CHARS: usize = 80;
+const MAX_CHARS: usize = 400;
 
 struct Inner {
     seen: HashSet<String>,

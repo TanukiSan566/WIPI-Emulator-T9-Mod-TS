@@ -1,0 +1,136 @@
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -764,6 +764,29 @@
+             if let Some((avail, learned_pitch, max_rows)) = wrap
+                 && new_width > avail
+             {
++                // the game's clip box says how many rows can really be seen: fit the rows into it (smaller glyphs and row pitch,
++                // an ellipsis at the end as the last resort) instead of letting the last row be cut in half
++                let fitted = fit_rows(
++                    &translated,
++                    size,
++                    avail,
++                    y,
++                    &clip,
++                    learned_pitch,
++                    |c, s| {
++                        let scaled = use_font.0.as_scaled(use_font.0.pt_to_px_scale(s).unwrap());
++                        scaled.h_advance(scaled.scaled_glyph(c).id)
++                    },
++                    |s| use_font.0.pt_to_px_scale(s).unwrap().y,
++                );
++                if let Some(fit) = fitted {
++                    if fit.rows.len() > 1 {
++                        translated = fit.rows.join("\n");
++                        new_size = fit.size;
++                        x_scale = 1.0;
++                        pitch = fit.pitch;
++                    }
++                } else {
+                 let (rows, wrapped_size) = wrap_replacement(use_font, &translated, size, avail, max_rows as usize);
+                 if rows.contains('\n') {
+                     translated = rows;
+@@ -771,6 +794,7 @@
+                     x_scale = 1.0;
+                     pitch = if learned_pitch > 0 { learned_pitch } else { use_font.0.pt_to_px_scale(wrapped_size).map_or(14, |scale| scale.y.round() as i32 + 2) };
+                 }
++                }
+             }
+             replaced = Some((translated, alt.unwrap_or_else(|| font.clone()), new_size, x_scale, pitch));
+         }
+@@ -1370,6 +1394,62 @@
+     (best.0.join("\n"), best.1)
+ }
+ 
++/// A replacement broken into rows that all fit in the game's clip box.
++struct RowFit {
++    rows: Vec<String>,
++    size: f32,
++    pitch: i32,
++}
++
++/// Fits `text` into the rows a clip box can show below `y`. The box height is the truth about how many rows are visible: the
++/// number of rows the game happened to draw says nothing when its text is shorter than the box. Tries smaller glyphs and a
++/// tighter row pitch first, and when even the smallest does not fit keeps the rows that are fully visible and ends the last
++/// one with an ellipsis. `None` when the box has no room for two rows (nothing to wrap into) or `y` is outside it.
++fn fit_rows(
++    text: &str,
++    size: f32,
++    avail: f32,
++    y: i32,
++    clip: &Clip,
++    learned_pitch: i32,
++    advance: impl Fn(char, f32) -> f32,
++    px_height: impl Fn(f32) -> f32,
++) -> Option<RowFit> {
++    if clip.height == 0 || y < clip.y || y >= clip.y + clip.height as i32 {
++        return None;
++    }
++    let bottom = clip.y + clip.height as i32;
++    let mut last: Option<(Vec<String>, f32, i32, usize)> = None;
++    for (i, factor) in [1.0f32, 0.9, 0.82, 0.75, 0.68].into_iter().enumerate() {
++        let s = size * factor;
++        let px = px_height(s);
++        let pitch = match (learned_pitch > 0, i) {
++            (true, 0) => learned_pitch,
++            (true, _) => learned_pitch.min(px.ceil() as i32 + 2),
++            _ => px.round() as i32 + 2,
++        }
++        .max(1);
++        let capacity = ((bottom - y - px.ceil() as i32) / pitch).max(0) as usize + 1;
++        let rows = break_rows(text, avail, |c| advance(c, s));
++        if rows.len() <= capacity {
++            return (capacity >= 2).then_some(RowFit { rows, size: s, pitch });
++        }
++        last = Some((rows, s, pitch, capacity));
++    }
++    let (mut rows, s, pitch, capacity) = last?;
++    if capacity < 2 {
++        return None;
++    }
++    rows.truncate(capacity);
++    if let Some(row) = rows.last_mut() {
++        while !row.is_empty() && row.chars().map(|c| advance(c, s)).sum::<f32>() + advance('…', s) > avail {
++            row.pop();
++        }
++        row.push('…');
++    }
++    Some(RowFit { rows, size: s, pitch })
++}
++
+ pub fn string_width(font: &Font, string: &str, pt_size: f32) -> f32 {
+     let font = font.0.as_scaled(font.0.pt_to_px_scale(pt_size).unwrap());
+ 
+@@ -1405,6 +1485,32 @@
+     }
+ 
+     #[test]
++    fn rows_are_fitted_into_the_height_of_the_clip_box() {
++        // glyphs as wide as the font size, 1.2 x the size apart
++        let advance = |_c: char, s: f32| s;
++        let px = |s: f32| s;
++        // a box 36 px high starting at y = 100 shows two rows of 14 px glyphs at a 16 px pitch (100..116, 116..132) but not a third
++        let clip = Clip { x: 0, y: 90, width: 240, height: 46 };
++        let text = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"; // 36 glyphs
++        // 140 px per row: at 14 px that is 10 glyphs, 4 rows - too many, so the glyphs shrink until 2 rows (or fewer) hold it
++        let fit = super::fit_rows(text, 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        let capacity = ((136 - 100 - fit.size.ceil() as i32) / fit.pitch) as usize + 1;
++        assert!(fit.rows.len() <= capacity, "{} rows do not fit {} visible rows", fit.rows.len(), capacity);
++        // a sentence that fits at full size is left at full size
++        let fit = super::fit_rows("一二三四五六七八九十一二三四五", 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        assert_eq!((fit.rows.len(), fit.size, fit.pitch), (2, 14.0, 16));
++        // far too long: only fully visible rows are kept and the last one ends with an ellipsis
++        let long = "一二三四五六七八九十".repeat(12);
++        let fit = super::fit_rows(&long, 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        assert!(fit.rows.last().unwrap().ends_with('…'));
++        assert!(fit.rows.iter().all(|r| r.chars().map(|c| advance(c, fit.size)).sum::<f32>() <= 140.0));
++        // a box with room for one row only, or a start outside the box: nothing to fit
++        let one_row = Clip { x: 0, y: 95, width: 240, height: 16 };
++        assert!(super::fit_rows(text, 14.0, 140.0, 100, &one_row, 16, advance, px).is_none());
++        assert!(super::fit_rows(text, 14.0, 140.0, 300, &clip, 16, advance, px).is_none());
++    }
++
++    #[test]
+     fn rows_break_at_the_width_and_keep_punctuation_off_the_row_start() {
+         let rows = super::break_rows("一二三四五六七八九十一二，三四五六七八九十。", 80.0, |_| 10.0);
+         assert_eq!(rows, vec!["一二三四五六七八", "九十一二，三四五", "六七八九十。"]);
