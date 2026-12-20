@@ -687,64 +687,65 @@ object CheatPresetParser {
     internal fun evalArithmetic(input: String): Long? {
         val s = input.replace(" ", "").replace("\t", "")
         if (s.isEmpty()) return null
-        var pos = 0
+        val parser = object {
+            var pos = 0
 
-        fun parseExpr(): Long? {
-            var left = parseTerm() ?: return null
-            while (pos < s.length && (s[pos] == '+' || s[pos] == '-')) {
-                val op = s[pos++]
-                val right = parseTerm() ?: return null
-                left = if (op == '+') left + right else left - right
+            fun parseExpr(): Long? {
+                var left = parseTerm() ?: return null
+                while (pos < s.length && (s[pos] == '+' || s[pos] == '-')) {
+                    val op = s[pos++]
+                    val right = parseTerm() ?: return null
+                    left = if (op == '+') left + right else left - right
+                }
+                return left
             }
-            return left
-        }
 
-        fun parseTerm(): Long? {
-            var left = parseFactor() ?: return null
-            while (pos < s.length && s[pos] == '*') {
-                pos++
-                val right = parseFactor() ?: return null
-                left *= right
+            fun parseTerm(): Long? {
+                var left = parseFactor() ?: return null
+                while (pos < s.length && s[pos] == '*') {
+                    pos++
+                    val right = parseFactor() ?: return null
+                    left *= right
+                }
+                return left
             }
-            return left
-        }
 
-        fun parseFactor(): Long? {
-            if (pos >= s.length) return null
-            if (s[pos] == '+') {
-                pos++
-                return parseFactor()
-            }
-            if (s[pos] == '-') {
-                pos++
-                return parseFactor()?.let { -it }
-            }
-            if (s[pos] == '(') {
-                pos++
-                val v = parseExpr() ?: return null
-                if (pos >= s.length || s[pos] != ')') return null
-                pos++
-                return v
-            }
-            val start = pos
-            if (s.startsWith("0x", pos, ignoreCase = true)) {
-                pos += 2
-                val hexStart = pos
-                while (pos < s.length && (s[pos].lowercaseChar() in '0'..'9' || s[pos].lowercaseChar() in 'a'..'f')) {
+            fun parseFactor(): Long? {
+                if (pos >= s.length) return null
+                if (s[pos] == '+') {
+                    pos++
+                    return parseFactor()
+                }
+                if (s[pos] == '-') {
+                    pos++
+                    return parseFactor()?.let { -it }
+                }
+                if (s[pos] == '(') {
+                    pos++
+                    val v = parseExpr() ?: return null
+                    if (pos >= s.length || s[pos] != ')') return null
+                    pos++
+                    return v
+                }
+                val start = pos
+                if (s.startsWith("0x", pos, ignoreCase = true)) {
+                    pos += 2
+                    val hexStart = pos
+                    while (pos < s.length && (s[pos].lowercaseChar() in '0'..'9' || s[pos].lowercaseChar() in 'a'..'f')) {
+                        pos++
+                    }
+                    if (pos == hexStart) return null
+                    return s.substring(hexStart, pos).toLongOrNull(16)
+                }
+                while (pos < s.length && s[pos] in '0'..'9') {
                     pos++
                 }
-                if (pos == hexStart) return null
-                return s.substring(hexStart, pos).toLongOrNull(16)
+                if (pos == start) return null
+                return s.substring(start, pos).toLongOrNull()
             }
-            while (pos < s.length && s[pos] in '0'..'9') {
-                pos++
-            }
-            if (pos == start) return null
-            return s.substring(start, pos).toLongOrNull()
         }
-
-        val value = parseExpr() ?: return null
-        return if (pos == s.length) value else null
+        val value = parser.parseExpr() ?: return null
+        return if (parser.pos == s.length) value else null
     }
 }
 

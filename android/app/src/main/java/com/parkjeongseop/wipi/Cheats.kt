@@ -454,7 +454,7 @@ fun CheatScreen(state: CheatState, onClose: () -> Unit) {
                         },
                         shape = SegmentedButtonDefaults.itemShape(index, tabTitles.size),
                         icon = {},
-                    ) { Text(label) }
+                    ) { Text(label, maxLines = 1, softWrap = false) }
                 }
             }
             if (selectedTab == 0) {
