@@ -52,6 +52,7 @@ jobs:
             git apply --verbose ../wipi-translate/patches/wie-text-clamp.patch
             git apply --verbose ../wipi-translate/patches/wie-text-fitrows.patch
             git apply --verbose ../wipi-translate/patches/wie-vas-unlock.patch
+            git apply --verbose ../wipi-translate/patches/wie-aot-fault-fallback.patch
           } 2>&1 | tee "$LOGDIR/01-wie.log"
 
       - uses: actions/setup-java@v5

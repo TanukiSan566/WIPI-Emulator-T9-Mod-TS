@@ -1,0 +1,29 @@
+diff --git a/rust/wipi_core/src/lib.rs b/rust/wipi_core/src/lib.rs
+index 3a76c7f..8e18c9e 100644
+--- a/rust/wipi_core/src/lib.rs
++++ b/rust/wipi_core/src/lib.rs
+@@ -455,6 +455,12 @@ mod tests {
+     }
+ }
+ 
++/// A/B switch for the ARM AOT executor: `WIE_AOT=off`, or an (empty) file `aot_off.txt` in the Android shared folder
++/// (`/storage/emulated/0/WIPI Emulator/`), runs the plain interpreter instead.
++fn aot_disabled() -> bool {
++    std::env::var("WIE_AOT").as_deref() == Ok("off") || std::path::Path::new("/storage/emulated/0/WIPI Emulator/aot_off.txt").exists()
++}
++
+ /// Creates the right emulator for the given file, mirroring the
+ /// format-detection branch in wie_cli / wie_web.
+ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8], screen_mode: ScreenMode) -> anyhow::Result<Box<dyn Emulator>> {
+@@ -463,10 +469,7 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8],
+     // so thread scheduling (and every frame under WIE_VCLOCK) is the same; `WIE_AOT=off` selects the interpreter for A/B runs.
+     // No phone number is set: wie reports its default to titles that read the subscriber number.
+     let options = Options {
+-        aot: match std::env::var("WIE_AOT").as_deref() {
+-            Ok("off") => None,
+-            _ => Some(Box::new(PortableExecutor::new())),
+-        },
++        aot: if aot_disabled() { None } else { Some(Box::new(PortableExecutor::new())) },
+         ..Options::default()
+     };
+ 

@@ -1,0 +1,46 @@
+diff --git a/wie-core-arm/src/engine/arm32_cpu.rs b/wie-core-arm/src/engine/arm32_cpu.rs
+index e27e65b7..9ffc0419 100644
+--- a/wie-core-arm/src/engine/arm32_cpu.rs
++++ b/wie-core-arm/src/engine/arm32_cpu.rs
+@@ -199,6 +199,41 @@ impl ArmEngine for Arm32CpuEngine {
+                     self.cpu.reg_set(Mode::User, reg::CPSR, frame.cpsr);
+                     budget_consumed = count - frame.budget;
+                     if exit == CompiledExit::GuestFault {
++                        // Diagnostics for the AOT fault path (it used to fail silently): the state the executor reports, the code bytes the
++                        // guest really has at that pc, and the literal-pool words the Demon Hunter item-detail code loads its callees from.
++                        let fault_pc = self.cpu.reg_get(Mode::User, reg::PC);
++                        let read_word = |mem: &EmulatedMemory, address: u32| -> Option<u32> {
++                            let mut bytes = [0u8; 4];
++                            mem.read_range(address, 4, &mut bytes).ok().map(|_| u32::from_le_bytes(bytes))
++                        };
++                        let mut code = [0u8; 24];
++                        let code_start = (fault_pc & !1).wrapping_sub(12);
++                        let code_bytes: Vec<u8> = match self.mem.read_range(code_start, code.len(), &mut code) {
++                            Ok(_) => code.to_vec(),
++                            Err(_) => Vec::new(),
++                        };
++                        let regs: [u32; 16] = core::array::from_fn(|index| self.cpu.reg_get(Mode::User, index as u8));
++                        let probes: Vec<(u32, Option<u32>)> = [0x156c10u32, 0x156c14, 0x156c18, 0x156c1c]
++                            .into_iter()
++                            .map(|address| (address, read_word(&self.mem, address)))
++                            .collect();
++                        let list = read_word(&self.mem, regs[6]).unwrap_or(0);
++                        let list_words: Vec<Option<u32>> = (0..4).map(|index| read_word(&self.mem, list.wrapping_add(index * 4))).collect();
++                        tracing::error!(
++                            "AOT guest fault: address {:#x} pc {fault_pc:#x} cpsr {:#x} regs {regs:x?}; code at {code_start:#x}: {code_bytes:x?}; pool {probes:x?}; [r6]={list:#x} words {list_words:x?}",
++                            frame.fault_address,
++                            cpsr
++                        );
++                        // The executor reports a fault without reconstructing the instruction's effects. Drop AOT and let the interpreter
++                        // retry from this pc: a genuine fault faults again (with the interpreter's own full report), a compiled-code bug
++                        // simply carries on.
++                        if self.aot.is_some() {
++                            tracing::error!("AOT guest fault: disabling AOT and resuming in the interpreter");
++                            self.aot = None;
++                            interpret_one = false;
++                            lookup_entry = false;
++                            continue;
++                        }
+                         return Err(WieError::InvalidMemoryAccess(frame.fault_address));
+                     }
+                     interpret_one = exit == CompiledExit::InterpretOne;
