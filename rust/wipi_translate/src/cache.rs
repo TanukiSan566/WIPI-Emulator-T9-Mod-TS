@@ -31,7 +31,9 @@ pub struct Cache {
 pub fn is_junk(original: &str, translated: &str) -> bool {
     let t = translated.to_lowercase();
     let o = original.to_lowercase();
-    (t.contains("deepl") && !o.contains("deepl"))
+    // 翻译工具对一串数字/地名列表回的 `None`
+    (matches!(t.trim(), "none" | "null" | "nan" | "n/a") && !matches!(o.trim(), "none" | "null" | "nan" | "n/a"))
+        || (t.contains("deepl") && !o.contains("deepl"))
         || t.contains("<html")
         || t.contains("<!doctype")
         || (t.contains("older version of") && t.contains("continue using"))
@@ -91,6 +93,8 @@ impl Cache {
     fn usable(&self, original: &str, translated: &str) -> bool {
         self.target.starts_with("ko")
             || !translated.chars().any(|c| ('가'..='힣').contains(&c))
+            // 译文就是原文：故意保留原文的行（乱码区、帮助页里不翻的半行）。只有“和原文不同、又混着韩文”的才是脏数据
+            || translated == original
             || self.fresh.lock().unwrap().contains(original)
     }
 
@@ -104,7 +108,7 @@ impl Cache {
 
     /// 全部 (原文, 译文)（不含混杂韩文的）。折行片段匹配（`pieces`）等用它建索引。
     pub fn entries(&self) -> Vec<(String, String)> {
-        self.map.lock().unwrap().iter().filter(|(o, t)| self.usable(o, t)).map(|(o, t)| (o.clone(), t.clone())).collect()
+        self.map.lock().unwrap().iter().filter(|(o, t)| o != t && self.usable(o, t)).map(|(o, t)| (o.clone(), t.clone())).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -244,5 +248,35 @@ mod marker_tests {
         assert_eq!(strip_debug_marker("甲 (原文 3 个, 译文 4 个)"), "甲");
         assert_eq!(strip_debug_marker("普通译文（原文）"), "普通译文（原文）");
         assert_eq!(strip_debug_marker("他说(原文如此)。"), "他说(原文如此)。");
+    }
+}
+
+#[cfg(test)]
+mod usable_tests {
+    use super::*;
+
+    fn cache_with(lines: &[(&str, &str)]) -> Cache {
+        let dir = std::env::temp_dir().join(format!("wipi_usable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Cache::open(&dir, "zh-CN"); // 建目录
+        let body: String = lines.iter().map(|(o, t)| format!("{}\n", serde_json::json!({"o": o, "t": t}))).collect();
+        std::fs::write(cache_dir(&dir).join("zh-CN.jsonl"), body).unwrap();
+        Cache::open(&dir, "zh-CN")
+    }
+
+    #[test]
+    fn kept_original_lines_are_usable_but_mixed_garbage_is_not() {
+        // 读文件进来的（不是本次运行刚翻的）
+        let c = cache_with(&[("핌핌핌플플", "핌핌핌플플"), ("가나다 라마바", "中文 라마바"), ("안녕하세요", "你好")]);
+        assert_eq!(c.get("핌핌핌플플").as_deref(), Some("핌핌핌플플"), "故意保留原文：放行");
+        assert_eq!(c.get("가나다 라마바"), None, "和原文不同又混着韩文：脏数据");
+        assert_eq!(c.get("안녕하세요").as_deref(), Some("你好"));
+        assert!(c.entries().iter().all(|(o, t)| o != t), "原文==译文的行不进折行片段索引");
+    }
+
+    #[test]
+    fn none_from_the_translator_is_junk() {
+        assert!(is_junk("5,10,수로의진입로-3", "None"));
+        assert!(!is_junk("None", "None"));
     }
 }
