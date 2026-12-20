@@ -49,6 +49,9 @@ pub struct TranslateHook {
 /// 上一个游戏/上一次学到的页容量：同一台机器上的游戏对白框大小相近，新游戏第一页就不用等翻页才知道
 static LAST_CAP: AtomicUsize = AtomicUsize::new(0);
 
+/// 还没学到页容量时的估计值（去空白后的韩文字数）
+const DEFAULT_CAP: usize = 26;
+
 /// 学“一页放得下多少个韩文字”，两条路：
 /// - 翻页：对白翻页后，新一页开头的剩余原文是上一页开头剩余原文的后缀，两者长度之差就是上一页的字数。
 ///   逐帧重画同一页时剩余原文不变，不会误判；
@@ -69,7 +72,16 @@ impl Pager {
 
     /// 目前学到的页容量（这个游戏还没学到时用上一次学到的，都没有是 0）
     fn cap(&self) -> usize {
-        if self.cap > 0 { self.cap } else { LAST_CAP.load(Ordering::Relaxed) }
+        if self.cap > 0 {
+            return self.cap;
+        }
+        match LAST_CAP.load(Ordering::Relaxed) {
+            // 开机后第一段多页对白：谁也没翻过页、没数过字，页容量未知。
+            // 以前返回 0 = 当成单页，整句译文塞进第一页被对话框裁掉。先用带头像对白框的典型容量估一个，
+            // 翻过一页后马上被学到的真实值取代
+            0 => DEFAULT_CAP,
+            c => c,
+        }
     }
 
     /// 记下这一页开头的剩余原文（去空白），返回目前学到的页容量

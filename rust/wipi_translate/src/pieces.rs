@@ -501,6 +501,50 @@ impl Pieces {
         Some(out)
     }
 
+    /// 条目开头的“泄漏字符”个数：内存扫描常把长度字节/控制字符（`U` `q` `I` `K돟` `0#'3`）连在一句话前面记下来，
+    /// 游戏实际画的是不带它的那一段。只认第一个韩文字之前、不超过 4 个的非韩文字符
+    fn lead_junk(src: &[char]) -> usize {
+        match src.iter().position(|c| ('가'..='힣').contains(c)) {
+            Some(k) if k <= 4 => k,
+            _ => 0,
+        }
+    }
+
+    fn hangul_in(trans: &[char]) -> usize {
+        trans.iter().filter(|c| ('가'..='힣').contains(*c)).count()
+    }
+
+    /// 多页对白：从所有“这一页起到句尾正好是其原文后缀”的条目里挑**同一条**。
+    /// 以前取第一个：同一句在译文库里常有好几个版本（带泄漏前缀的、合并了相邻几句的、只翻了片段的），
+    /// 第 1 页和第 2 页会各挑到不同的条目——第 1 页因为前缀错位丢了开头的字，后面几页因为找不到上一页的记录，
+    /// 被当成“只有一页”返回空，游戏就退回去画韩文或重复前一页。现在：
+    /// ① 已经在翻的那一句（有上一页记录、且这一页在它后面）优先，保证每一页取自同一条译文；
+    /// ② 否则取原文最贴近这一页开头的（不多出前缀）、译文里韩文最少、原文最短的那一条
+    fn pick_page_candidate(&self, st: &mut State, key: &str, tc: &[char]) -> Option<(usize, usize)> {
+        let n = tc.len();
+        let cands: Vec<(usize, usize)> = self.candidates(st, key, tc).into_iter().filter(|&(si, p)| p + n == self.segs[si].src.len()).collect();
+        if cands.is_empty() {
+            return None;
+        }
+        let rank = |&(si, p): &(usize, usize)| {
+            let seg = &self.segs[si];
+            let lead = Self::lead_junk(&seg.src);
+            // 这一页离句首有多远（泄漏前缀不算）
+            let off = if p <= lead { 0 } else { p - lead };
+            (off, Self::hangul_in(&seg.trans), seg.src.len(), si)
+        };
+        let following = cands
+            .iter()
+            .filter(|&&(si, p)| matches!(st.chains.get(&si), Some(&(cp, ..)) if cp <= p))
+            .min_by_key(|&&c| {
+                let (si, p) = c;
+                let cp = st.chains.get(&si).map_or(0, |v| v.0);
+                (p - cp, rank(&c))
+            })
+            .copied();
+        following.or_else(|| cands.iter().min_by_key(|c| rank(c)).copied())
+    }
+
     /// 多页对白（带头像的气泡）：原文还剩 `text` 没显示，游戏一页放得下大约 `cap` 个字（去空白后的韩文字数）。
     /// `exact`：这一页游戏**实际画了**多少个字（数出来且确认过的才给）；有它就能准确判断是不是最后一页、后面还有几页。
     /// 给出**这一页**对应的那一段译文。`text` 必须是某句已有译文的原文的后缀（整句也算）。
@@ -517,9 +561,11 @@ impl Pieces {
         }
         let key: String = tc.iter().collect();
         let mut st = self.state.lock().unwrap();
-        let (si, p) = self.candidates(&mut st, &key, &tc).into_iter().find(|&(si, p)| p + n == self.segs[si].src.len())?;
+        let (si, p) = self.pick_page_candidate(&mut st, &key, &tc)?;
         let seg = &self.segs[si];
         let t = seg.trans.len();
+        // 句首落在泄漏前缀里（`q자신의…` 的 `q`）：这一页就是整句的开头
+        let p = if p > 0 && p <= Self::lead_junk(&seg.src) { 0 } else { p };
         let prev = st.chains.get(&si).copied();
         // 同一页重画（只有这一页刚数出准确字数、之前是估的时候才重新分）
         let same = matches!(prev, Some((cp, ..)) if cp == p);
@@ -832,6 +878,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 同一句在译文库里有好几个版本（带泄漏前缀、合并了前后句）：每一页都取同一条，第 1 页不丢字、后面的页不空
+    #[test]
+    fn pages_follow_one_entry_when_library_has_several_versions() {
+        let ko = "당신이 사라지고 나니까 우리.. 아니 당신을 추종했던 우리의 민족은 탈라가론 녀석들에게 짓밟혔죠.";
+        let zh = "你消失之后，我们..不，曾追随你的我们一族，就被塔拉加隆的家伙们践踏了。";
+        let p = pieces(&[
+            (&format!("U{ko}"), zh),
+            (&format!("{ko} 그래서 지금은 이렇게 숨어 지내고 있습니다."), "你消失之后，我们..不，曾追随你的我们一族，就被塔拉加隆的家伙们践踏了。所以现在才这样隐居度日。"),
+            (ko, zh),
+            ("민족은 탈라가론 녀석들에게 짓밟혔죠.", "我们一族被践踏了。"),
+        ]);
+        let pages = game_pages(ko, |_| 16);
+        assert!(pages.len() >= 3);
+        let mut joined = String::new();
+        for tail in &pages {
+            joined.push_str(&p.page(tail, 16, None).expect("every page of a known sentence has a slice"));
+        }
+        assert_eq!(joined, zh);
     }
 
     /// 只剩标点的页不应出现（`。` `，` 单独占一页）
