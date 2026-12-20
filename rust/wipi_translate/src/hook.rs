@@ -242,6 +242,11 @@ impl TranslateHook {
             self.diag.note("PIECE", text);
             return Some(t);
         }
+        // 句尾被游戏折到下一行的韩文残片：整句译文里已经包含它，画空
+        if self.pieces.is_suffix_of_known(text) {
+            self.diag.note("SKIP", text);
+            return Some(String::new());
+        }
         self.diag.note("MISS", text);
         if !cfg.enabled {
             // 没有译文：画原文。唯一的例外是逐字打出的对白（上一帧的延长、且是某条译文原文的前半段），打完之前先留空

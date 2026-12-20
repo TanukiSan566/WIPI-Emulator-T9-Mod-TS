@@ -221,7 +221,9 @@ mod tests {
         let n = translate_source_with(&dir, &Config::default(), engines, |_| true, |d| slept += d).unwrap();
         assert_eq!(n, 4);
         assert!(slept > Duration::ZERO, "should have waited between retries");
-        assert_eq!(Cache::open(&dir, "zh-CN").get("셋").as_deref(), Some("译:셋"));
+        // 假引擎的译文里带着原文（含韩文），读缓存会把它当旧的混杂译文滤掉，所以直接看文件
+        let c = Cache::open(&dir, "zh-CN");
+        assert!(fs::read_to_string(c.path()).unwrap().contains("译:셋"));
         let _ = fs::remove_dir_all(&dir);
     }
 

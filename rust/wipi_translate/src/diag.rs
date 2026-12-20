@@ -29,7 +29,7 @@ impl Diag {
         Self { header, inner: Mutex::new(Inner { seen: HashSet::new(), lines: Vec::new(), hit: 0, piece: 0, miss: 0 }) }
     }
 
-    /// `kind`：HIT（译文库命中）/ PIECE（折行片段命中）/ MISS（没有译文，画原文）。同一句只记第一次。
+    /// `kind`：HIT（译文库命中）/ PIECE（折行片段命中）/ MISS（没有译文，画原文）/ SKIP（整句译文的句尾残片，画空）。同一句只记第一次。
     pub fn note(&self, kind: &'static str, text: &str) {
         let mut g = self.inner.lock().unwrap();
         if !g.seen.insert(text.to_string()) {
@@ -38,6 +38,7 @@ impl Diag {
         match kind {
             "HIT" => g.hit += 1,
             "PIECE" => g.piece += 1,
+            "SKIP" => {}
             _ => g.miss += 1,
         }
         if g.lines.len() < MAX_LINES {

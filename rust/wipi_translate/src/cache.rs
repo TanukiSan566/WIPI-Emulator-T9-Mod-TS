@@ -2,7 +2,7 @@
 //! 한 번 번역된 문장은 다음부터 네트워크 없이 바로 쓰이고, 사용자가 파일을 직접 고쳐도 된다.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -19,7 +19,11 @@ struct Line {
 
 pub struct Cache {
     path: PathBuf,
+    /// 目标语言。非韩语目标下，译文里还夹着韩文音节的条目当作没有（见 `usable`）
+    target: String,
     map: Mutex<HashMap<String, String>>,
+    /// 这次运行里 `put` 进来的原文（刚翻出来/刚导入的）：不管译文里有没有韩文都照用，免得引擎结果被丢掉后每帧重新请求
+    fresh: Mutex<HashSet<String>>,
     file: Mutex<Option<File>>,
 }
 
@@ -57,22 +61,33 @@ impl Cache {
         }
         Self {
             path,
+            target: target.to_string(),
             map: Mutex::new(map),
+            fresh: Mutex::new(HashSet::new()),
             file: Mutex::new(None),
         }
     }
 
+    /// 译文能用吗：目标不是韩语，译文里却还有韩文音节（旧版本导入留在缓存里的“中韩混杂”译文），就不能用。
+    /// 这样的条目当作不存在，让整行译文索引/模板去顶替它，而不是把半截韩文画出来。
+    /// 这次运行里刚 `put` 的不受影响（见 `fresh`）
+    fn usable(&self, original: &str, translated: &str) -> bool {
+        self.target.starts_with("ko")
+            || !translated.chars().any(|c| ('가'..='힣').contains(&c))
+            || self.fresh.lock().unwrap().contains(original)
+    }
+
     pub fn get(&self, original: &str) -> Option<String> {
-        self.map.lock().unwrap().get(original).cloned()
+        self.map.lock().unwrap().get(original).filter(|t| self.usable(original, t)).cloned()
     }
 
     pub fn contains(&self, original: &str) -> bool {
-        self.map.lock().unwrap().contains_key(original)
+        self.map.lock().unwrap().get(original).is_some_and(|t| self.usable(original, t))
     }
 
-    /// 全部 (原文, 译文)。折行片段匹配（`pieces`）用它建索引。
+    /// 全部 (原文, 译文)（不含混杂韩文的）。折行片段匹配（`pieces`）等用它建索引。
     pub fn entries(&self) -> Vec<(String, String)> {
-        self.map.lock().unwrap().iter().map(|(o, t)| (o.clone(), t.clone())).collect()
+        self.map.lock().unwrap().iter().filter(|(o, t)| self.usable(o, t)).map(|(o, t)| (o.clone(), t.clone())).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -87,6 +102,7 @@ impl Cache {
         if is_junk(original, translated) {
             return;
         }
+        self.fresh.lock().unwrap().insert(original.to_string());
         {
             let mut map = self.map.lock().unwrap();
             if map.get(original).map(String::as_str) == Some(translated) {
@@ -150,6 +166,30 @@ mod tests {
             c.put("a", "DeepL says no");
             assert!(c.get("a").is_none());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translations_still_containing_korean_are_ignored_after_reload() {
+        let dir = tmp("mixed");
+        {
+            let c = Cache::open(&dir, "zh-CN");
+            c.put("가나", "甲나");
+            c.put("다라", "乙丙");
+            // 这次运行里刚放进去的照用
+            assert_eq!(c.get("가나").as_deref(), Some("甲나"));
+        }
+        // 下次启动：旧的混杂译文当作没有
+        let c = Cache::open(&dir, "zh-CN");
+        assert_eq!(c.get("가나"), None);
+        assert!(!c.contains("가나"));
+        assert_eq!(c.get("다라").as_deref(), Some("乙丙"));
+        assert_eq!(c.entries(), vec![("다라".to_string(), "乙丙".to_string())]);
+        // 韩语目标不受影响
+        {
+            Cache::open(&dir, "ko").put("가나", "甲나");
+        }
+        assert_eq!(Cache::open(&dir, "ko").get("가나").as_deref(), Some("甲나"));
         let _ = fs::remove_dir_all(&dir);
     }
 

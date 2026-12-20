@@ -437,6 +437,20 @@ impl Pieces {
         Some(out)
     }
 
+    /// `text` 是某句已有译文的原文的真后缀吗（句尾被游戏折到下一行的韩文残片：`수 있다.`、`시켜준다.`）。
+    /// 它的意思已经包含在整句译文里，画出来只会多出一截韩文：调用方应当画空。
+    /// 太短（不足 3 个字或不足 2 个韩文）的不算，免得吞掉正常的短词
+    pub fn is_suffix_of_known(&self, text: &str) -> bool {
+        let tc = squeeze(text);
+        let n = tc.len();
+        if n < 3 || tc.iter().filter(|c| ('가'..='힣').contains(*c)).count() < 2 {
+            return false;
+        }
+        let key: String = tc.iter().collect();
+        let mut st = self.state.lock().unwrap();
+        self.candidates(&mut st, &key, &tc).iter().any(|&(si, p)| p > 0 && p + n == self.segs[si].src.len())
+    }
+
     /// `text` 是某句原文的真前缀吗（对白还在逐字打出）
     pub fn is_proper_prefix(&self, text: &str) -> bool {
         let key: String = squeeze(text).into_iter().collect();
@@ -510,6 +524,19 @@ mod tests {
         let p = pieces(&[("남은 포인트 3", "剩余点数 3"), ("레벨 업 포인트", "升级点数")]);
         assert_eq!(p.resolve("남은 포인트 15").as_deref(), Some("剩余点数 15"));
         assert_eq!(p.resolve("레벨"), None);
+    }
+
+    #[test]
+    fn leftover_sentence_endings_are_recognised() {
+        let p = pieces(&[("이 무기는 사정거리가 길지만 연사력이 낮은 단점이 있다.", "这把武器射程很远，但射速较低。")]);
+        assert!(p.is_suffix_of_known("단점이 있다."));
+        assert!(p.is_suffix_of_known("낮은 단점이 있다."));
+        // 整句本身、太短的（不足 3 个字）、不在句尾的都不算
+        assert!(!p.is_suffix_of_known("이 무기는 사정거리가 길지만 연사력이 낮은 단점이 있다."));
+        assert!(p.is_suffix_of_known("있다."));
+        assert!(!p.is_suffix_of_known("다."));
+        assert!(!p.is_suffix_of_known("사정거리가 길지만"));
+        assert!(!p.is_suffix_of_known("게임 시작"));
     }
 
     #[test]
