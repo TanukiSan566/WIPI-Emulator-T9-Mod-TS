@@ -37,6 +37,22 @@ pub fn is_junk(original: &str, translated: &str) -> bool {
         || (t.contains("older version of") && t.contains("continue using"))
 }
 
+/// 排错导出文件 [C] 段每行末尾会加 `   （原文 N 个，译文 M 个）`；把导出文件整个导回来时它会被当成译文的一部分，
+/// 在游戏里画成 `(原文 0 个, 译文 1 个)`。读入/写入时把这个尾巴去掉
+pub fn strip_debug_marker(t: &str) -> String {
+    for open in ["（原文", "(原文"] {
+        if let Some(i) = t.rfind(open) {
+            let rest = &t[i + open.len()..];
+            let digits = |s: &str| s.chars().filter(|c| c.is_ascii_digit()).count();
+            let compact: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains('个') && compact.contains("译文") && digits(&compact) >= 2 && compact.chars().count() <= 20 && (compact.ends_with('）') || compact.ends_with(')')) {
+                return t[..i].trim_end().to_string();
+            }
+        }
+    }
+    t.to_string()
+}
+
 pub fn cache_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("translate")
 }
@@ -50,6 +66,7 @@ impl Cache {
         if let Ok(file) = File::open(&path) {
             for line in BufReader::new(file).lines().map_while(Result::ok) {
                 if let Ok(Line { o, t }) = serde_json::from_str::<Line>(&line) {
+                    let t = strip_debug_marker(&t);
                     // 以前被污染的缓存（错误提示当成了译文）读入时直接丢掉，之后重新翻译
                     if is_junk(&o, &t) {
                         map.remove(&o);
@@ -99,6 +116,8 @@ impl Cache {
     }
 
     pub fn put(&self, original: &str, translated: &str) {
+        let cleaned = strip_debug_marker(translated);
+        let translated = cleaned.as_str();
         if is_junk(original, translated) {
             return;
         }
@@ -212,5 +231,18 @@ mod tests {
         assert!(Cache::open(&dir, "en").is_empty());
         assert_eq!(clear_all(&dir), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::strip_debug_marker;
+
+    #[test]
+    fn leaked_debug_marker_is_removed() {
+        assert_eq!(strip_debug_marker("各装备分为五个品质。   （原文 0 个，译文 1 个）"), "各装备分为五个品质。");
+        assert_eq!(strip_debug_marker("甲 (原文 3 个, 译文 4 个)"), "甲");
+        assert_eq!(strip_debug_marker("普通译文（原文）"), "普通译文（原文）");
+        assert_eq!(strip_debug_marker("他说(原文如此)。"), "他说(原文如此)。");
     }
 }

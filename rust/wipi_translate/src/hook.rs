@@ -44,6 +44,11 @@ pub struct TranslateHook {
     run: Mutex<RunTracker>,
     /// 多页对白每页放得下多少个字（从游戏自己的翻页学到）
     pager: Mutex<Pager>,
+    /// 带 `|` 的说明页：当前这一行开头的 `tail`、是否已替换、上一次调用的时间。游戏每折一行都会把行首当作新句子再问一次，
+    /// 这些“行中间的新开头”必须画空（整行译文已在行首画完），否则每折一行就在上面叠一层译文
+    line: Mutex<Option<(String, bool)>>,
+    /// 上一次 `translate_run` 的时间（同一帧里连着画的各个字相隔很近）
+    last_call: Mutex<Instant>,
 }
 
 /// 上一个游戏/上一次学到的页容量：同一台机器上的游戏对白框大小相近，新游戏第一页就不用等翻页才知道
@@ -66,7 +71,8 @@ struct Pager {
 
 impl Pager {
     fn set(&mut self, page: usize) {
-        self.cap = if self.cap == 0 { page } else { (self.cap * 3 + page + 2) / 4 };
+        // 帮助页一行约 14 字、对白一页约 30 字：差得多说明换了场景，直接采用新值，不要平均出一个哪边都不对的数
+        self.cap = if self.cap == 0 || page.abs_diff(self.cap) * 3 > self.cap { page } else { (self.cap * 3 + page + 2) / 4 };
         LAST_CAP.store(self.cap, Ordering::Relaxed);
     }
 
@@ -130,7 +136,7 @@ impl TranslateHook {
             svc.cfg.enabled,
             rec.is_some()
         ));
-        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, lineidx, coded, diag, run: Mutex::new(RunTracker::default()), pager: Mutex::new(Pager::default()) }
+        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, lineidx, coded, diag, run: Mutex::new(RunTracker::default()), pager: Mutex::new(Pager::default()), line: Mutex::new(None), last_call: Mutex::new(Instant::now()) }
     }
 
     pub fn diag_report(&self) -> String {
@@ -169,6 +175,12 @@ impl TextHook for TranslateHook {
     }
 
     fn translate_run(&self, glyph: &str, tail: &str) -> Option<RunAction> {
+        let gap = {
+            let mut last = self.last_call.lock().unwrap();
+            let gap = last.elapsed();
+            *last = Instant::now();
+            gap
+        };
         let cfg = &self.svc.cfg;
         let sentence = tail.trim();
         let needs = lang::needs_translation(sentence, &cfg.target, cfg.translate_latin);
@@ -189,8 +201,15 @@ impl TextHook for TranslateHook {
             Cls::Cont { replaced: false } => Some(RunAction::Keep),
             Cls::Start => {
                 // 游戏在 `|` 处自己换行：只替换当前这一行，下一行从它的第一个字起作为新的一句再查（见 lines.rs）
+                if let Some(act) = self.midline(sentence, gap) {
+                    self.diag.note("ROW", sentence);
+                    return Some(act);
+                }
                 if let Some(line) = lines::current_line(tail) {
-                    return self.run_line(sentence, glyph, line);
+                    let act = self.run_line(sentence, glyph, line);
+                    let replaced = matches!(act, Some(RunAction::Replace { .. }));
+                    *self.line.lock().unwrap() = Some((sentence.to_string(), replaced));
+                    return act;
                 }
                 // 带控制码的句子：只画游戏正在画的这一段对应的译文
                 if let Some((text, basis)) = self.coded.lookup(sentence, glyph) {
@@ -227,6 +246,21 @@ impl TextHook for TranslateHook {
 }
 
 impl TranslateHook {
+    /// `sentence` 是不是刚处理过的那一行的“行中间”：它是那一行开头 `tail` 的真后缀、中间没有 `|`（没换行）、
+    /// 而且紧跟着上一次调用（同一帧里连着画的各行；翻页要隔一帧以上，不会被误吞）
+    fn midline(&self, sentence: &str, gap: Duration) -> Option<RunAction> {
+        let st = self.line.lock().unwrap();
+        let (start, replaced) = st.as_ref()?;
+        let fresh = gap < Duration::from_millis(50);
+        let skipped = start.len().checked_sub(sentence.len()).filter(|&n| n > 0 && start.ends_with(sentence)).map(|n| &start[..n]);
+        let is_mid = fresh && skipped.is_some_and(|p| !p.contains('|') && p.chars().count() <= 120);
+        if !is_mid {
+            return None;
+        }
+        let act = if *replaced { RunAction::Replace { text: String::new(), basis: String::new() } } else { RunAction::Keep };
+        Some(act)
+    }
+
     /// 游戏刚画完一页对白（`start` 是这一页开头起到句尾的原文，`count` 是这一页画了几个字）：记下页的字数、学页容量。
     /// `|` 分行的说明不算（每行单独画）
     fn learn_page(&self, start: &str, count: usize) {
