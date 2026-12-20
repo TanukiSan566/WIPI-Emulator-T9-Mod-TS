@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -774,35 +776,44 @@ fun CheatPresetTab(state: CheatState) {
     val presetFile = state.presetFile
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 顶部状态栏
-        Row(
+        // 顶部状态栏（适配窄屏：标题与操作按钮分行显示）
+        Column(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    presetFile?.let { it.title.ifEmpty { it.displayName } }
-                        ?: tr("未找到匹配的作弊文件", "No matching cheat file"),
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    presetFile?.let { "${it.displayName} · ${it.entries.size} " + tr("项", "entries") }
-                        ?: "${SharedFiles.cheatDir().absolutePath}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            TextButton(onClick = { state.reloadPresets(context) }) { Text(tr("刷新", "Reload")) }
-            TextButton(onClick = {
-                availableFiles = CheatFileLocator.listCheatFiles()
-                showPicker = true
-            }) { Text(tr("选文件", "Pick")) }
-            if (state.presetEnabled.isNotEmpty()) {
-                TextButton(onClick = { state.clearAllPresets() }) { Text(tr("全关", "All off")) }
+            Text(
+                presetFile?.let { it.title.ifEmpty { it.displayName } }
+                    ?: tr("未找到匹配的作弊文件", "No matching cheat file"),
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                presetFile?.let { "${it.displayName} · ${it.entries.size} " + tr("项", "entries") }
+                    ?: "${SharedFiles.cheatDir().absolutePath}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TextButton(onClick = { state.reloadPresets(context) }) {
+                    Text(tr("刷新", "Reload"), maxLines = 1, softWrap = false)
+                }
+                TextButton(onClick = {
+                    availableFiles = CheatFileLocator.listCheatFiles()
+                    showPicker = true
+                }) {
+                    Text(tr("选文件", "Pick"), maxLines = 1, softWrap = false)
+                }
+                if (state.presetEnabled.isNotEmpty()) {
+                    TextButton(onClick = { state.clearAllPresets() }) {
+                        Text(tr("全关", "All off"), maxLines = 1, softWrap = false)
+                    }
+                }
             }
         }
         HorizontalDivider()
@@ -823,10 +834,15 @@ fun CheatPresetTab(state: CheatState) {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { SharedFiles.requestAccess(context) }) { Text(tr("去授权", "Grant")) }
-                        OutlinedButton(onClick = { importLauncher.launch(arrayOf("text/*", "application/octet-stream")) }) {
-                            Text(tr("直接选 txt 导入", "Import txt"))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(onClick = { SharedFiles.requestAccess(context) }, modifier = Modifier.fillMaxWidth()) {
+                            Text(tr("去授权", "Grant"), maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = { importLauncher.launch(arrayOf("text/*", "application/octet-stream")) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(tr("直接选 txt 导入", "Import txt"), maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -844,14 +860,14 @@ fun CheatPresetTab(state: CheatState) {
 
         if (presetFile == null || presetFile.entries.isEmpty()) {
             Column(
-                modifier = Modifier.fillMaxSize().padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
                     if (presetFile == null) {
                         tr(
-                            "把作弊文件放到：${SharedFiles.cheatDir().absolutePath}\n推荐命名：恶魔猎人_Cheat.txt 或 <AID>_Cheat.txt（查看同目录 README_Cheat.txt 获取完整写法）。",
-                            "Put cheat files in: ${SharedFiles.cheatDir().absolutePath}\nExample: DemonHunter_Cheat.txt or <AID>_Cheat.txt (see README_Cheat.txt).",
+                            "把作弊文件放到：${SharedFiles.cheatDir().absolutePath}\n推荐命名：恶魔猎手_Cheat.txt 或 010100D5_Cheat.txt（查看同目录 README_Cheat.txt 获取完整写法）。",
+                            "Put cheat files in: ${SharedFiles.cheatDir().absolutePath}\nExample: DemonHunter_Cheat.txt or 010100D5_Cheat.txt (see README_Cheat.txt).",
                         )
                     } else {
                         tr("这个作弊文件里还没有解析到有效条目，请检查语法后点「刷新」。", "No valid entries found in this file. Check syntax and tap Reload.")
@@ -859,15 +875,21 @@ fun CheatPresetTab(state: CheatState) {
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { importLauncher.launch(arrayOf("text/*", "application/octet-stream")) }) {
-                        Text(tr("导入 _Cheat.txt", "Import _Cheat.txt"))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = { importLauncher.launch(arrayOf("text/*", "application/octet-stream")) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(tr("导入 _Cheat.txt", "Import _Cheat.txt"), maxLines = 1, softWrap = false)
                     }
-                    OutlinedButton(onClick = {
-                        CheatFileLocator.ensureCheatDir()
-                        state.reloadPresets(context)
-                    }) {
-                        Text(tr("生成说明模板", "Create README"))
+                    OutlinedButton(
+                        onClick = {
+                            CheatFileLocator.ensureCheatDir()
+                            state.reloadPresets(context)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(tr("生成说明模板", "Create README"), maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -994,7 +1016,7 @@ private fun PresetEntryCard(state: CheatState, entry: CheatPresetEntry) {
                     Button(
                         onClick = { state.runPresetOnce(entry) },
                         enabled = canRun,
-                    ) { Text(tr("执行", "Apply")) }
+                    ) { Text(tr("执行", "Apply"), maxLines = 1, softWrap = false) }
                 }
             }
 
