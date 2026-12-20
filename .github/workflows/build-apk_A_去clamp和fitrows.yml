@@ -1,4 +1,4 @@
-name: out_clamp_build-apk
+name: build-apk-去clam和fitrows
 on:
   workflow_dispatch:
   push:
@@ -50,7 +50,7 @@ jobs:
             git apply --verbose ../wipi-translate/patches/wie-audio-midi-fallback.patch
             git apply --verbose ../wipi-translate/patches/wie-text-wrap.patch
             # git apply --verbose ../wipi-translate/patches/wie-text-clamp.patch
-            git apply --verbose ../wipi-translate/patches/wie-text-fitrows.patch
+            # git apply --verbose ../wipi-translate/patches/wie-text-fitrows.patch
             git apply --verbose ../wipi-translate/patches/wie-vas-unlock.patch
           } 2>&1 | tee "$LOGDIR/01-wie.log"
 
