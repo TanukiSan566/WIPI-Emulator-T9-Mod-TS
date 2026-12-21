@@ -1,0 +1,41 @@
+name: port-probe
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: app }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - name: Apply patches on wie v0.3.5
+        run: |
+          mkdir out
+          git clone --depth 1 --branch v0.3.5 https://github.com/dlunch/wie.git wie
+          cd wie
+          for n in text-hook audio-duration-throttle lwc-geometry text-run text-fit audio-midi-fallback text-wrap text-clamp text-fitrows vas-unlock null-page; do
+            p=../app/patches/wie-$n.patch
+            if git apply --ignore-whitespace "$p" 2>/dev/null; then echo "OK      $n"
+            else echo "PARTIAL $n"; git apply --ignore-whitespace --reject "$p" 2>&1; fi
+          done | tee ../out/patches.log
+          find . -name '*.rej' | xargs -r tar czf ../out/rejects.tar.gz
+          git diff > ../out/applied.diff
+      - name: Check app against new core
+        run: |
+          cd app/rust
+          sed -i '/wie_core_arm_portable/d' Cargo.toml */Cargo.toml
+          sed -i '/^\[patch.crates-io\]/,$d' Cargo.toml
+          awk '/^\[patch/{f=1} /^\[/&&!/^\[patch/{f=0} f' ../../wie/Cargo.toml >> Cargo.toml
+          rm -f Cargo.lock
+          cargo check --keep-going -p wipi_translate -p wipi_core 2>&1 | tee ../../out/check.log || true
+      - name: Publish result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip -r port-probe.zip out
+          gh release delete port-probe --yes --cleanup-tag -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+          gh release create port-probe port-probe.zip -R "$GITHUB_REPOSITORY" --prerelease --title port-probe --notes "wie v0.3.5 移植探测结果" --target "$GITHUB_SHA"
