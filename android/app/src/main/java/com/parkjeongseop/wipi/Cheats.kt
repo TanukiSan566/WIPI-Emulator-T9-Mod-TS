@@ -395,6 +395,66 @@ class CheatState(
         paramPrefs.edit { putString(gameId, obj.toString()) }
     }
 
+    /** 导出地址前后各 128 字节（共 256B）十六进制快照到 Cheat/dump_<ADDR>.txt，用于制作 AOB 特征码 */
+    fun dumpAround(context: Context, centerAddr: Int) {
+        val appCtx = context.applicationContext
+        native({
+            val start = (centerAddr and 3.inv()) - 0x80
+            val total = 0x100
+            val bytes = IntArray(total) { -1 }
+            var off = 0
+            while (off < total) {
+                val raw = WipiNative.nativeCheatRead(start + off, 4)
+                if (raw >= 0L) {
+                    val v = raw.toInt()
+                    bytes[off] = v and 0xFF
+                    bytes[off + 1] = (v ushr 8) and 0xFF
+                    bytes[off + 2] = (v ushr 16) and 0xFF
+                    bytes[off + 3] = (v ushr 24) and 0xFF
+                }
+                off += 4
+            }
+            val sb = StringBuilder()
+            sb.append("TARGET=0x%08X  RANGE=0x%08X..0x%08X\n".format(centerAddr, start, start + total))
+            var row = 0
+            while (row < total) {
+                val addr = start + row
+                val hexPart = (0 until 16).joinToString(" ") { i ->
+                    val b = bytes[row + i]
+                    if (b >= 0) "%02X".format(b) else "??"
+                }
+                val u32Part = (0 until 16 step 4).joinToString(" ") { i ->
+                    val b0 = bytes[row + i]
+                    if (b0 < 0) "????????"
+                    else {
+                        val v = (bytes[row + i] and 0xFF) or
+                            ((bytes[row + i + 1] and 0xFF) shl 8) or
+                            ((bytes[row + i + 2] and 0xFF) shl 16) or
+                            ((bytes[row + i + 3] and 0xFF) shl 24)
+                        "%08X".format(v)
+                    }
+                }
+                val mark = if (centerAddr in addr until (addr + 16)) "  <-- TARGET" else ""
+                sb.append("0x%08X: %-47s | %s%s\n".format(addr, hexPart, u32Part, mark))
+                row += 16
+            }
+            val dir = if (SharedFiles.hasAccess(appCtx)) {
+                SharedFiles.cheatDir().apply { mkdirs() }
+            } else {
+                File(appCtx.filesDir, "cheats").apply { mkdirs() }
+            }
+            val out = File(dir, "dump_%08X.txt".format(centerAddr))
+            out.writeText(sb.toString())
+            out.absolutePath
+        }) { savedPath ->
+            android.widget.Toast.makeText(
+                appCtx,
+                tr("已导出: $savedPath", "Dumped: $savedPath"),
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+
     companion object {
         private const val PREFS = "cheats"
         private const val PRESET_PARAM_PREFS = "cheat_preset_params"
@@ -492,6 +552,7 @@ private fun Note(text: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CheatList(state: CheatState, innerPadding: PaddingValues) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     var valueText by rememberSaveable { mutableStateOf("") }
     var width by rememberSaveable { mutableIntStateOf(0) }
     val value = parseCheatValue(valueText)
@@ -569,6 +630,9 @@ private fun CheatList(state: CheatState, innerPadding: PaddingValues) {
                     )
                 }
                 Text(cheatValueText(result.value, result.width), fontFamily = FontFamily.Monospace)
+                TextButton(onClick = { state.dumpAround(context, result.address) }) {
+                    Text(tr("导", "D"), maxLines = 1, softWrap = false)
+                }
                 IconButton(onClick = { state.add(result) }, enabled = !isSaved) {
                     Icon(if (isSaved) Icons.Filled.Check else Icons.Filled.Add, stringResource(R.string.cheat_add))
                 }

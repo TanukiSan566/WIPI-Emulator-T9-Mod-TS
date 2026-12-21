@@ -769,6 +769,7 @@ pub fn set_paused(paused: bool) {
     let session = lock_session();
     if let Some(session) = session.as_ref() {
         session.paused.store(paused, Ordering::SeqCst);
+        session.platform.set_paused(paused);
     }
 }
 

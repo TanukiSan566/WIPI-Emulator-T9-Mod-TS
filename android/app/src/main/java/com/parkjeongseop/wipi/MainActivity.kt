@@ -116,6 +116,8 @@ object EmulatorHooks {
     var paused = false
     /** 设置/金手指页面打开时，按键留给界面（返回键才能关闭设置页） */
     var overlay = false
+    /** 游戏画面被暂停层、设置或金手指盖住时，任何实体按键都不能传给游戏 */
+    val gameCovered get() = paused || overlay
 }
 
 class MainActivity : ComponentActivity() {
@@ -328,7 +330,10 @@ class MainActivity : ComponentActivity() {
         }
 
         emulatorActive = screen == Screen.Emulator
-        androidx.compose.runtime.SideEffect { EmulatorHooks.overlay = showSettings || showCheats }
+        androidx.compose.runtime.SideEffect {
+            EmulatorHooks.overlay = showSettings || showCheats
+            if (EmulatorHooks.overlay) releaseAllSources()
+        }
 
         Box(modifier = Modifier.fillMaxSize()) {
             when (screen) {
@@ -544,6 +549,11 @@ class MainActivity : ComponentActivity() {
         if (count == 0) WipiNative.nativeKeyDown(key) // 키 반복은 Rust 쪽에서 처리
     }
 
+    /** 界面盖住游戏时松开所有还按着的键，免得恢复后一直卡在按下状态 */
+    private fun releaseAllSources() {
+        heldSources.keys.toList().forEach { releaseSource(it) }
+    }
+
     private fun releaseSource(source: Any): Boolean {
         val key = heldSources.remove(source) ?: return false
         val count = keyHolds[key] ?: 1
@@ -566,7 +576,9 @@ class MainActivity : ComponentActivity() {
         // 长按确认键开出菜单的那次按压：剩下的重复按下/松手不能再传给界面（否则会点到顶栏按钮）
         if (!emulatorActive && LibraryKeys.isCenter(event.keyCode) && event.downTime == LibraryKeys.swallowDownTime) return true
         if (!emulatorActive && LibraryKeys.listener?.invoke(event) == true) return true
-        if (emulatorActive && !EmulatorHooks.paused && !EmulatorHooks.overlay) {
+        // 暂停层（上面没有别的页面）：实体按键一律无效，只能点屏幕继续。音量键照常交给系统
+        if (emulatorActive && EmulatorHooks.paused && !EmulatorHooks.overlay && ButtonMap.assignable(event.keyCode)) return true
+        if (emulatorActive && !EmulatorHooks.gameCovered) {
             // 已映射的按键（含返回键、中间键、右键）直接交给游戏；返回键没映射时才走系统返回
             if (settings.buttonMap.containsKey(event.keyCode)) {
                 if (event.action == KeyEvent.ACTION_DOWN) onKeyDown(event.keyCode, event) else onKeyUp(event.keyCode, event)
@@ -577,7 +589,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (!emulatorActive) return super.onKeyDown(keyCode, event)
+        // 金手指/设置打开时走系统默认处理：返回键就是安卓返回键，即使它映射给了游戏
+        if (!emulatorActive || EmulatorHooks.gameCovered) return super.onKeyDown(keyCode, event)
         val key = settings.buttonMap[keyCode] ?: return super.onKeyDown(keyCode, event)
         if (key == "PAUSE") {
             if (event.repeatCount == 0) EmulatorHooks.togglePause?.invoke()
@@ -589,13 +602,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         if (releaseSource(keyCode)) return true
-        if (emulatorActive && keyCode in settings.buttonMap) return true
+        if (emulatorActive && !EmulatorHooks.gameCovered && keyCode in settings.buttonMap) return true
         return super.onKeyUp(keyCode, event)
     }
 
     /** 게임패드 왼쪽 스틱 → 방향키 (iOS GCController leftThumbstick 매핑과 동일, 임계값 0.5) */
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if (!emulatorActive || event.source and InputDevice.SOURCE_JOYSTICK == 0) {
+        if (!emulatorActive || EmulatorHooks.gameCovered || event.source and InputDevice.SOURCE_JOYSTICK == 0) {
             return super.onGenericMotionEvent(event)
         }
 
@@ -626,18 +639,19 @@ class MainActivity : ComponentActivity() {
         // 게임이 요청한 문자 입력 (입력 창에 처음 채울 문자열). 답할 때까지 다음 요청을 가져오지 않는다
         var textRequest by remember { mutableStateOf<String?>(null) }
 
-        // 시스템 뒤로가기: 실수 종료 방지를 위해 먼저 일시정지 메뉴, 일시정지 중 다시 누르면 종료 (에뮬 표준 패턴)
+        // 系统返回：游戏中打开暂停层；暂停层上返回无效（继续靠点屏幕，退出靠「退出游戏」按钮）
         BackHandler {
-            if (paused) {
-                onExit()
-            } else {
+            if (!paused) {
                 paused = true
                 WipiNative.nativeSetPaused(true)
             }
         }
 
         // 实体“暂停”键（默认 F3）
-        androidx.compose.runtime.SideEffect { EmulatorHooks.paused = paused }
+        androidx.compose.runtime.SideEffect {
+            EmulatorHooks.paused = paused
+            if (paused) releaseAllSources()
+        }
         DisposableEffect(Unit) {
             EmulatorHooks.togglePause = {
                 paused = !paused

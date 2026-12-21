@@ -218,6 +218,8 @@ enum Control {
     /// 호스트 볼륨 (0.0~1.0). PCM(효과음)과 MIDI(배경음악)를 분리 조절 —
     /// 사운드폰트 음량과 게임 내장 샘플 음량이 게임마다 달라 밸런스 보정이 필요 (웹버전과 동일).
     SetVolume { pcm: f32, midi: f32 },
+    /// 暂停/继续：暂停时输出静音，播放位置原地不动
+    SetPaused(bool),
     /// 游戏结束：静音并结束音频线程
     Shutdown,
 }
@@ -291,6 +293,11 @@ impl AudioEngine {
     /// 볼륨 설정 (0.0~1.0, 0이면 음소거) — PCM(효과음)/MIDI(배경음악) 분리
     pub fn set_volume(&self, pcm: f32, midi: f32) {
         let _ = self.tx.send(Control::SetVolume { pcm, midi });
+    }
+
+    /// 暂停或继续所有声音（背景音乐和音效）
+    pub fn set_paused(&self, paused: bool) {
+        let _ = self.tx.send(Control::SetPaused(paused));
     }
 
     pub fn sink(&self) -> AudioSink {
@@ -411,6 +418,7 @@ struct Engine {
     /// 还没并入全局诊断的计数（每秒并入一次）
     pending_frames: u64,
     pending_peak: f32,
+    paused: bool,
     // 每块的临时缓冲
     left: Vec<f32>,
     right: Vec<f32>,
@@ -448,6 +456,7 @@ impl Engine {
             record_stats: false,
             pending_frames: 0,
             pending_peak: 0.0,
+            paused: false,
             left: vec![0.0; BLOCK_FRAMES],
             right: vec![0.0; BLOCK_FRAMES],
             mix_left: vec![0.0; BLOCK_FRAMES],
@@ -497,6 +506,7 @@ impl Engine {
                     self.pcm_volume = pcm.clamp(0.0, 1.0);
                     self.midi_volume = midi.clamp(0.0, 1.0);
                 }
+                Control::SetPaused(paused) => self.paused = paused,
                 Control::Shutdown => {
                     self.shut = true;
                     self.playbacks.clear();
@@ -813,7 +823,8 @@ impl Engine {
         for chunk in out.chunks_exact_mut(BLOCK_FRAMES * 2) {
             self.drain_controls();
 
-            if self.shut {
+            // 暂停时不推进序列、不渲染：继续后从停下的地方接着放
+            if self.shut || self.paused {
                 chunk.fill(0.0);
                 continue;
             }
@@ -987,6 +998,20 @@ mod tests {
         // 两个同相的 12000/32768 正弦同时发声，峰值接近两倍；旧版的队列只会有一个
         let peak = out.iter().fold(0.0f32, |a, b| a.max(b.abs()));
         assert!(peak > 0.6, "两路 PCM 应当叠加，峰值 {peak}");
+    }
+
+    #[test]
+    fn pausing_silences_output_and_keeps_the_position() {
+        let mut engine = Engine::new(None, None, None);
+        play(&mut engine, 1, wave_sequence(300, 0), false);
+        assert!(rms(&render_ms(&mut engine, 100)) > 0.05);
+
+        engine.push(Control::SetPaused(true));
+        assert_eq!(rms(&render_ms(&mut engine, 1000)), 0.0);
+
+        // 暂停 1 秒后继续：300ms 的声音还剩约 200ms
+        engine.push(Control::SetPaused(false));
+        assert!(rms(&render_ms(&mut engine, 100)) > 0.05);
     }
 
     #[test]

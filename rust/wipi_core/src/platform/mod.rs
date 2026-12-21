@@ -68,10 +68,15 @@ struct GameClock {
     speed_percent: u64,
     real_anchor_ms: u64,
     game_anchor_ms: u64,
+    /// 暂停时时钟停在 game_anchor_ms
+    paused: bool,
 }
 
 impl GameClock {
     fn now_ms(&self, real_ms: u64) -> u64 {
+        if self.paused {
+            return self.game_anchor_ms;
+        }
         self.game_anchor_ms + real_ms.saturating_sub(self.real_anchor_ms) * self.speed_percent / 100
     }
 
@@ -80,7 +85,15 @@ impl GameClock {
             speed_percent: percent.clamp(10, 1000) as u64,
             real_anchor_ms: real_ms,
             game_anchor_ms: self.now_ms(real_ms),
+            paused: self.paused,
         };
+    }
+
+    /// 继续时从暂停的那一刻接着走，游戏感觉不到中间过了多久
+    fn set_paused(&mut self, real_ms: u64, paused: bool) {
+        self.game_anchor_ms = self.now_ms(real_ms);
+        self.real_anchor_ms = real_ms;
+        self.paused = paused;
     }
 }
 
@@ -118,6 +131,7 @@ impl MobilePlatform {
                 speed_percent: 100,
                 real_anchor_ms: 0,
                 game_anchor_ms: 0,
+                paused: false,
             }),
             text_entry: Mutex::new(TextEntry::Idle),
         }
@@ -130,6 +144,12 @@ impl MobilePlatform {
     /// 게임 속도 (퍼센트, 100 = 원래 속도, 10~1000으로 제한). 타이머·sleep이 그 배율로 흐른다.
     pub fn set_speed(&self, percent: u32) {
         self.game_clock.lock().unwrap().set_speed(real_now_ms(), percent);
+    }
+
+    /// 暂停/继续声音和游戏时钟（模拟器 tick 的停止由 session 控制）
+    pub fn set_paused(&self, paused: bool) {
+        self.game_clock.lock().unwrap().set_paused(real_now_ms(), paused);
+        self.audio_engine.set_paused(paused);
     }
 
     /// 가상 시계 활성화 — now()가 실시간 대신 호출마다 1ms 전진하는 결정적 시계를
@@ -311,6 +331,7 @@ mod tests {
             speed_percent: 100,
             real_anchor_ms: 0,
             game_anchor_ms: 0,
+            paused: false,
         };
         // 100%에선 실제 시각 그대로
         assert_eq!(clock.now_ms(1_700_000_000_000), 1_700_000_000_000);
@@ -327,6 +348,22 @@ mod tests {
         // 범위를 벗어난 배율은 10%~1000%로 제한
         clock.set_speed(1_700_000_003_000, 0);
         assert_eq!(clock.now_ms(1_700_000_004_000), 1_700_000_004_100);
+    }
+
+    #[test]
+    fn game_clock_stands_still_while_paused() {
+        let mut clock = GameClock {
+            speed_percent: 200,
+            real_anchor_ms: 1000,
+            game_anchor_ms: 1000,
+            paused: false,
+        };
+        clock.set_paused(2000, true);
+        assert_eq!(clock.now_ms(60_000), 3000);
+        clock.set_speed(60_000, 100); // 暂停中改速度不会让时钟走起来
+        assert_eq!(clock.now_ms(70_000), 3000);
+        clock.set_paused(70_000, false);
+        assert_eq!(clock.now_ms(70_500), 3500);
     }
 
     #[test]
