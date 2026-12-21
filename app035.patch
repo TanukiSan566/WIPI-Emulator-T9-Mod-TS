@@ -1,0 +1,293 @@
+diff --git a/rust/wipi_core/src/lib.rs b/rust/wipi_core/src/lib.rs
+index 3a76c7f..69af84b 100644
+--- a/rust/wipi_core/src/lib.rs
++++ b/rust/wipi_core/src/lib.rs
+@@ -8,7 +8,7 @@ pub mod session;
+ use std::collections::BTreeMap;
+ 
+ use wie_backend::{Emulator, Options, Platform, extract_zip};
+-use wie_core_arm_portable::PortableExecutor;
++use wie_core_arm_native::NativeExecutor;
+ use wie_j2me::J2MEEmulator;
+ use wie_ktf::KtfEmulator;
+ use wie_lgt::LgtEmulator;
+@@ -207,10 +207,10 @@ pub fn extract_metadata(buf: &[u8]) -> GameMetadata {
+     // ez-java(JAD+JAR) 패키지: 이름은 JAD의 MIDlet-Name(UTF-8), 아이콘은 JAR 안의 PNG.
+     // 호스트는 이름을 EUC-KR로 디코딩하므로 여기서 맞춰 인코딩한다. 판별 순서는 create_emulator와 같다.
+     let other_platform = KtfEmulator::loadable_archive(&files) || LgtEmulator::loadable_archive(&files) || SktEmulator::loadable_archive(&files);
+-    if !other_platform && J2MEEmulator::loadable_archive(&files) {
++    if !other_platform && wie_j2me::J2MESuite::loadable_archive(&files) {
+         return GameMetadata {
+-            name_euckr: J2MEEmulator::archive_title(&files).map(|title| encoding_rs::EUC_KR.encode(&title).0.into_owned()),
+-            icon_png: J2MEEmulator::archive_icon(&files),
++            name_euckr: wie_j2me::J2MESuite::archive_title(&files).map(|title| encoding_rs::EUC_KR.encode(&title).0.into_owned()),
++            icon_png: wie_j2me::J2MESuite::archive_icon(&files),
+         };
+     }
+ 
+@@ -271,7 +271,7 @@ fn normalize_layout(files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8
+     let recognised = KtfEmulator::loadable_archive(&files)
+         || LgtEmulator::loadable_archive(&files)
+         || SktEmulator::loadable_archive(&files)
+-        || J2MEEmulator::loadable_archive(&files);
++        || wie_j2me::J2MESuite::loadable_archive(&files);
+     if recognised {
+         return files;
+     }
+@@ -465,7 +465,7 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8],
+     let options = Options {
+         aot: match std::env::var("WIE_AOT").as_deref() {
+             Ok("off") => None,
+-            _ => Some(Box::new(PortableExecutor::new())),
++            _ => Some(Box::new(NativeExecutor::new(None))),
+         },
+         ..Options::default()
+     };
+@@ -499,10 +499,10 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8],
+                 platform
+             };
+             Ok(Box::new(SktEmulator::from_archive(platform, files, Vec::new(), options)?))
+-        } else if J2MEEmulator::loadable_archive(&files) {
++        } else if wie_j2me::J2MESuite::loadable_archive(&files) {
+             // ez-java(JAD+JAR): 디스크립터가 정한 LCD 크기로 돌리고 고정 프레임에 맞춰 보여준다.
+             let platform = Box::new(platform::LcdPlatform::new(platform));
+-            Ok(Box::new(J2MEEmulator::from_archive(platform, files, options)?))
++            Ok(Box::new(J2MEEmulator::new(platform, wie_j2me::J2MESuite::from_archive(files)?, options)?))
+         } else if let [(_, jar)] = files
+             .iter()
+             .filter(|(name, _)| name.to_ascii_lowercase().ends_with(".jar"))
+@@ -550,7 +550,7 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8],
+                 options,
+             )?))
+         } else {
+-            Ok(Box::new(J2MEEmulator::from_jar(platform, filename_without_path, buf.to_vec(), options)?))
++            Ok(Box::new(J2MEEmulator::new(platform, wie_j2me::J2MESuite::from_jar(filename_without_path, buf.to_vec())?, options)?))
+         }
+     } else {
+         anyhow::bail!("Unknown file format")
+diff --git a/rust/wipi_core/src/platform/audio.rs b/rust/wipi_core/src/platform/audio.rs
+index 166bbb5..ebfeaa0 100644
+--- a/rust/wipi_core/src/platform/audio.rs
++++ b/rust/wipi_core/src/platform/audio.rs
+@@ -476,6 +476,7 @@ impl Engine {
+ 
+         while let Some(control) = self.pending.pop_front() {
+             match control {
++                Control::Backend(AudioCommand::Volume { .. }) => {}
+                 Control::Backend(AudioCommand::Play { handle, sequence, repeat }) => {
+                     if self.record_stats {
+                         let midi = sequence.events.iter().filter(|e| matches!(e.data, AudioEventData::Midi(_))).count();
+diff --git a/rust/wipi_core/src/platform/database.rs b/rust/wipi_core/src/platform/database.rs
+index 697cfa1..b733589 100644
+--- a/rust/wipi_core/src/platform/database.rs
++++ b/rust/wipi_core/src/platform/database.rs
+@@ -37,8 +37,7 @@ impl FsDatabaseRepository {
+     }
+ }
+ 
+-#[async_trait::async_trait]
+-impl wie_backend::DatabaseRepository for FsDatabaseRepository {
++impl FsDatabaseRepository {
+     async fn create(&self, name: &str, app_id: &str) {
+         // Opening the file creates it.
+         self.open(name, app_id).await;
+@@ -93,6 +92,30 @@ impl wie_backend::DatabaseRepository for FsDatabaseRepository {
+     }
+ }
+ 
++#[async_trait::async_trait]
++impl wie_backend::DatabaseRepository for FsDatabaseRepository {
++    async fn create(&self, name: &str, app_id: &str) -> wie_util::Result<()> {
++        self.create(name, app_id).await;
++        Ok(())
++    }
++    async fn open(&self, name: &str, app_id: &str) -> wie_util::Result<Box<dyn wie_backend::Database>> {
++        Ok(self.open(name, app_id).await)
++    }
++    async fn exists(&self, name: &str, app_id: &str) -> wie_util::Result<bool> {
++        Ok(self.exists(name, app_id).await)
++    }
++    async fn delete(&self, name: &str, app_id: &str) -> wie_util::Result<bool> {
++        Ok(self.delete(name, app_id).await)
++    }
++    async fn list(&self, app_id: &str) -> wie_util::Result<Vec<String>> {
++        let dir = self.get_path_for_database("_", app_id);
++        let Some(Ok(entries)) = dir.parent().map(std::fs::read_dir) else {
++            return Ok(Vec::new());
++        };
++        Ok(entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
++    }
++}
++
+ pub struct Database {
+     base_path: PathBuf,
+ }
+@@ -123,8 +146,7 @@ impl Database {
+     }
+ }
+ 
+-#[async_trait::async_trait]
+-impl wie_backend::Database for Database {
++impl Database {
+     async fn next_id(&self) -> RecordId {
+         self.find_empty_record_id()
+     }
+@@ -158,3 +180,26 @@ impl wie_backend::Database for Database {
+             .collect()
+     }
+ }
++
++#[async_trait::async_trait]
++impl wie_backend::Database for Database {
++    async fn next_id(&self) -> wie_util::Result<wie_backend::RecordId> {
++        Ok(self.next_id().await)
++    }
++    async fn add(&mut self, data: &[u8]) -> wie_util::Result<wie_backend::RecordId> {
++        Ok(self.add(data).await)
++    }
++    async fn get(&self, id: wie_backend::RecordId) -> wie_util::Result<Option<Vec<u8>>> {
++        Ok(self.get(id).await)
++    }
++    async fn set(&mut self, id: wie_backend::RecordId, data: &[u8]) -> wie_util::Result<()> {
++        self.set(id, data).await;
++        Ok(())
++    }
++    async fn delete(&mut self, id: wie_backend::RecordId) -> wie_util::Result<bool> {
++        Ok(self.delete(id).await)
++    }
++    async fn get_record_ids(&self) -> wie_util::Result<Vec<wie_backend::RecordId>> {
++        Ok(self.get_record_ids().await)
++    }
++}
+diff --git a/rust/wipi_core/src/platform/filesystem.rs b/rust/wipi_core/src/platform/filesystem.rs
+index 159ceeb..beb95ce 100644
+--- a/rust/wipi_core/src/platform/filesystem.rs
++++ b/rust/wipi_core/src/platform/filesystem.rs
+@@ -44,8 +44,7 @@ impl FsFilesystem {
+     }
+ }
+ 
+-#[async_trait::async_trait]
+-impl Filesystem for FsFilesystem {
++impl FsFilesystem {
+     async fn remove(&self, aid: &str, path: &str) -> bool {
+         let Some(disk_path) = self.path_for(aid, path) else {
+             return false;
+@@ -199,3 +198,60 @@ impl Filesystem for FsFilesystem {
+         }
+     }
+ }
++
++#[async_trait::async_trait]
++impl Filesystem for FsFilesystem {
++    async fn remove(&self, aid: &str, path: &str) -> wie_util::Result<bool> {
++        Ok(self.remove(aid, path).await)
++    }
++    async fn usage(&self, aid: &str) -> wie_util::Result<u64> {
++        Ok(self.usage(aid).await)
++    }
++    async fn exists(&self, aid: &str, path: &str) -> wie_util::Result<bool> {
++        Ok(self.exists(aid, path).await)
++    }
++    async fn size(&self, aid: &str, path: &str) -> wie_util::Result<Option<usize>> {
++        Ok(self.size(aid, path).await)
++    }
++    async fn read(&self, aid: &str, path: &str, offset: usize, count: usize, buf: &mut [u8]) -> wie_util::Result<Option<usize>> {
++        Ok(self.read(aid, path, offset, count, buf).await)
++    }
++    async fn write(&self, aid: &str, path: &str, offset: usize, data: &[u8]) -> wie_util::Result<usize> {
++        Ok(self.write(aid, path, offset, data).await)
++    }
++    async fn truncate(&self, aid: &str, path: &str, len: usize) -> wie_util::Result<bool> {
++        self.truncate(aid, path, len).await;
++        Ok(true)
++    }
++    async fn create_directory(&self, aid: &str, path: &str) -> wie_util::Result<bool> {
++        Ok(self.path_for(aid, path).is_some_and(|p| std::fs::create_dir_all(p).is_ok()))
++    }
++    async fn is_directory(&self, aid: &str, path: &str) -> wie_util::Result<bool> {
++        let dir = if path.trim_matches(['/', '.']).is_empty() {
++            self.path_for(aid, "_").and_then(|p| p.parent().map(|p| p.to_path_buf()))
++        } else {
++            self.path_for(aid, path)
++        };
++        Ok(dir.is_some_and(|p| p.is_dir()))
++    }
++    async fn list(&self, aid: &str, path: &str) -> wie_util::Result<Vec<String>> {
++        let dir = if path.trim_matches(['/', '.']).is_empty() {
++            self.path_for(aid, "_").and_then(|p| p.parent().map(|p| p.to_path_buf()))
++        } else {
++            self.path_for(aid, path)
++        };
++        let Some(Ok(entries)) = dir.map(std::fs::read_dir) else {
++            return Ok(Vec::new());
++        };
++        Ok(entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
++    }
++    async fn remove_directory(&self, aid: &str, path: &str) -> wie_util::Result<bool> {
++        Ok(self.path_for(aid, path).is_some_and(|p| std::fs::remove_dir(p).is_ok()))
++    }
++    async fn rename(&self, aid: &str, from: &str, to: &str) -> wie_util::Result<bool> {
++        let (Some(from), Some(to)) = (self.path_for(aid, from), self.path_for(aid, to)) else {
++            return Ok(false);
++        };
++        Ok(std::fs::rename(from, to).is_ok())
++    }
++}
+diff --git a/rust/wipi_core/src/platform/lcd.rs b/rust/wipi_core/src/platform/lcd.rs
+index 4cce6e0..0bdfffa 100644
+--- a/rust/wipi_core/src/platform/lcd.rs
++++ b/rust/wipi_core/src/platform/lcd.rs
+@@ -94,6 +94,8 @@ impl Screen for LcdPlatform {
+ 
+ #[async_trait::async_trait]
+ impl Platform for LcdPlatform {
++    fn wake(&self) {}
++
+     fn font(&self) -> &Font {
+         self.inner.font()
+     }
+diff --git a/rust/wipi_core/src/platform/mod.rs b/rust/wipi_core/src/platform/mod.rs
+index f7d99b0..d7fa9e3 100644
+--- a/rust/wipi_core/src/platform/mod.rs
++++ b/rust/wipi_core/src/platform/mod.rs
+@@ -196,6 +196,8 @@ pub struct SharedPlatform(pub std::sync::Arc<MobilePlatform>);
+ 
+ #[async_trait::async_trait]
+ impl Platform for SharedPlatform {
++    fn wake(&self) {}
++
+     fn font(&self) -> &Font {
+         self.0.font()
+     }
+@@ -234,6 +236,8 @@ impl Platform for SharedPlatform {
+ 
+ #[async_trait::async_trait]
+ impl Platform for MobilePlatform {
++    fn wake(&self) {}
++
+     fn font(&self) -> &Font {
+         &self.font
+     }
+diff --git a/rust/wipi_core/src/session.rs b/rust/wipi_core/src/session.rs
+index d93553d..d054919 100644
+--- a/rust/wipi_core/src/session.rs
++++ b/rust/wipi_core/src/session.rs
+@@ -525,7 +525,7 @@ fn emulator_thread(
+             emulator.tick()
+         }));
+ 
+-        if matches!(step, Ok(Ok(()))) && last_text_scan.elapsed() >= TEXT_SCAN_EVERY {
++        if matches!(step, Ok(Ok(_))) && last_text_scan.elapsed() >= TEXT_SCAN_EVERY {
+             scan_text(emulator.as_mut());
+             last_text_scan = Instant::now();
+         }
+@@ -550,7 +550,7 @@ fn emulator_thread(
+         }
+ 
+         match step {
+-            Ok(Ok(())) => {}
++            Ok(Ok(_)) => {}
+             Ok(Err(e)) => {
+                 *lock_error(&error) = Some(SessionError {
+                     kind: ErrorKind::Runtime,

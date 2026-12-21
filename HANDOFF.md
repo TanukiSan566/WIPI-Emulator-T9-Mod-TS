@@ -44,3 +44,4 @@
 - vas-unlock = 虚拟网络功能 (virtual_net), 不是 ARM 执行器; session.rs 调用了 wie_backend::VirtualNet, 移植或停用待定
 - 当前 check035.yml 在 CI 里临时换用 wie-core-arm-native 并检查 App 本体
 - 07-app-compat: GuestMemory/JavaHeap 接口和 VirtualNet 空实现, 仅为让 App 编译; 内存作弊/内存扫描翻译/虚拟网络在新核心上暂时无效
+- app035.patch (放仓库根目录, 仅 CI 里套用): wipi_core 适配 v0.3.5 接口 (33 个错误); Volume 命令暂忽略, wake 为空实现; 待编译验证

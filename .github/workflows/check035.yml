@@ -18,11 +18,10 @@ jobs:
           cd ../app/rust
           # 只在 CI 里临时改写, 不改动仓库
           sed -i 's/wie_core_arm_portable = { package = "wie-core-arm-portable", path = "..\/..\/wie\/wie-core-arm-portable" }/wie_core_arm_native = { package = "wie-core-arm-native", path = "..\/..\/wie\/wie-core-arm-native" }/' Cargo.toml
-          sed -i 's/wie_core_arm_portable/wie_core_arm_native/g' wipi_core/Cargo.toml wipi_core/src/lib.rs
-          sed -i 's/PortableExecutor::new()/NativeExecutor::new(None)/g; s/PortableExecutor/NativeExecutor/g' wipi_core/src/lib.rs
+          sed -i 's/wie_core_arm_portable/wie_core_arm_native/g' wipi_core/Cargo.toml
           sed -i '/^\[patch.crates-io\]/,$d' Cargo.toml
           awk '/^\[/{f=/^\[patch/} f' ../../wie/Cargo.toml >> Cargo.toml
-          sed -i '/step/ s/Ok(Ok(()))/Ok(Ok(_))/g' wipi_core/src/session.rs
+          (cd .. && git apply --ignore-whitespace app035.patch)
           rm -f Cargo.lock
           cargo check --keep-going -p wipi_translate -p wipi_core -p wipi_android 2>&1 | tee ../../check.log
       - if: always()
