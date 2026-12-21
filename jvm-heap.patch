@@ -1,0 +1,23 @@
+diff --git a/jvm/src/jvm.rs b/jvm/src/jvm.rs
+index 79c1276..bc59101 100644
+--- a/jvm/src/jvm.rs
++++ b/jvm/src/jvm.rs
+@@ -571,6 +571,18 @@ impl Jvm {
+         self.inner.classes.read().contains_key(class_name)
+     }
+ 
++    /// Names of every loaded class, for heap inspection (cheat search).
++    pub fn class_names(&self) -> alloc::vec::Vec<String> {
++        self.inner.classes.read().keys().cloned().collect()
++    }
++
++    /// Every live object, sorted by identity, for heap inspection (cheat search).
++    pub fn heap_objects(&self) -> alloc::vec::Vec<Arc<dyn ClassInstance>> {
++        let mut objects: alloc::vec::Vec<_> = self.inner.all_objects.read().iter().cloned().collect();
++        objects.sort_by_key(|x| x.identity());
++        objects
++    }
++
+     pub fn get_class(&self, class_name: &str) -> Option<Class> {
+         self.inner.classes.read().get(class_name).cloned()
+     }

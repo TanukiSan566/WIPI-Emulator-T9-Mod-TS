@@ -1,3 +1,144 @@
+diff --git a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
+index 8a5162d..e168507 100644
+--- a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
++++ b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
+@@ -380,7 +380,10 @@ class MainActivity : ComponentActivity() {
+                         val (pcm, midi) = settings.effectiveVolumes()
+                         WipiNative.nativeSetVolume(pcm, midi)
+                     },
+-                    onSpeedChanged = { WipiNative.nativeSetSpeed(settings.gameSpeed) },
++                    onSpeedChanged = {
++                        WipiNative.nativeSetSpeed(settings.gameSpeed)
++                        WipiNative.nativeSetFrameLimit(settings.frameLimit)
++                    },
+                     onClose = { showSettings = false },
+                 )
+             }
+@@ -494,6 +497,7 @@ class MainActivity : ComponentActivity() {
+             val (pcm, midi) = settings.effectiveVolumes()
+             WipiNative.nativeSetVolume(pcm, midi)
+             WipiNative.nativeSetSpeed(settings.gameSpeed)
++            WipiNative.nativeSetFrameLimit(settings.frameLimit)
+             WipiNative.nativeSetVnetEnabled(settings.offlineWelfare)
+         }
+         return ok
+diff --git a/android/app/src/main/java/com/parkjeongseop/wipi/Settings.kt b/android/app/src/main/java/com/parkjeongseop/wipi/Settings.kt
+index 058a6c7..cb5c7fc 100644
+--- a/android/app/src/main/java/com/parkjeongseop/wipi/Settings.kt
++++ b/android/app/src/main/java/com/parkjeongseop/wipi/Settings.kt
+@@ -166,6 +166,15 @@ class Settings(context: Context) {
+             prefs.edit { putInt("gameSpeed", value) }
+         }
+ 
++    /** 帧率上限（0 = 不限） */
++    private val frameLimitState = mutableIntStateOf(prefs.getInt("frameLimit", 30))
++    var frameLimit: Int
++        get() = frameLimitState.intValue
++        set(value) {
++            frameLimitState.intValue = value
++            prefs.edit { putInt("frameLimit", value) }
++        }
++
+     /** 하드웨어 버튼 → 휴대폰 키 (ButtonMap 형식) */
+     private val buttonMapState = mutableStateOf(ButtonMap.decode(prefs.getString("buttonMap", null)))
+     var buttonMap: Map<Int, String>
+@@ -596,6 +605,18 @@ private fun SettingsPage(
+                     onSpeedChanged()
+                 },
+             )
++            val noLimit = stringResource(R.string.settings_frame_limit_off)
++            ChoiceItem(
++                title = stringResource(R.string.settings_frame_limit),
++                description = stringResource(R.string.settings_frame_limit_footer),
++                options = listOf(0, 10, 15, 20, 30, 45),
++                selected = settings.frameLimit,
++                label = { if (it == 0) noLimit else it.toString() },
++                onSelect = {
++                    settings.frameLimit = it
++                    onSpeedChanged()
++                },
++            )
+             ListItem(
+                 headlineContent = { Text(stringResource(R.string.settings_show_performance)) },
+                 supportingContent = { Text(stringResource(R.string.settings_show_performance_footer)) },
+diff --git a/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt b/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt
+index 3c2ab96..65ef3d1 100644
+--- a/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt
++++ b/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt
+@@ -55,6 +55,8 @@ object WipiNative {
+     /** 게임 속도 (퍼센트, 100 = 원래 속도). nativeStart 뒤에 호출. */
+     external fun nativeSetSpeed(percent: Int)
+ 
++    external fun nativeSetFrameLimit(fps: Int)
++
+     /** 游戏福利离线化（虚拟联网 / 增值服务总开关） */
+     external fun nativeSetVnetEnabled(enabled: Boolean)
+ 
+diff --git a/android/app/src/main/res/values-b+zh+Hant/strings.xml b/android/app/src/main/res/values-b+zh+Hant/strings.xml
+index dc3ce21..0b060ac 100644
+--- a/android/app/src/main/res/values-b+zh+Hant/strings.xml
++++ b/android/app/src/main/res/values-b+zh+Hant/strings.xml
+@@ -124,4 +124,7 @@
+     <string name="storage_dialog_message">為了把日誌和遊戲原文儲存到 SD 卡根目錄的「%1$s」資料夾，應用需要「管理所有檔案」的許可權。不授權也能正常使用，只是不會儲存這些檔案。</string>
+     <string name="storage_dialog_grant">去授權</string>
+     <string name="storage_dialog_later">暫不</string>
++    <string name="settings_frame_limit">幀率上限</string>
++    <string name="settings_frame_limit_off">不限</string>
++    <string name="settings_frame_limit_footer">限制每秒幀數。遊戲跑得太快時用它，數值越小越慢。遊戲速度會按比例影響這個上限。</string>
+ </resources>
+diff --git a/android/app/src/main/res/values-ko/strings.xml b/android/app/src/main/res/values-ko/strings.xml
+index c00838c..c80d2d3 100644
+--- a/android/app/src/main/res/values-ko/strings.xml
++++ b/android/app/src/main/res/values-ko/strings.xml
+@@ -124,4 +124,7 @@
+     <string name="storage_dialog_message">로그와 게임 원문을 SD 카드의 %1$s 폴더에 저장하려면 파일 관리 권한이 필요합니다. 허용하지 않아도 앱은 동작하지만 파일은 저장되지 않습니다.</string>
+     <string name="storage_dialog_grant">허용하러 가기</string>
+     <string name="storage_dialog_later">나중에</string>
++    <string name="settings_frame_limit">프레임 제한</string>
++    <string name="settings_frame_limit_off">끔</string>
++    <string name="settings_frame_limit_footer">초당 프레임 수를 제한합니다. 게임이 너무 빠를 때 사용하세요. 게임 속도 배율이 함께 적용됩니다.</string>
+ </resources>
+diff --git a/android/app/src/main/res/values-zh/strings.xml b/android/app/src/main/res/values-zh/strings.xml
+index 8434f1f..c93dbda 100644
+--- a/android/app/src/main/res/values-zh/strings.xml
++++ b/android/app/src/main/res/values-zh/strings.xml
+@@ -126,4 +126,7 @@
+     <string name="storage_dialog_message">为了把日志和游戏原文保存到 SD 卡根目录的「%1$s」文件夹，应用需要「管理所有文件」的权限。不授权也能正常使用，只是不会保存这些文件。</string>
+     <string name="storage_dialog_grant">去授权</string>
+     <string name="storage_dialog_later">暂不</string>
++    <string name="settings_frame_limit">帧率上限</string>
++    <string name="settings_frame_limit_off">不限</string>
++    <string name="settings_frame_limit_footer">限制每秒帧数。游戏跑得太快时用它，数值越小越慢。游戏速度会按比例影响这个上限。</string>
+ </resources>
+diff --git a/android/app/src/main/res/values/strings.xml b/android/app/src/main/res/values/strings.xml
+index 001d0e1..c6384e7 100644
+--- a/android/app/src/main/res/values/strings.xml
++++ b/android/app/src/main/res/values/strings.xml
+@@ -126,4 +126,7 @@
+     <string name="storage_dialog_message">To save logs and source text to the %1$s folder on your SD card, the app needs permission to manage files. The app still works without it, but nothing will be saved there.</string>
+     <string name="storage_dialog_grant">Grant</string>
+     <string name="storage_dialog_later">Not now</string>
++    <string name="settings_frame_limit">Frame rate limit</string>
++    <string name="settings_frame_limit_off">Off</string>
++    <string name="settings_frame_limit_footer">Caps frames per second. Use it when a game runs too fast; lower is slower. Game speed also scales this limit.</string>
+ </resources>
+diff --git a/rust/wipi_android/src/jni_bridge.rs b/rust/wipi_android/src/jni_bridge.rs
+index 65b6d35..57c5244 100644
+--- a/rust/wipi_android/src/jni_bridge.rs
++++ b/rust/wipi_android/src/jni_bridge.rs
+@@ -191,6 +191,12 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetSpeed(_en
+     session::set_speed(percent.max(0) as u32);
+ }
+ 
++/// 帧率上限（0 = 不限）
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetFrameLimit(_env: JNIEnv, _class: JClass, fps: jint) {
++    session::set_frame_limit(fps.max(0) as u32);
++}
++
+ /// 游戏福利离线化（虚拟联网 / 增值服务总开关）
+ #[unsafe(no_mangle)]
+ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetVnetEnabled(_env: JNIEnv, _class: JClass, enabled: jboolean) {
 diff --git a/rust/wipi_core/src/lib.rs b/rust/wipi_core/src/lib.rs
 index 3a76c7f..80eb0a5 100644
 --- a/rust/wipi_core/src/lib.rs
@@ -306,11 +447,98 @@ index f7d99b0..d7fa9e3 100644
      fn font(&self) -> &Font {
          &self.font
      }
+diff --git a/rust/wipi_core/src/platform/screen.rs b/rust/wipi_core/src/platform/screen.rs
+index d4641bd..91c7f0e 100644
+--- a/rust/wipi_core/src/platform/screen.rs
++++ b/rust/wipi_core/src/platform/screen.rs
+@@ -1,3 +1,4 @@
++use std::time::{Duration, Instant};
+ use std::sync::{
+     Mutex,
+     atomic::{AtomicBool, AtomicU64, Ordering},
+@@ -24,6 +25,12 @@ pub struct CaptureScreen {
+     redraw_requested: AtomicBool,
+     /// Frames painted so far, for the host's frame rate display.
+     frame_count: AtomicU64,
++    /// 帧率上限（0 = 不限）和游戏速度百分比
++    frame_limit: AtomicU64,
++    speed_percent: AtomicU64,
++    /// 下一帧最早可以显示的时间
++    next_frame: Mutex<Option<Instant>>,
++    throttled_us: AtomicU64,
+ }
+ 
+ impl CaptureScreen {
+@@ -35,6 +42,10 @@ impl CaptureScreen {
+             dirty: AtomicBool::new(false),
+             redraw_requested: AtomicBool::new(false),
+             frame_count: AtomicU64::new(0),
++            frame_limit: AtomicU64::new(0),
++            speed_percent: AtomicU64::new(100),
++            next_frame: Mutex::new(None),
++            throttled_us: AtomicU64::new(0),
+         }
+     }
+ 
+@@ -51,6 +62,44 @@ impl CaptureScreen {
+         self.frame_count.load(Ordering::Relaxed)
+     }
+ 
++    pub fn set_frame_limit(&self, fps: u32) {
++        self.frame_limit.store(fps as u64, Ordering::Relaxed);
++    }
++
++    pub fn set_speed_percent(&self, percent: u64) {
++        self.speed_percent.store(percent, Ordering::Relaxed);
++    }
++
++    pub fn is_limited(&self) -> bool {
++        self.frame_limit.load(Ordering::Relaxed) != 0
++    }
++
++    pub fn take_throttled(&self) -> Duration {
++        Duration::from_micros(self.throttled_us.swap(0, Ordering::Relaxed))
++    }
++
++    /// 在模拟器线程上等到下一帧的时间点。游戏按帧推进逻辑时，这样才能真正降速。
++    fn throttle(&self) {
++        let limit = self.frame_limit.load(Ordering::Relaxed);
++        if limit == 0 {
++            return;
++        }
++        let scaled = limit * self.speed_percent.load(Ordering::Relaxed).max(10);
++        let interval = Duration::from_micros(100_000_000 / scaled).min(Duration::from_millis(500));
++
++        let mut next = self.next_frame.lock().unwrap();
++        let mut now = Instant::now();
++        if let Some(due) = *next
++            && due > now
++        {
++            let wait = (due - now).min(interval);
++            std::thread::sleep(wait);
++            self.throttled_us.fetch_add(wait.as_micros() as u64, Ordering::Relaxed);
++            now = due;
++        }
++        *next = Some(now + interval);
++    }
++
+     pub fn take_redraw_request(&self) -> bool {
+         self.redraw_requested.swap(false, Ordering::SeqCst)
+     }
+@@ -69,6 +118,8 @@ impl Screen for CaptureScreen {
+     }
+ 
+     fn paint(&self, image: &dyn Image) {
++        self.throttle();
++
+         let mut pixels = Vec::with_capacity(image.width() as usize * image.height() as usize * 4);
+         for c in image.colors() {
+             pixels.extend_from_slice(&[c.r, c.g, c.b, c.a]);
 diff --git a/rust/wipi_core/src/session.rs b/rust/wipi_core/src/session.rs
-index d93553d..d054919 100644
+index d93553d..8dca8db 100644
 --- a/rust/wipi_core/src/session.rs
 +++ b/rust/wipi_core/src/session.rs
-@@ -525,7 +525,7 @@ fn emulator_thread(
+@@ -525,19 +525,21 @@ fn emulator_thread(
              emulator.tick()
          }));
  
@@ -319,7 +547,23 @@ index d93553d..d054919 100644
              scan_text(emulator.as_mut());
              last_text_scan = Instant::now();
          }
-@@ -550,7 +550,7 @@ fn emulator_thread(
+ 
+-        let tick_time = tick_start.elapsed();
++        platform.screen_capture().set_speed_percent(platform.speed_percent());
++        // 限帧时在 paint 里睡掉的时间不算忙碌时间
++        let tick_time = tick_start.elapsed().saturating_sub(platform.screen_capture().take_throttled());
+         if tick_time < IDLE_TICK {
+             std::thread::sleep(IDLE_SLEEP);
+         } else {
+             busy += tick_time;
+             // 降速时只放慢时钟不够：很多游戏不 sleep，全速连续绘制。把执行本身也按比例拉长
+             let speed = platform.speed_percent();
+-            if speed < 100 {
++            if speed < 100 && !platform.screen_capture().is_limited() {
+                 let extra = tick_time.mul_f64((100 - speed) as f64 / speed as f64);
+                 std::thread::sleep(extra.min(Duration::from_millis(100)));
+             }
+@@ -550,7 +552,7 @@ fn emulator_thread(
          }
  
          match step {
@@ -328,3 +572,18 @@ index d93553d..d054919 100644
              Ok(Err(e)) => {
                  *lock_error(&error) = Some(SessionError {
                      kind: ErrorKind::Runtime,
+@@ -788,6 +790,14 @@ pub fn set_speed(percent: u32) {
+     }
+ }
+ 
++/// 帧率上限（0 = 不限）
++pub fn set_frame_limit(fps: u32) {
++    let session = lock_session();
++    if let Some(session) = session.as_ref() {
++        session.platform.screen_capture().set_frame_limit(fps);
++    }
++}
++
+ /// 마지막 paint 이후 새 프레임이 있으면 반환한다.
+ pub fn take_frame() -> Option<CapturedFrame> {
+     // 프레임 처리 동안 전역 SESSION 락을 쥐고 있지 않도록 Arc만 복제하고 바로 푼다
