@@ -1,0 +1,17 @@
+name: check035
+on: workflow_dispatch
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: app }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          git clone --depth 1 --branch v0.3.5 https://github.com/dlunch/wie.git
+          cd wie
+          for p in ../app/patches035/*.patch; do git apply --verbose "$p"; done
+          cargo check --keep-going -p wie-backend -p wie-wipi-java -p wie-wipi-c -p wie-core-arm 2>&1 | tee ../check.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: check035, path: check.log }

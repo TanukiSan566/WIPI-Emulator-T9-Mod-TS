@@ -1,0 +1,1551 @@
+diff --git a/wie-backend/src/lib.rs b/wie-backend/src/lib.rs
+--- a/wie-backend/src/lib.rs
++++ b/wie-backend/src/lib.rs
+@@ -22,7 +22,7 @@
+     platform::{Filesystem, Platform},
+     screen::Screen,
+     storage_request::StorageRequest,
+-    system::{Event, FilesystemOverlay, KeyCode, System, normalize_guest_path},
++    system::{Event, FilesystemOverlay, KeyCode, System, VirtualNet, VnetAction, VnetRule, normalize_guest_path},
+     task::YieldFuture,
+     task_runner::{DefaultTaskRunner, TaskRunner},
+     time::Instant,
+diff --git a/wie-backend/src/system.rs b/wie-backend/src/system.rs
+--- a/wie-backend/src/system.rs
++++ b/wie-backend/src/system.rs
+@@ -1,6 +1,7 @@
+ mod audio;
+ mod event_queue;
+ mod file_system;
++mod virtual_net;
+ 
+ use alloc::{borrow::ToOwned, boxed::Box, string::String, sync::Arc};
+ 
+@@ -21,6 +22,7 @@
+ pub use self::{
+     event_queue::{Event, KeyCode},
+     file_system::{FilesystemOverlay, normalize_guest_path},
++    virtual_net::{VirtualNet, VnetAction, VnetRule},
+ };
+ 
+ struct SystemInner {
+@@ -36,6 +38,7 @@
+     audio: RwLock<Audio>,
+     task_runner: Arc<dyn TaskRunner>,
+     random_state: RwLock<u32>,
++    virtual_net: VirtualNet,
+ }
+ 
+ // Cloned for every Java method implemented in Rust, so a clone shares one allocation.
+@@ -64,6 +67,7 @@
+                 audio: RwLock::new(Audio::new(audio_sink)),
+                 task_runner: Arc::new(task_runner),
+                 random_state: RwLock::new(1),
++                virtual_net: VirtualNet::new(),
+             }),
+         }
+     }
+@@ -131,4 +135,8 @@
+     pub fn event_queue(&self) -> RwLockWriteGuard<'_, EventQueue> {
+         self.inner.event_queue.write()
+     }
++
++    pub fn virtual_net(&self) -> &VirtualNet {
++        &self.inner.virtual_net
++    }
+ }
+diff --git a/wie-backend/src/system/virtual_net.rs b/wie-backend/src/system/virtual_net.rs
+new file mode 100644
+--- /dev/null
++++ b/wie-backend/src/system/virtual_net.rs
+@@ -0,0 +1,354 @@
++use alloc::{
++    collections::VecDeque,
++    string::{String, ToString},
++    vec,
++    vec::Vec,
++};
++use core::sync::atomic::{AtomicBool, Ordering};
++
++use hashbrown::HashMap;
++use spin::{Mutex, RwLock};
++
++#[derive(Clone, Debug)]
++pub enum VnetAction {
++    Reply(Vec<u8>),
++    Eof,
++    Ignore,
++}
++
++#[derive(Clone, Debug)]
++pub struct VnetRule {
++    pub target: Option<String>,
++    pub pattern: Vec<u8>,
++    pub exact: bool,
++    pub action: VnetAction,
++}
++
++static GLOBAL_ENABLED: AtomicBool = AtomicBool::new(true);
++static GLOBAL_RULES: RwLock<Vec<VnetRule>> = RwLock::new(Vec::new());
++static GLOBAL_DEFAULT: RwLock<Option<VnetAction>> = RwLock::new(None);
++
++struct VirtualSocket {
++    target: String,
++    rx: VecDeque<u8>,
++    tx: Vec<u8>,
++    read_cb: Option<(u32, u32)>,
++    write_cb: Option<(u32, u32)>,
++    http_responded: bool,
++    eof: bool,
++}
++
++struct SocketTable {
++    next_fd: i32,
++    entries: HashMap<i32, VirtualSocket>,
++}
++
++pub struct VirtualNet {
++    enabled: AtomicBool,
++    rules: RwLock<Vec<(Vec<u8>, Vec<u8>)>>,
++    sockets: Mutex<SocketTable>,
++}
++
++fn preview_ascii(data: &[u8]) -> String {
++    data.iter()
++        .take(96)
++        .map(|&b| if (0x20..=0x7e).contains(&b) { b as char } else { '.' })
++        .collect()
++}
++
++fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
++    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
++}
++
++fn is_http_request(data: &[u8]) -> bool {
++    data.starts_with(b"GET ") || data.starts_with(b"POST ") || data.starts_with(b"HEAD ")
++}
++
++fn is_partial_http_prefix(data: &[u8]) -> bool {
++    data.len() < 5
++        && (b"GET ".starts_with(data) || b"POST ".starts_with(data) || b"HEAD ".starts_with(data))
++}
++
++fn rule_matches(rule: &VnetRule, url: &str, payload: &[u8]) -> bool {
++    if let Some(ref t) = rule.target {
++        if !contains_bytes(url.as_bytes(), t.as_bytes()) {
++            return false;
++        }
++    }
++    if rule.pattern.is_empty() {
++        return rule.target.is_some();
++    }
++    if rule.exact {
++        payload == rule.pattern.as_slice()
++    } else {
++        contains_bytes(payload, &rule.pattern) || contains_bytes(url.as_bytes(), &rule.pattern)
++    }
++}
++
++impl VirtualNet {
++    pub fn new() -> Self {
++        let default_rules = vec![
++            (b"CASH|".to_vec(), b"\x00\x04SASH".to_vec()),
++            (b"CKN_C|".to_vec(), b"\x00\x18SKN_C|30000|30000|30000|".to_vec()),
++            (b"CKN_U|".to_vec(), b"\x00\x05SKN_U".to_vec()),
++            (b"IR2\t".to_vec(), b"\x00\x04IROK".to_vec()),
++            (b"IR2 ".to_vec(), b"\x00\x04IROK".to_vec()),
++        ];
++        Self {
++            enabled: AtomicBool::new(true),
++            rules: RwLock::new(default_rules),
++            sockets: Mutex::new(SocketTable {
++                next_fd: 100,
++                entries: HashMap::new(),
++            }),
++        }
++    }
++
++    pub fn set_global_enabled(enabled: bool) {
++        GLOBAL_ENABLED.store(enabled, Ordering::Relaxed);
++    }
++
++    pub fn is_global_enabled() -> bool {
++        GLOBAL_ENABLED.load(Ordering::Relaxed)
++    }
++
++    pub fn is_enabled(&self) -> bool {
++        GLOBAL_ENABLED.load(Ordering::Relaxed) && self.enabled.load(Ordering::Relaxed)
++    }
++
++    pub fn set_enabled(&self, enabled: bool) {
++        self.enabled.store(enabled, Ordering::Relaxed);
++    }
++
++    pub fn add_rule(&self, pattern: Vec<u8>, response: Vec<u8>) {
++        self.rules.write().push((pattern, response));
++    }
++
++    pub fn open_socket(&self) -> i32 {
++        let mut table = self.sockets.lock();
++        let fd = table.next_fd;
++        table.next_fd += 1;
++        table.entries.insert(
++            fd,
++            VirtualSocket {
++                target: String::new(),
++                rx: VecDeque::new(),
++                tx: Vec::new(),
++                read_cb: None,
++                write_cb: None,
++                http_responded: false,
++                eof: false,
++            },
++        );
++        fd
++    }
++
++    pub fn connect_socket(&self, fd: i32, target: &str) -> bool {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return false;
++        };
++        sock.target = target.to_string();
++        sock.eof = false;
++        sock.http_responded = false;
++        sock.tx.clear();
++        sock.rx.clear();
++        tracing::info!("vnet: connect fd={fd} target={target}");
++        true
++    }
++
++    /// 旧版兼容接口
++    pub fn set_global_rules(rules: Vec<(Vec<u8>, Vec<u8>)>) {
++        let mut v2 = Vec::new();
++        let mut default_action = None;
++        for (pat, resp) in rules {
++            if pat == b"__DEFAULT__" {
++                default_action = Some(if resp == b"__EOF__" {
++                    VnetAction::Eof
++                } else if resp == b"__IGNORE__" {
++                    VnetAction::Ignore
++                } else {
++                    VnetAction::Reply(resp)
++                });
++            } else {
++                v2.push(VnetRule {
++                    target: None,
++                    pattern: pat,
++                    exact: false,
++                    action: VnetAction::Reply(resp),
++                });
++            }
++        }
++        *GLOBAL_RULES.write() = v2;
++        *GLOBAL_DEFAULT.write() = default_action;
++    }
++
++    /// 新版接口：支持目标分组、exact 二进制匹配、eof/ignore 动作与独立默认兜底
++    pub fn set_global_rules_v2(rules: Vec<VnetRule>, default_action: Option<VnetAction>) {
++        *GLOBAL_RULES.write() = rules;
++        *GLOBAL_DEFAULT.write() = default_action;
++    }
++
++    fn match_action(&self, url: &str, payload: &[u8]) -> Option<VnetAction> {
++        let global = GLOBAL_RULES.read();
++        // 先匹配带目标限定的规则，再匹配通用规则
++        for rule in global.iter().filter(|r| r.target.is_some()) {
++            if rule_matches(rule, url, payload) {
++                return Some(rule.action.clone());
++            }
++        }
++        for rule in global.iter().filter(|r| r.target.is_none()) {
++            if rule_matches(rule, url, payload) {
++                return Some(rule.action.clone());
++            }
++        }
++        drop(global);
++
++        let rules = self.rules.read();
++        for (pat, resp) in rules.iter() {
++            if contains_bytes(payload, pat) || contains_bytes(url.as_bytes(), pat) {
++                return Some(VnetAction::Reply(resp.clone()));
++            }
++        }
++        None
++    }
++
++    pub fn write_socket(&self, fd: i32, data: &[u8]) -> (usize, Option<(u32, u32)>) {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return (0, None);
++        };
++        tracing::info!(
++            "vnet: tx fd={fd} target={} len={} text={:?} hex={:02x?}",
++            sock.target,
++            data.len(),
++            preview_ascii(data),
++            &data[..data.len().min(48)]
++        );
++        sock.tx.extend_from_slice(data);
++        if sock.tx.len() > 8192 {
++            let drop_n = sock.tx.len() - 4096;
++            sock.tx.drain(..drop_n);
++        }
++
++        let matched = self
++            .match_action(&sock.target, data)
++            .or_else(|| self.match_action(&sock.target, &sock.tx));
++
++        let action = if let Some(act) = matched {
++            sock.tx.clear();
++            act
++        } else if is_http_request(data) || is_http_request(&sock.tx) {
++            sock.tx.clear();
++            VnetAction::Reply(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_vec())
++        } else if is_partial_http_prefix(&sock.tx) {
++            VnetAction::Ignore
++        } else {
++            sock.tx.clear();
++            GLOBAL_DEFAULT.read().clone().unwrap_or(VnetAction::Eof)
++        };
++
++        match action {
++            VnetAction::Reply(resp) => {
++                tracing::info!("vnet: rx queued fd={fd} len={} text={:?}", resp.len(), preview_ascii(&resp));
++                sock.rx.extend(resp);
++                sock.eof = false;
++                sock.http_responded = true;
++            }
++            VnetAction::Eof => {
++                tracing::info!("vnet: unmatched/eof fd={fd} target={} -> EOF(-1)", sock.target);
++                sock.eof = true;
++                sock.http_responded = true;
++            }
++            VnetAction::Ignore => {
++                tracing::info!("vnet: ignored fd={fd} target={}", sock.target);
++            }
++        }
++
++        let notify = if !sock.rx.is_empty() || sock.eof {
++            sock.read_cb
++        } else {
++            None
++        };
++        (data.len(), notify)
++    }
++
++    pub fn ensure_http_response(&self, fd: i32) {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return;
++        };
++        if sock.http_responded || !sock.rx.is_empty() {
++            return;
++        }
++        let resp = match self.match_action(&sock.target, &sock.tx) {
++            Some(VnetAction::Reply(b)) => b,
++            _ => b"OK".to_vec(),
++        };
++        tracing::info!(
++            "vnet: http rx prepared fd={fd} target={} len={} text={:?}",
++            sock.target,
++            resp.len(),
++            preview_ascii(&resp)
++        );
++        sock.rx.extend(resp);
++        sock.http_responded = true;
++    }
++
++    pub fn read_socket(&self, fd: i32, max_len: usize) -> Vec<u8> {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return Vec::new();
++        };
++        let n = max_len.min(sock.rx.len());
++        sock.rx.drain(..n).collect()
++    }
++
++    /// Some(bytes) => 正常数据或仍打开等待(空Vec)
++    /// None => 对端已EOF关闭，调用方应返回 -1
++    pub fn read_socket_or_eof(&self, fd: i32, max_len: usize) -> Option<Vec<u8>> {
++        let mut table = self.sockets.lock();
++        let sock = table.entries.get_mut(&fd)?;
++        if !sock.rx.is_empty() {
++            let n = max_len.min(sock.rx.len());
++            return Some(sock.rx.drain(..n).collect());
++        }
++        if sock.eof {
++            return None;
++        }
++        Some(Vec::new())
++    }
++
++    pub fn rx_len(&self, fd: i32) -> usize {
++        let table = self.sockets.lock();
++        table.entries.get(&fd).map_or(0, |s| s.rx.len())
++    }
++
++    pub fn set_read_cb(&self, fd: i32, cb: u32, param: u32) -> (bool, bool) {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return (false, false);
++        };
++        sock.read_cb = if cb != 0 { Some((cb, param)) } else { None };
++        (true, !sock.rx.is_empty() || sock.eof)
++    }
++
++    pub fn set_write_cb(&self, fd: i32, cb: u32, param: u32) -> bool {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return false;
++        };
++        sock.write_cb = if cb != 0 { Some((cb, param)) } else { None };
++        true
++    }
++
++    pub fn close_socket(&self, fd: i32) -> bool {
++        self.sockets.lock().entries.remove(&fd).is_some()
++    }
++}
++
++impl Default for VirtualNet {
++    fn default() -> Self {
++        Self::new()
++    }
++}
+diff --git a/wie-ktf/src/runtime/wipi_c/method_table.rs b/wie-ktf/src/runtime/wipi_c/method_table.rs
+--- a/wie-ktf/src/runtime/wipi_c/method_table.rs
++++ b/wie-ktf/src/runtime/wipi_c/method_table.rs
+@@ -299,23 +299,16 @@
+     ]
+ }
+ 
+-async fn net_reserved1(_: &mut dyn WIPICContext, fd: i32, address: u32, port: u32, a3: u32, cb: u32, param: u32) -> Result<i32> {
+-    tracing::warn!("stub MC_netReserved1({fd}, {address:#x}, {port}, {a3:#x}, {cb:#x}, {param:#x})");
+-    Ok(-1)
+-}
+-
+-async fn net_reserved2(_: &mut dyn WIPICContext, fd: i32, buffer: u32, length: i32) -> Result<i32> {
+-    tracing::warn!("stub MC_netReserved2({fd}, {buffer:#x}, {length})");
+-    Ok(-1)
+-}
+-
+-async fn net_reserved3(_: &mut dyn WIPICContext, fd: i32, buffer: u32, length: i32) -> Result<i32> {
+-    tracing::warn!("stub MC_netReserved3({fd}, {buffer:#x}, {length})");
+-    Ok(-1)
++fn gen_net_ext_stub(slot: u32) -> WIPICMethodBody {
++    let body = move |_: &mut dyn WIPICContext, a0: WIPICWord, a1: WIPICWord, a2: WIPICWord, a3: WIPICWord| async move {
++        tracing::warn!("vnet: stub net slot {slot}({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}) -> 0");
++        Ok::<i32, _>(0)
++    };
++    body.into_body()
+ }
+ 
+ pub fn get_net_method_table() -> Vec<WIPICMethodBody> {
+-    vec![
++    let mut table = vec![
+         net::connect.into_body(),
+         net::close.into_body(),
+         net::socket.into_body(),
+@@ -323,33 +316,37 @@
+         net::socket_write.into_body(),
+         net::socket_read.into_body(),
+         net::socket_close.into_body(),
+-        gen_stub(7, "MC_netSocketBind"),
+-        gen_stub(8, "MC_netGetMaxPacketLength"),
+-        gen_stub(9, "MC_netSocketSendTo"),
+-        gen_stub(10, "MC_netSocketRcvFrom"),
+-        gen_stub(11, "MC_netGetHostAddr"),
+-        gen_stub(12, "MC_netSocketAccept"),
++        net::socket_bind.into_body(),
++        net::get_max_packet_length.into_body(),
++        net::socket_write.into_body(),
++        net::socket_read.into_body(),
++        net::get_host_addr.into_body(),
++        gen_net_ext_stub(12),
+         net::set_read_callback.into_body(),
+         net::set_write_callback.into_body(),
+-        gen_stub(15, "MC_netHttpOpen"),
+-        gen_stub(16, "MC_netHttpConnect"),
+-        gen_stub(17, "MC_netHttpSetRequestMethod"),
+-        gen_stub(18, "MC_netHttpGetRequestMethod"),
+-        gen_stub(19, "MC_netHttpSetRequestProperty"),
+-        gen_stub(20, "MC_netHttpGetRequestProperty"),
+-        gen_stub(21, "MC_netHttpSetProxy"),
+-        gen_stub(22, "MC_netHttpGetProxy"),
+-        gen_stub(23, "MC_netHttpGetResponseCode"),
+-        gen_stub(24, "MC_netHttpGetResponseMessage"),
+-        gen_stub(25, "MC_netHttpGetHeaderField"),
+-        gen_stub(26, "MC_netHttpGetLength"),
+-        gen_stub(27, "MC_netHttpGetType"),
+-        gen_stub(28, "MC_netHttpGetEncoding"),
+-        gen_stub(29, "MC_netHttpClose"),
+-        net_reserved1.into_body(),
+-        net_reserved2.into_body(),
+-        net_reserved3.into_body(),
+-    ]
++        net::http_open.into_body(),
++        net::http_connect.into_body(),
++        net::http_set_request_method.into_body(),
++        net::http_get_request_method.into_body(),
++        net::http_set_request_property.into_body(),
++        net::http_get_request_property.into_body(),
++        net::http_set_proxy.into_body(),
++        net::http_get_proxy.into_body(),
++        net::http_get_response_code.into_body(),
++        net::http_get_response_message.into_body(),
++        net::http_get_header_field.into_body(),
++        net::http_get_length.into_body(),
++        net::http_get_type.into_body(),
++        net::http_get_encoding.into_body(),
++        net::http_close.into_body(),
++        net::reserved1.into_body(),
++        net::reserved2.into_body(),
++        net::reserved3.into_body(),
++    ];
++    for slot in 33..64u32 {
++        table.push(gen_net_ext_stub(slot));
++    }
++    table
+ }
+ 
+ fn gen_unk_stub(id: u32, index: u32) -> WIPICMethodBody {
+@@ -402,6 +399,11 @@
+ 
+ pub fn get_stub_method_table(interface: WIPICWord) -> Vec<WIPICMethodBody> {
+     (0..64).map(|_| gen_stub(interface, "stub")).collect::<Vec<_>>()
++}
++
++async fn knl_send_message_ok(_: &mut dyn WIPICContext, a0: WIPICWord, a1: WIPICWord, a2: WIPICWord) -> Result<i32> {
++    tracing::info!("vnet: OEMC_knlSendMessage({a0:#x}, {a1:#x}, {a2:#x}) -> 0");
++    Ok(0)
+ }
+ 
+ pub fn get_method_body(table_id: WIPICTableId, function_id: u16) -> Option<WIPICMethodBody> {
+@@ -451,7 +453,7 @@
+             WIPICKernelMethodId::Reserved9 => Some(gen_stub(41, "MC_knlReserved9")),
+             WIPICKernelMethodId::Reserved10 => Some(gen_stub(42, "MC_knlReserved10")),
+             WIPICKernelMethodId::Reserved11 => Some(gen_stub(43, "MC_knlReserved11")),
+-            WIPICKernelMethodId::SendMessage => Some(gen_stub(44, "OEMC_knlSendMessage")),
++            WIPICKernelMethodId::SendMessage => Some(knl_send_message_ok.into_body()),
+             WIPICKernelMethodId::SetTimerEx => Some(gen_stub(45, "OEMC_knlSetTimerEx")),
+             WIPICKernelMethodId::GetSystemState => Some(gen_stub(46, "OEMC_knlGetSystemState")),
+             WIPICKernelMethodId::CreateSystemProgressBar => Some(gen_stub(47, "OEMC_knlCreateSystemProgressBar")),
+diff --git a/wie-midp/src/classes/javax/microedition/io/connector.rs b/wie-midp/src/classes/javax/microedition/io/connector.rs
+--- a/wie-midp/src/classes/javax/microedition/io/connector.rs
++++ b/wie-midp/src/classes/javax/microedition/io/connector.rs
+@@ -1,6 +1,6 @@
+ use alloc::string::String as RustString;
+ 
+-use jvm::{ClassInstanceRef, JavaError, Jvm, Result, runtime::JavaLangString};
++use jvm::{ClassInstanceRef, Jvm, Result, runtime::JavaLangString};
+ use jvm_class_proto::{java_class, java_methods};
+ use rustjava_runtime::classes::java::{
+     io::{DataInputStream, DataOutputStream, InputStream, OutputStream},
+@@ -12,80 +12,114 @@
+ use crate::classes::javax::microedition::io::Connection;
+ 
+ // class javax.microedition.io.Connector
+-//
+-// The host gives applications no network: every open fails the way a handset without coverage
+-// does, with ConnectionNotFoundException (an IOException), which titles handle as "network error".
+ #[java_class(name = "javax/microedition/io/Connector", public)]
+ pub struct Connector;
+ 
+ #[java_methods]
+ impl Connector {
+     #[method(public, static)]
+-    async fn open(jvm: &Jvm, _: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<Connection>> {
+-        tracing::warn!("stub javax.microedition.io.Connector::open({name:?})");
+-
+-        Err(Self::unavailable(jvm, &name).await)
++    async fn open(jvm: &Jvm, context: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<Connection>> {
++        Self::open_virtual(jvm, context, name).await
+     }
+ 
+     #[method(name = "open", public, static)]
+-    async fn open_with_mode(jvm: &Jvm, _: &mut WieJvmContext, name: ClassInstanceRef<String>, mode: i32) -> Result<ClassInstanceRef<Connection>> {
+-        tracing::warn!("stub javax.microedition.io.Connector::open({name:?}, {mode})");
+-
+-        Err(Self::unavailable(jvm, &name).await)
++    async fn open_with_mode(
++        jvm: &Jvm,
++        context: &mut WieJvmContext,
++        name: ClassInstanceRef<String>,
++        _mode: i32,
++    ) -> Result<ClassInstanceRef<Connection>> {
++        Self::open_virtual(jvm, context, name).await
+     }
+ 
+     #[method(name = "open", public, static)]
+     async fn open_with_mode_and_timeouts(
+         jvm: &Jvm,
+-        _: &mut WieJvmContext,
++        context: &mut WieJvmContext,
+         name: ClassInstanceRef<String>,
+-        mode: i32,
+-        timeouts: bool,
++        _mode: i32,
++        _timeouts: bool,
+     ) -> Result<ClassInstanceRef<Connection>> {
+-        tracing::warn!("stub javax.microedition.io.Connector::open({name:?}, {mode}, {timeouts})");
+-
+-        Err(Self::unavailable(jvm, &name).await)
++        Self::open_virtual(jvm, context, name).await
+     }
+ 
+     #[method(public, static)]
+-    async fn open_input_stream(jvm: &Jvm, _: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<InputStream>> {
+-        tracing::warn!("stub javax.microedition.io.Connector::openInputStream({name:?})");
+-
+-        Err(Self::unavailable(jvm, &name).await)
++    async fn open_input_stream(
++        jvm: &Jvm,
++        context: &mut WieJvmContext,
++        name: ClassInstanceRef<String>,
++    ) -> Result<ClassInstanceRef<InputStream>> {
++        let conn = Self::open_virtual(jvm, context, name).await?;
++        jvm.invoke_virtual(&conn, "javax/microedition/io/InputConnection", "openInputStream", "()Ljava/io/InputStream;", ())
++            .await
+     }
+ 
+     #[method(public, static)]
+-    async fn open_data_input_stream(jvm: &Jvm, _: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<DataInputStream>> {
+-        tracing::warn!("stub javax.microedition.io.Connector::openDataInputStream({name:?})");
+-
+-        Err(Self::unavailable(jvm, &name).await)
++    async fn open_data_input_stream(
++        jvm: &Jvm,
++        context: &mut WieJvmContext,
++        name: ClassInstanceRef<String>,
++    ) -> Result<ClassInstanceRef<DataInputStream>> {
++        let conn = Self::open_virtual(jvm, context, name).await?;
++        jvm.invoke_virtual(
++            &conn,
++            "javax/microedition/io/InputConnection",
++            "openDataInputStream",
++            "()Ljava/io/DataInputStream;",
++            (),
++        )
++        .await
+     }
+ 
+     #[method(public, static)]
+-    async fn open_output_stream(jvm: &Jvm, _: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<OutputStream>> {
+-        tracing::warn!("stub javax.microedition.io.Connector::openOutputStream({name:?})");
+-
+-        Err(Self::unavailable(jvm, &name).await)
++    async fn open_output_stream(
++        jvm: &Jvm,
++        context: &mut WieJvmContext,
++        name: ClassInstanceRef<String>,
++    ) -> Result<ClassInstanceRef<OutputStream>> {
++        let conn = Self::open_virtual(jvm, context, name).await?;
++        jvm.invoke_virtual(
++            &conn,
++            "javax/microedition/io/OutputConnection",
++            "openOutputStream",
++            "()Ljava/io/OutputStream;",
++            (),
++        )
++        .await
+     }
+ 
+     #[method(public, static)]
+-    async fn open_data_output_stream(jvm: &Jvm, _: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<DataOutputStream>> {
+-        tracing::warn!("stub javax.microedition.io.Connector::openDataOutputStream({name:?})");
+-
+-        Err(Self::unavailable(jvm, &name).await)
++    async fn open_data_output_stream(
++        jvm: &Jvm,
++        context: &mut WieJvmContext,
++        name: ClassInstanceRef<String>,
++    ) -> Result<ClassInstanceRef<DataOutputStream>> {
++        let conn = Self::open_virtual(jvm, context, name).await?;
++        jvm.invoke_virtual(
++            &conn,
++            "javax/microedition/io/OutputConnection",
++            "openDataOutputStream",
++            "()Ljava/io/DataOutputStream;",
++            (),
++        )
++        .await
+     }
+ 
+-    // The exception carries the refused URL so that a title's error report names the connection.
+-    async fn unavailable(jvm: &Jvm, name: &ClassInstanceRef<String>) -> JavaError {
+-        let name = if name.is_null() {
+-            RustString::new()
+-        } else {
+-            match JavaLangString::to_rust_string(jvm, name).await {
+-                Ok(name) => name,
+-                Err(error) => return error,
+-            }
+-        };
++    async fn open_virtual(jvm: &Jvm, context: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<Connection>> {
++        if name.is_null() || !context.system().virtual_net().is_enabled() {
++            let msg = if name.is_null() {
++                RustString::from("null")
++            } else {
++                JavaLangString::to_rust_string(jvm, &name).await?
++            };
++            return Err(jvm.exception("javax/microedition/io/ConnectionNotFoundException", &msg).await);
++        }
++        let url_str = JavaLangString::to_rust_string(jvm, &name).await?;
++        tracing::info!("vnet: Connector::open({url_str})");
+ 
+-        jvm.exception("javax/microedition/io/ConnectionNotFoundException", &name).await
++        Ok(jvm
++            .new_class("net/wie/MidpVirtualHttpConnection", "(Ljava/lang/String;)V", (name,))
++            .await?
++            .into())
+     }
+ }
+diff --git a/wie-midp/src/classes/net/wie.rs b/wie-midp/src/classes/net/wie.rs
+--- a/wie-midp/src/classes/net/wie.rs
++++ b/wie-midp/src/classes/net/wie.rs
+@@ -6,6 +6,7 @@
+ mod launcher;
+ mod record_enumeration;
+ mod smaf_player;
++mod virtual_http;
+ mod wie_error;
+ 
+ pub use self::{
+@@ -17,5 +18,6 @@
+     launcher::Launcher,
+     record_enumeration::RecordEnumeration,
+     smaf_player::SmafPlayer,
++    virtual_http::{MidpVirtualHttpConnection, MidpVirtualInputStream, MidpVirtualOutputStream},
+     wie_error::WieError,
+ };
+diff --git a/wie-midp/src/classes/net/wie/virtual_http.rs b/wie-midp/src/classes/net/wie/virtual_http.rs
+new file mode 100644
+--- /dev/null
++++ b/wie-midp/src/classes/net/wie/virtual_http.rs
+@@ -0,0 +1,378 @@
++use jvm::{Array, ClassInstanceRef, Jvm, Result, runtime::JavaLangString};
++use jvm_class_proto::{java_class, java_methods};
++use rustjava_runtime::classes::java::{
++    io::{DataInputStream, DataOutputStream, InputStream, OutputStream},
++    lang::String,
++};
++
++use wie_jvm_support::WieJvmContext;
++
++#[java_class(name = "net/wie/MidpVirtualInputStream", extends = "java/io/InputStream", public)]
++pub struct MidpVirtualInputStream {
++    #[field(private)]
++    fd: i32,
++}
++
++#[java_methods]
++impl MidpVirtualInputStream {
++    #[method(constructor, public)]
++    async fn init(jvm: &Jvm, _: &mut WieJvmContext, mut this: ClassInstanceRef<Self>, fd: i32) -> Result<()> {
++        let _: () = jvm.invoke_special(&this, "java/io/InputStream", "<init>", "()V", ()).await?;
++        jvm.put_field(&mut this, "net/wie/MidpVirtualInputStream", "fd", "I", fd).await
++    }
++
++    #[method(public)]
++    async fn available(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<i32> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualInputStream", "fd", "I").await?;
++        Ok(context.system().virtual_net().rx_len(fd) as i32)
++    }
++
++    #[method(name = "read", public)]
++    async fn read_byte(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<i32> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualInputStream", "fd", "I").await?;
++        let bytes = context.system().virtual_net().read_socket(fd, 1);
++        Ok(bytes.first().map_or(-1, |&b| b as i32))
++    }
++
++    #[method(name = "read", public)]
++    async fn read_array_full(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>, buf: ClassInstanceRef<Array<i8>>) -> Result<i32> {
++        if buf.is_null() {
++            return Err(jvm.exception("java/lang/NullPointerException", "buf is null").await);
++        }
++        let len = jvm.array_length(&buf).await? as i32;
++        Self::read_array(jvm, context, this, buf, 0, len).await
++    }
++
++    #[method(name = "read", public)]
++    async fn read_array(
++        jvm: &Jvm,
++        context: &mut WieJvmContext,
++        this: ClassInstanceRef<Self>,
++        mut buf: ClassInstanceRef<Array<i8>>,
++        offset: i32,
++        length: i32,
++    ) -> Result<i32> {
++        if buf.is_null() {
++            return Err(jvm.exception("java/lang/NullPointerException", "buf is null").await);
++        }
++        let buf_len = jvm.array_length(&buf).await? as i32;
++        if offset < 0 || length < 0 || offset + length > buf_len {
++            return Err(jvm.exception("java/lang/IndexOutOfBoundsException", "invalid range").await);
++        }
++        if length == 0 {
++            return Ok(0);
++        }
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualInputStream", "fd", "I").await?;
++        let bytes = context.system().virtual_net().read_socket(fd, length as usize);
++        if bytes.is_empty() {
++            return Ok(-1);
++        }
++        let signed: alloc::vec::Vec<i8> = bytes.iter().map(|&b| b as i8).collect();
++        jvm.store_array(&mut buf, offset as usize, signed).await?;
++        Ok(bytes.len() as i32)
++    }
++
++    #[method(public)]
++    async fn close(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<()> {
++        Ok(())
++    }
++}
++
++#[java_class(name = "net/wie/MidpVirtualOutputStream", extends = "java/io/OutputStream", public)]
++pub struct MidpVirtualOutputStream {
++    #[field(private)]
++    fd: i32,
++}
++
++#[java_methods]
++impl MidpVirtualOutputStream {
++    #[method(constructor, public)]
++    async fn init(jvm: &Jvm, _: &mut WieJvmContext, mut this: ClassInstanceRef<Self>, fd: i32) -> Result<()> {
++        let _: () = jvm.invoke_special(&this, "java/io/OutputStream", "<init>", "()V", ()).await?;
++        jvm.put_field(&mut this, "net/wie/MidpVirtualOutputStream", "fd", "I", fd).await
++    }
++
++    #[method(name = "write", public)]
++    async fn write_byte(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>, byte: i32) -> Result<()> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualOutputStream", "fd", "I").await?;
++        let _ = context.system().virtual_net().write_socket(fd, &[byte as u8]);
++        Ok(())
++    }
++
++    #[method(name = "write", public)]
++    async fn write_array_full(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>, buf: ClassInstanceRef<Array<i8>>) -> Result<()> {
++        if buf.is_null() {
++            return Err(jvm.exception("java/lang/NullPointerException", "buf is null").await);
++        }
++        let len = jvm.array_length(&buf).await? as i32;
++        Self::write_array(jvm, context, this, buf, 0, len).await
++    }
++
++    #[method(name = "write", public)]
++    async fn write_array(
++        jvm: &Jvm,
++        context: &mut WieJvmContext,
++        this: ClassInstanceRef<Self>,
++        buf: ClassInstanceRef<Array<i8>>,
++        offset: i32,
++        length: i32,
++    ) -> Result<()> {
++        if buf.is_null() {
++            return Err(jvm.exception("java/lang/NullPointerException", "buf is null").await);
++        }
++        let buf_len = jvm.array_length(&buf).await? as i32;
++        if offset < 0 || length < 0 || offset + length > buf_len {
++            return Err(jvm.exception("java/lang/IndexOutOfBoundsException", "invalid range").await);
++        }
++        if length == 0 {
++            return Ok(());
++        }
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualOutputStream", "fd", "I").await?;
++        let raw = jvm.load_array::<i8>(&buf, offset as usize, length as usize).await?;
++        let bytes: alloc::vec::Vec<u8> = raw.into_iter().map(|b| b as u8).collect();
++        let _ = context.system().virtual_net().write_socket(fd, &bytes);
++        Ok(())
++    }
++
++    #[method(public)]
++    async fn flush(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<()> {
++        Ok(())
++    }
++
++    #[method(public)]
++    async fn close(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<()> {
++        Ok(())
++    }
++}
++
++#[java_class(name = "net/wie/MidpVirtualHttpConnection", implements("javax/microedition/io/HttpConnection"), public)]
++pub struct MidpVirtualHttpConnection {
++    #[field(private)]
++    url: ClassInstanceRef<String>,
++    #[field(private)]
++    method: ClassInstanceRef<String>,
++    #[field(private)]
++    fd: i32,
++}
++
++#[java_methods]
++impl MidpVirtualHttpConnection {
++    #[method(constructor, public)]
++    async fn init(jvm: &Jvm, context: &mut WieJvmContext, mut this: ClassInstanceRef<Self>, url: ClassInstanceRef<String>) -> Result<()> {
++        let _: () = jvm.invoke_special(&this, "java/lang/Object", "<init>", "()V", ()).await?;
++        let url_str = JavaLangString::to_rust_string(jvm, &url).await?;
++        let fd = context.system().virtual_net().open_socket();
++        context.system().virtual_net().connect_socket(fd, &url_str);
++        let get = JavaLangString::from_rust_string(jvm, "GET").await?;
++        jvm.put_field(&mut this, "net/wie/MidpVirtualHttpConnection", "url", "Ljava/lang/String;", url)
++            .await?;
++        jvm.put_field(&mut this, "net/wie/MidpVirtualHttpConnection", "method", "Ljava/lang/String;", get)
++            .await?;
++        jvm.put_field(&mut this, "net/wie/MidpVirtualHttpConnection", "fd", "I", fd).await
++    }
++
++    #[method(public)]
++    async fn close(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<()> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "fd", "I").await?;
++        context.system().virtual_net().close_socket(fd);
++        Ok(())
++    }
++
++    #[method(public)]
++    async fn open_input_stream(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<InputStream>> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "fd", "I").await?;
++        context.system().virtual_net().ensure_http_response(fd);
++        Ok(jvm.new_class("net/wie/MidpVirtualInputStream", "(I)V", (fd,)).await?.into())
++    }
++
++    #[method(public)]
++    async fn open_data_input_stream(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<DataInputStream>> {
++        let is = Self::open_input_stream(jvm, context, this).await?;
++        Ok(jvm.new_class("java/io/DataInputStream", "(Ljava/io/InputStream;)V", (is,)).await?.into())
++    }
++
++    #[method(public)]
++    async fn open_output_stream(jvm: &Jvm, _context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<OutputStream>> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "fd", "I").await?;
++        Ok(jvm.new_class("net/wie/MidpVirtualOutputStream", "(I)V", (fd,)).await?.into())
++    }
++
++    #[method(public)]
++    async fn open_data_output_stream(
++        jvm: &Jvm,
++        context: &mut WieJvmContext,
++        this: ClassInstanceRef<Self>,
++    ) -> Result<ClassInstanceRef<DataOutputStream>> {
++        let os = Self::open_output_stream(jvm, context, this).await?;
++        Ok(jvm.new_class("java/io/DataOutputStream", "(Ljava/io/OutputStream;)V", (os,)).await?.into())
++    }
++
++    #[method(public)]
++    async fn get_type(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "text/plain").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_encoding(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "utf-8").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_length(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<i64> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "fd", "I").await?;
++        context.system().virtual_net().ensure_http_response(fd);
++        Ok(context.system().virtual_net().rx_len(fd) as i64)
++    }
++
++    #[method(name = "getURL", public)]
++    async fn get_url(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "url", "Ljava/lang/String;").await
++    }
++
++    #[method(public)]
++    async fn get_protocol(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "http").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_host(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "localhost").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_file(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "/").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_ref(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++
++    #[method(public)]
++    async fn get_query(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++
++    #[method(public)]
++    async fn get_port(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<i32> {
++        Ok(80)
++    }
++
++    #[method(public)]
++    async fn get_request_method(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "method", "Ljava/lang/String;")
++            .await
++    }
++
++    #[method(public)]
++    async fn set_request_method(
++        jvm: &Jvm,
++        _: &mut WieJvmContext,
++        mut this: ClassInstanceRef<Self>,
++        method: ClassInstanceRef<String>,
++    ) -> Result<()> {
++        jvm.put_field(&mut this, "net/wie/MidpVirtualHttpConnection", "method", "Ljava/lang/String;", method)
++            .await
++    }
++
++    #[method(public)]
++    async fn get_request_property(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _key: ClassInstanceRef<String>,
++    ) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++
++    #[method(public)]
++    async fn set_request_property(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _key: ClassInstanceRef<String>,
++        _value: ClassInstanceRef<String>,
++    ) -> Result<()> {
++        Ok(())
++    }
++
++    #[method(public)]
++    async fn get_response_code(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<i32> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "fd", "I").await?;
++        context.system().virtual_net().ensure_http_response(fd);
++        Ok(200)
++    }
++
++    #[method(public)]
++    async fn get_response_message(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "OK").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_expiration(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<i64> {
++        Ok(0)
++    }
++
++    #[method(public)]
++    async fn get_date(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<i64> {
++        Ok(0)
++    }
++
++    #[method(public)]
++    async fn get_last_modified(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<i64> {
++        Ok(0)
++    }
++
++    #[method(public)]
++    async fn get_header_field(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _name: ClassInstanceRef<String>,
++    ) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++
++    #[method(public)]
++    async fn get_header_field_int(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _name: ClassInstanceRef<String>,
++        default: i32,
++    ) -> Result<i32> {
++        Ok(default)
++    }
++
++    #[method(public)]
++    async fn get_header_field_date(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _name: ClassInstanceRef<String>,
++        default: i64,
++    ) -> Result<i64> {
++        Ok(default)
++    }
++
++    #[method(name = "getHeaderField", public)]
++    async fn get_header_field_by_index(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _index: i32,
++    ) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++
++    #[method(public)]
++    async fn get_header_field_key(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _index: i32,
++    ) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++}
+diff --git a/wie-midp/src/lib.rs b/wie-midp/src/lib.rs
+--- a/wie-midp/src/lib.rs
++++ b/wie-midp/src/lib.rs
+@@ -5,7 +5,7 @@
+ 
+ use wie_jvm_support::WieJavaClassProto;
+ 
+-pub fn get_protos() -> [WieJavaClassProto; 63] {
++pub fn get_protos() -> [WieJavaClassProto; 66] {
+     [
+         classes::javax::microedition::io::Connection::as_proto(),
+         classes::javax::microedition::io::ConnectionNotFoundException::as_proto(),
+@@ -70,5 +70,8 @@
+         classes::net::wie::RecordEnumeration::as_proto(),
+         classes::net::wie::SmafPlayer::as_proto(),
+         classes::net::wie::WieError::as_proto(),
++        classes::net::wie::MidpVirtualHttpConnection::as_proto(),
++        classes::net::wie::MidpVirtualInputStream::as_proto(),
++        classes::net::wie::MidpVirtualOutputStream::as_proto(),
+     ]
+ }
+diff --git a/wie-skvm/src/classes/com/skt/m/call.rs b/wie-skvm/src/classes/com/skt/m/call.rs
+--- a/wie-skvm/src/classes/com/skt/m/call.rs
++++ b/wie-skvm/src/classes/com/skt/m/call.rs
+@@ -12,22 +12,22 @@
+ impl Call {
+     #[method(public, static)]
+     async fn connect(_jvm: &Jvm, _context: &mut WieJvmContext, phone_number: ClassInstanceRef<String>) -> JvmResult<bool> {
+-        tracing::warn!("stub com.skt.m.Call::connect({phone_number:?})");
++        tracing::info!("vnet: com.skt.m.Call::connect({phone_number:?}) -> true");
+ 
+-        Ok(false)
++        Ok(true)
+     }
+ 
+     #[method(public, static)]
+     async fn disconnect(_jvm: &Jvm, _context: &mut WieJvmContext) -> JvmResult<bool> {
+-        tracing::warn!("stub com.skt.m.Call::disconnect()");
++        tracing::info!("vnet: com.skt.m.Call::disconnect() -> true");
+ 
+-        Ok(false)
++        Ok(true)
+     }
+ 
+     #[method(public, static)]
+     async fn is_supported(_jvm: &Jvm, _context: &mut WieJvmContext) -> JvmResult<bool> {
+-        tracing::warn!("stub com.skt.m.Call::isSupported()");
++        tracing::info!("vnet: com.skt.m.Call::isSupported() -> true");
+ 
+-        Ok(false)
++        Ok(true)
+     }
+ }
+diff --git a/wie-skvm/src/classes/com/skt/m/sms.rs b/wie-skvm/src/classes/com/skt/m/sms.rs
+--- a/wie-skvm/src/classes/com/skt/m/sms.rs
++++ b/wie-skvm/src/classes/com/skt/m/sms.rs
+@@ -56,7 +56,7 @@
+         receiver: ClassInstanceRef<String>,
+         message: ClassInstanceRef<SMSMessage>,
+     ) -> JvmResult<bool> {
+-        tracing::warn!("stub com.skt.m.SMS::send({receiver:?}, {message:?})");
++        tracing::info!("vnet: com.skt.m.SMS::send({receiver:?}, {message:?}) -> true");
+ 
+         if receiver.is_null() || message.is_null() {
+             return Err(jvm
+@@ -64,7 +64,7 @@
+                 .await);
+         }
+ 
+-        Ok(false)
++        Ok(true)
+     }
+ 
+     #[method(name = "setSMSListener", public, static)]
+diff --git a/wie-wipi-c/src/api/net.rs b/wie-wipi-c/src/api/net.rs
+--- a/wie-wipi-c/src/api/net.rs
++++ b/wie-wipi-c/src/api/net.rs
+@@ -1,82 +1,297 @@
+-use alloc::{boxed::Box, vec::Vec};
++use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
++use core::str;
+ 
+ use wipi_types::wipic::WIPICWord;
+ 
+-use wie_util::{Result, WieError};
++use wie_util::{Result, WieError, read_null_terminated_string_bytes, write_null_terminated_string_bytes};
+ 
+ use crate::{WIPICResult, context::WIPICContext, method::MethodBody};
+ 
++struct NetCallback {
++    cb: WIPICWord,
++    args: Vec<WIPICWord>,
++}
++
++#[async_trait::async_trait]
++impl MethodBody<WieError> for NetCallback {
++    #[tracing::instrument(name = "timer", skip_all)]
++    async fn call(&self, context: &mut dyn WIPICContext, _: Box<[WIPICWord]>) -> Result<WIPICResult> {
++        context.system().sleep(1).await;
++        if self.cb != 0 {
++            context.call_function(self.cb, &self.args).await?;
++        }
++        Ok(WIPICResult { results: Vec::new() })
++    }
++}
++
++fn spawn_net_cb(context: &mut dyn WIPICContext, cb: WIPICWord, args: Vec<WIPICWord>) -> Result<()> {
++    if cb != 0 {
++        context.spawn(Box::new(NetCallback { cb, args }))?;
++    }
++    Ok(())
++}
++
++fn format_target(context: &dyn WIPICContext, address: WIPICWord, port: WIPICWord) -> String {
++    if address != 0 {
++        if let Ok(bytes) = read_null_terminated_string_bytes(context, address) {
++            if !bytes.is_empty() && bytes.len() <= 128 && bytes.iter().all(|&b| b.is_ascii_graphic()) {
++                return format!("{}:{port}", String::from_utf8_lossy(&bytes));
++            }
++        }
++    }
++    let [a, b, c, d] = address.to_le_bytes();
++    let be_port = (port as u16).swap_bytes();
++    format!("{a}.{b}.{c}.{d}:{port} (be={be_port})")
++}
++
+ pub async fn connect(context: &mut dyn WIPICContext, cb: WIPICWord, param: WIPICWord) -> Result<i32> {
+-    tracing::warn!("stub MC_netConnect({cb:#x}, {param:#x})");
+-
+-    struct ConnectCallback {
+-        cb: WIPICWord,
+-        param: WIPICWord,
+-    }
+-
+-    #[async_trait::async_trait]
+-    impl MethodBody<WieError> for ConnectCallback {
+-        #[tracing::instrument(name = "timer", skip_all)]
+-        async fn call(&self, context: &mut dyn WIPICContext, _: Box<[WIPICWord]>) -> Result<WIPICResult> {
+-            context.system().sleep(1).await; // simulate some delay
+-
+-            context.call_function(self.cb, &[u32::MAX, self.param]).await?; // callback with M_E_ERROR
+-
+-            Ok(WIPICResult { results: Vec::new() })
+-        }
+-    }
+-
+-    context.spawn(Box::new(ConnectCallback { cb, param }))?;
++    let enabled = context.system().virtual_net().is_enabled();
++    let status = if enabled { 0 } else { u32::MAX };
++    tracing::info!("vnet: MC_netConnect({cb:#x}, {param:#x}) -> status={status}");
++
++    spawn_net_cb(context, cb, vec![status, param])?;
+ 
+     Ok(0)
+ }
+ 
+ pub async fn close(_context: &mut dyn WIPICContext) -> Result<()> {
+-    tracing::warn!("stub MC_netClose()");
++    tracing::info!("vnet: MC_netClose()");
+ 
+     Ok(())
+ }
+ 
+-pub async fn socket_close(_context: &mut dyn WIPICContext, fd: i32) -> Result<i32> {
+-    tracing::warn!("stub MC_netSocketClose({fd})");
+-
+-    Ok(-1) // M_E_ERROR
+-}
+-
+-pub async fn socket(_context: &mut dyn WIPICContext, domain: i32, socket_type: i32) -> Result<i32> {
+-    tracing::warn!("stub MC_netSocket({domain}, {socket_type})");
+-    Ok(-1)
++pub async fn socket_close(context: &mut dyn WIPICContext, fd: i32) -> Result<i32> {
++    tracing::info!("vnet: MC_netSocketClose({fd})");
++    context.system().virtual_net().close_socket(fd);
++
++    Ok(0)
++}
++
++pub async fn socket(context: &mut dyn WIPICContext, domain: i32, socket_type: i32) -> Result<i32> {
++    if !context.system().virtual_net().is_enabled() {
++        return Ok(-1);
++    }
++    let fd = context.system().virtual_net().open_socket();
++    tracing::info!("vnet: MC_netSocket({domain}, {socket_type}) -> fd={fd}");
++    Ok(fd)
++}
++
++pub async fn socket_bind(_context: &mut dyn WIPICContext, fd: i32, address: WIPICWord, port: WIPICWord) -> Result<i32> {
++    tracing::info!("vnet: MC_netSocketBind(fd={fd}, addr={address:#x}, port={port}) -> 0");
++    Ok(0)
++}
++
++pub async fn get_max_packet_length(_context: &mut dyn WIPICContext, _fd: i32) -> Result<i32> {
++    Ok(1460)
+ }
+ 
+ pub async fn socket_connect(
+-    _context: &mut dyn WIPICContext,
++    context: &mut dyn WIPICContext,
+     fd: i32,
+     address: WIPICWord,
+     port: WIPICWord,
+     cb: WIPICWord,
+     param: WIPICWord,
+ ) -> Result<i32> {
+-    tracing::warn!("stub MC_netSocketConnect({fd}, {address:#x}, {port}, {cb:#x}, {param:#x})");
+-    Ok(-1)
+-}
+-
+-pub async fn socket_write(_context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
+-    tracing::warn!("stub MC_netSocketWrite({fd}, {buffer:#x}, {length})");
+-    Ok(-1)
+-}
+-
+-pub async fn socket_read(_context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
+-    tracing::warn!("stub MC_netSocketRead({fd}, {buffer:#x}, {length})");
+-    Ok(-1)
+-}
+-
+-pub async fn set_read_callback(_context: &mut dyn WIPICContext, fd: i32, cb: WIPICWord, param: WIPICWord) -> Result<i32> {
+-    tracing::warn!("stub MC_netSetReadCB({fd}, {cb:#x}, {param:#x})");
+-    Ok(-1)
+-}
+-
+-pub async fn set_write_callback(_context: &mut dyn WIPICContext, fd: i32, cb: WIPICWord, param: WIPICWord) -> Result<i32> {
+-    tracing::warn!("stub MC_netSetWriteCB({fd}, {cb:#x}, {param:#x})");
+-
+-    Ok(-1)
+-}
++    if !context.system().virtual_net().is_enabled() {
++        return Ok(-1);
++    }
++    let target = format_target(context, address, port);
++    if !context.system().virtual_net().connect_socket(fd, &target) {
++        return Ok(-1);
++    }
++    tracing::info!("vnet: MC_netSocketConnect(fd={fd}, target={target}, cb={cb:#x}, param={param:#x}) -> 0");
++    if cb != 0 {
++        spawn_net_cb(context, cb, vec![fd as u32, 0, param])?;
++    }
++    Ok(0)
++}
++
++pub async fn reserved1(
++    context: &mut dyn WIPICContext,
++    fd: i32,
++    address: WIPICWord,
++    port: WIPICWord,
++    a3: WIPICWord,
++    cb: WIPICWord,
++    param: WIPICWord,
++) -> Result<i32> {
++    tracing::info!("vnet: MC_netReserved1(fd={fd}, addr={address:#x}, port={port}, a3={a3:#x}, cb={cb:#x}, param={param:#x})");
++    socket_connect(context, fd, address, port, cb, param).await
++}
++
++pub async fn reserved2(context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
++    if buffer != 0 && length > 0 {
++        let probe_len = (length as usize).min(32);
++        let mut probe = vec![0u8; probe_len];
++        let _ = context.read_bytes(buffer, &mut probe);
++        tracing::info!("vnet: MC_netReserved2(fd={fd}, buf={buffer:#x}, len={length}) pre={:02x?}", probe);
++    } else {
++        tracing::info!("vnet: MC_netReserved2(fd={fd}, buf={buffer:#x}, len={length})");
++    }
++    socket_write(context, fd, buffer, length).await
++}
++
++pub async fn reserved3(context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
++    if buffer != 0 && length > 0 {
++        let probe_len = (length as usize).min(32);
++        let mut probe = vec![0u8; probe_len];
++        let _ = context.read_bytes(buffer, &mut probe);
++        tracing::info!("vnet: MC_netReserved3(fd={fd}, buf={buffer:#x}, len={length}) pre={:02x?}", probe);
++    } else {
++        tracing::info!("vnet: MC_netReserved3(fd={fd}, buf={buffer:#x}, len={length})");
++    }
++    socket_read(context, fd, buffer, length).await
++}
++
++pub async fn socket_write(context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
++    if !context.system().virtual_net().is_enabled() || buffer == 0 {
++        return Ok(-1);
++    }
++    if length <= 0 {
++        return Ok(0);
++    }
++    let len = (length as usize).min(65536);
++    let mut data = vec![0u8; len];
++    context.read_bytes(buffer, &mut data)?;
++    let (written, read_cb) = context.system().virtual_net().write_socket(fd, &data);
++    if let Some((cb, param)) = read_cb {
++        spawn_net_cb(context, cb, vec![fd as u32, 0, param])?;
++    }
++    Ok(written as i32)
++}
++
++pub async fn socket_read(context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
++    if !context.system().virtual_net().is_enabled() || buffer == 0 {
++        return Ok(-1);
++    }
++    if length <= 0 {
++        return Ok(0);
++    }
++    let Some(chunk) = context.system().virtual_net().read_socket_or_eof(fd, (length as usize).min(65536)) else {
++        tracing::info!("vnet: MC_netSocketRead(fd={fd}, max={length}) -> EOF(-1)");
++        return Ok(-1);
++    };
++    if !chunk.is_empty() {
++        context.write_bytes(buffer, &chunk)?;
++    }
++    tracing::info!("vnet: MC_netSocketRead(fd={fd}, max={length}) -> read={}", chunk.len());
++    Ok(chunk.len() as i32)
++}
++
++pub async fn set_read_callback(context: &mut dyn WIPICContext, fd: i32, cb: WIPICWord, param: WIPICWord) -> Result<i32> {
++    let (ok, has_rx) = context.system().virtual_net().set_read_cb(fd, cb, param);
++    tracing::info!("vnet: MC_netSetReadCB(fd={fd}, cb={cb:#x}, param={param:#x}) -> ok={ok} has_rx={has_rx}");
++    if ok && has_rx && cb != 0 {
++        spawn_net_cb(context, cb, vec![fd as u32, 0, param])?;
++    }
++    Ok(if ok { 0 } else { -1 })
++}
++
++pub async fn set_write_callback(context: &mut dyn WIPICContext, fd: i32, cb: WIPICWord, param: WIPICWord) -> Result<i32> {
++    let ok = context.system().virtual_net().set_write_cb(fd, cb, param);
++    tracing::info!("vnet: MC_netSetWriteCB(fd={fd}, cb={cb:#x}, param={param:#x}) -> ok={ok}");
++    if ok && cb != 0 {
++        spawn_net_cb(context, cb, vec![fd as u32, 0, param])?;
++    }
++    Ok(if ok { 0 } else { -1 })
++}
++
++pub async fn get_host_addr(context: &mut dyn WIPICContext, ptr_name: WIPICWord, ptr_out: WIPICWord, buf_len: WIPICWord) -> Result<i32> {
++    let host = if ptr_name != 0 {
++        read_null_terminated_string_bytes(context, ptr_name)
++            .ok()
++            .and_then(|b| str::from_utf8(&b).ok().map(String::from))
++    } else {
++        None
++    };
++    tracing::info!("vnet: MC_netGetHostAddr({host:?}, {ptr_out:#x}, {buf_len}) -> 127.0.0.1");
++    if ptr_out != 0 && buf_len >= 10 {
++        write_null_terminated_string_bytes(context, ptr_out, b"127.0.0.1")?;
++    }
++    Ok(0)
++}
++
++pub async fn http_open(context: &mut dyn WIPICContext, ptr_url: WIPICWord) -> Result<i32> {
++    let url = if ptr_url != 0 {
++        read_null_terminated_string_bytes(context, ptr_url)
++            .ok()
++            .map(|b| String::from_utf8_lossy(&b).into_owned())
++            .unwrap_or_default()
++    } else {
++        String::new()
++    };
++    let fd = context.system().virtual_net().open_socket();
++    context.system().virtual_net().connect_socket(fd, &url);
++    tracing::info!("vnet: MC_netHttpOpen({url}) -> fd={fd}");
++    Ok(fd)
++}
++
++pub async fn http_connect(context: &mut dyn WIPICContext, fd: i32, _cb: WIPICWord, _param: WIPICWord) -> Result<i32> {
++    context.system().virtual_net().ensure_http_response(fd);
++    tracing::info!("vnet: MC_netHttpConnect({fd}) -> 0");
++    Ok(0)
++}
++
++pub async fn http_set_request_method(_context: &mut dyn WIPICContext, _fd: i32, _method: WIPICWord) -> Result<i32> {
++    Ok(0)
++}
++
++pub async fn http_get_request_method(_context: &mut dyn WIPICContext, _fd: i32, _out: WIPICWord, _len: i32) -> Result<i32> {
++    Ok(0)
++}
++
++pub async fn http_set_request_property(_context: &mut dyn WIPICContext, _fd: i32, _k: WIPICWord, _v: WIPICWord) -> Result<i32> {
++    Ok(0)
++}
++
++pub async fn http_get_request_property(_context: &mut dyn WIPICContext, _fd: i32, _k: WIPICWord, _v: WIPICWord, _len: i32) -> Result<i32> {
++    Ok(0)
++}
++
++pub async fn http_set_proxy(_context: &mut dyn WIPICContext, _proxy: WIPICWord, _port: i32) -> Result<i32> {
++    Ok(0)
++}
++
++pub async fn http_get_proxy(_context: &mut dyn WIPICContext, _out: WIPICWord, _len: i32) -> Result<i32> {
++    Ok(0)
++}
++
++pub async fn http_get_response_code(_context: &mut dyn WIPICContext, _fd: i32) -> Result<i32> {
++    Ok(200)
++}
++
++pub async fn http_get_response_message(context: &mut dyn WIPICContext, _fd: i32, out: WIPICWord, len: i32) -> Result<i32> {
++    if out != 0 && len >= 3 {
++        write_null_terminated_string_bytes(context, out, b"OK")?;
++    }
++    Ok(0)
++}
++
++pub async fn http_get_header_field(_context: &mut dyn WIPICContext, _fd: i32, _k: WIPICWord, _out: WIPICWord, _len: i32) -> Result<i32> {
++    Ok(0)
++}
++
++pub async fn http_get_length(context: &mut dyn WIPICContext, fd: i32) -> Result<i32> {
++    context.system().virtual_net().ensure_http_response(fd);
++    Ok(context.system().virtual_net().rx_len(fd) as i32)
++}
++
++pub async fn http_get_type(context: &mut dyn WIPICContext, _fd: i32, out: WIPICWord, len: i32) -> Result<i32> {
++    if out != 0 && len >= 11 {
++        write_null_terminated_string_bytes(context, out, b"text/plain")?;
++    }
++    Ok(0)
++}
++
++pub async fn http_get_encoding(context: &mut dyn WIPICContext, _fd: i32, out: WIPICWord, len: i32) -> Result<i32> {
++    if out != 0 && len >= 6 {
++        write_null_terminated_string_bytes(context, out, b"utf-8")?;
++    }
++    Ok(0)
++}
++
++pub async fn http_close(context: &mut dyn WIPICContext, fd: i32) -> Result<i32> {
++    context.system().virtual_net().close_socket(fd);
++    Ok(0)
++}
+diff --git a/wie-wipi-java/src/classes/org/kwis/msf/io/network.rs b/wie-wipi-java/src/classes/org/kwis/msf/io/network.rs
+--- a/wie-wipi-java/src/classes/org/kwis/msf/io/network.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msf/io/network.rs
+@@ -11,9 +11,9 @@
+ impl Network {
+     #[method(public, native, static)]
+     async fn connect(_: &Jvm, _: &mut WieJvmContext) -> JvmResult<i32> {
+-        tracing::warn!("stub org.kwis.msf.io.Network::connect()");
++        tracing::info!("vnet: org.kwis.msf.io.Network::connect() -> 0");
+ 
+-        Ok(-1)
++        Ok(0)
+     }
+ 
+     #[method(public, native, static)]

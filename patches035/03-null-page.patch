@@ -1,0 +1,15 @@
+diff --git a/wie-core-arm/src/core.rs b/wie-core-arm/src/core.rs
+index 32abb31d..1650c3c7 100644
+--- a/wie-core-arm/src/core.rs
++++ b/wie-core-arm/src/core.rs
+@@ -100,6 +100,10 @@ impl ArmCore {
+ 
+         engine.mem_map(FUNCTIONS_BASE, FUNCTIONS_SIZE, MemoryPermission::ReadExecute);
+         engine.mem_map(GLOBAL_DATA_BASE, 0x4000, MemoryPermission::ReadWriteExecute);
++        // Real handsets have no memory protection at address 0: a read of *NULL just returns whatever is there. Some titles rely on
++        // that (Demon Hunter KTF asks its own malloc for 0 bytes, gets NULL, reads *NULL and then skips an empty loop), so keep one
++        // zero-filled page mapped there instead of failing with "Invalid memory access; address: 0".
++        engine.mem_map(0, 0x1000, MemoryPermission::ReadWrite);
+ 
+         let profile = profile.map(|callback| ProfileState {
+             samples: BTreeMap::new(),
