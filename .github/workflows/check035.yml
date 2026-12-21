@@ -22,6 +22,7 @@ jobs:
           sed -i 's/PortableExecutor::new()/NativeExecutor::new(None)/g; s/PortableExecutor/NativeExecutor/g' wipi_core/src/lib.rs
           sed -i '/^\[patch.crates-io\]/,$d' Cargo.toml
           awk '/^\[/{f=/^\[patch/} f' ../../wie/Cargo.toml >> Cargo.toml
+          sed -i '/step/ s/Ok(Ok(()))/Ok(Ok(_))/g' wipi_core/src/session.rs
           rm -f Cargo.lock
           cargo check --keep-going -p wipi_translate -p wipi_core -p wipi_android 2>&1 | tee ../../check.log
       - if: always()
