@@ -37,3 +37,5 @@
 - 05-text-layout: text-fit, text-wrap, text-clamp, text-fitrows 已合并移植到 canvas/raster.rs (多行绘制按上游的 write_sample 循环重写; 部分 hunk 用 fuzz 套入, 编译时重点检查)
 - 剩余: audio-midi-fallback (上游已能解析 SMF, 先确认是否还需要), vas-unlock, ARM 执行器替换, wipi_core 适配, build-apk.yml
 - 01-05 可依次套在干净 v0.3.5 上, 全部未编译。下一步必须先跑 check035
+
+- 第一次 check035: wie-backend 仅 1 个错误 (self.image_buffer), 已由 06-fix-width 修复; 其余 crate 尚未检查到。check035 现把 check.log 发到 Release (Artifacts 配额满)

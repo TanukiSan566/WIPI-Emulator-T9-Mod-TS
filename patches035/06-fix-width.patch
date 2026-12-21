@@ -1,0 +1,13 @@
+diff --git a/wie-backend/src/canvas/raster.rs b/wie-backend/src/canvas/raster.rs
+index 6e168b8..82d617c 100644
+--- a/wie-backend/src/canvas/raster.rs
++++ b/wie-backend/src/canvas/raster.rs
+@@ -261,7 +261,7 @@ pub trait Rasterizer {
+         match &run {
+             Some(RunAction::Replace { basis, .. }) if !basis.is_empty() => {
+                 let width = string_width(font, string, size);
+-                wrap = RUN_LAYOUT.lock().begin(x, y, width, &clip, self.image_buffer.width() as i32);
++                wrap = RUN_LAYOUT.lock().begin(x, y, width, &clip, self.width() as i32);
+             }
+             Some(RunAction::Replace { .. }) => RUN_LAYOUT.lock().cont(x, y, string_width(font, string, size)),
+             _ => {}
