@@ -39,3 +39,7 @@
 - 01-05 可依次套在干净 v0.3.5 上, 全部未编译。下一步必须先跑 check035
 
 - 第一次 check035: wie-backend 仅 1 个错误 (self.image_buffer), 已由 06-fix-width 修复; 其余 crate 尚未检查到。check035 现把 check.log 发到 Release (Artifacts 配额满)
+- 01-06 上 wie-backend / wipi-c / core-arm / midp / wipi-java 全部 cargo check 通过 (用户实测)
+- audio-midi-fallback: 上游已能解析 SMF, 暂不移植
+- vas-unlock = 虚拟网络功能 (virtual_net), 不是 ARM 执行器; session.rs 调用了 wie_backend::VirtualNet, 移植或停用待定
+- 当前 check035.yml 在 CI 里临时换用 wie-core-arm-native 并检查 App 本体
