@@ -206,6 +206,14 @@ class MainActivity : ComponentActivity() {
             cheats = null
             showCheats = false
             screen = Screen.Library
+            // 每关一个游戏约有几十 MB 释放不掉，累积到约 1GB 会闪退：
+            // 占用偏高时重启进程，内存整个还给系统（有错误提示时不重启，免得提示丢失）
+            val pssKb = android.os.Debug.getPss()
+            if (errorMessage == null && pssKb > 550 * 1024) {
+                android.util.Log.i("WIPI", "restart to free memory, pss=${pssKb}KB")
+                startActivity(android.content.Intent.makeRestartActivityTask(componentName))
+                Runtime.getRuntime().exit(0)
+            }
         }
 
         // ── 开始游戏前的“预翻译”询问：先把已记录的原文翻一部分，避免进游戏后实时翻译卡顿 ──
