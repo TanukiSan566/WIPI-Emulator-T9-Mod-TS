@@ -253,10 +253,14 @@ impl TranslateHook {
         let (start, replaced) = st.as_ref()?;
         let fresh = gap < Duration::from_millis(50);
         let skipped = start.len().checked_sub(sentence.len()).filter(|&n| n > 0 && start.ends_with(sentence)).map(|n| &start[..n]);
-        let is_mid = fresh && skipped.is_some_and(|p| !p.contains('|') && p.chars().count() <= 120);
+        // 中间隔着颜色码（`&o` `&0`）说明是游戏换色后的新一段：每一段要自己查自己的译文（codes.rs），不能当成折行吞掉
+        let is_mid = fresh && skipped.is_some_and(|p| !p.contains('|') && !codes::has_code(p) && p.chars().count() <= 120);
         if !is_mid {
             return None;
         }
+        // 这一行开头已经整行替换了（或没译）：这个折行开头同样处理，而且要告诉 RunTracker，
+        // 否则这一行后面的字会被当成“没替换”原样画出韩文（任务栏里橙色的韩文）
+        self.run.lock().unwrap().set_replaced(*replaced);
         let act = if *replaced { RunAction::Replace { text: String::new(), basis: String::new() } } else { RunAction::Keep };
         Some(act)
     }
