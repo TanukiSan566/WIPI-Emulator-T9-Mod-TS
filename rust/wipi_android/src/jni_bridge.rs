@@ -679,3 +679,9 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateCle
     let d = jstr(&mut env, &data_dir);
     wipi_translate::clear_cache_keep_source(std::path::Path::new(&d)) as jint
 }
+
+/// 设置本次启动游戏用的专属规则（Game_translate_profile 里的 _Code.txt 内容，空串 = 不启用）。要在启动游戏前调用。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetGameProfile(mut env: JNIEnv, _class: JClass, text: JString) {
+    *wie_backend::canvas::GAME_PROFILE.lock() = jstr(&mut env, &text);
+}

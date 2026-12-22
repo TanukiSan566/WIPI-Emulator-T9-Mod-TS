@@ -18,7 +18,7 @@
 2. 「导出原文文件」→ 交给任意外部 AI → 把结果存成同样行数的文本 →「导入译文文件」。
 
 ## 编译
-把本目录传到 GitHub，Actions → build-apk → 运行，产物 `wipi-translate-apk`。
+推送到 `main` 分支会自动构建（也可在 Actions → build-apk 手动运行），成功后在 Releases 的 `apk-latest` 下载 `wipi-translate.apk`。
 Workflow 会自动克隆 wie 核心（rev 2290ffff）并应用 `patches/wie-text-hook.patch`。
 本地编译：把 wie 克隆到本目录的同级目录 `wie/`，应用同一个补丁。
 

@@ -495,6 +495,8 @@ class MainActivity : ComponentActivity() {
         AppLog.startSession(entry.name, sessionDetails(entry))
         // 用户在 SD 卡 txt/ 里放的译文，要在翻译库被打开之前导入（失败也不影响游戏）
         share = SharedFiles.begin(this, settings, entry, all)
+        // 游戏专属文字替换规则：必须在启动模拟器之前设好
+        GameProfiles.apply(this, settings, entry)
 
         val ok = WipiNative.nativeStart(bytes, entry.filename, dataDir.absolutePath, soundfontPath(), entry.screenMode)
         AppLog.i("nativeStart -> $ok")

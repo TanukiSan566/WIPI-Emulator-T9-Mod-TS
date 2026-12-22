@@ -148,5 +148,7 @@ object WipiNative {
     external fun nativeExportNumbered(dataDir: String, gamePath: String, outPath: String): String
 
     /** 导入带编号的译文。"ok:写入/认出" | "error:..." */
+    external fun nativeSetGameProfile(text: String)
+
     external fun nativeImportNumbered(dataDir: String, target: String, inPath: String): String
 }

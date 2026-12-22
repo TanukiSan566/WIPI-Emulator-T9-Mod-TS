@@ -1,6 +1,59 @@
-# 阿尼玛（아니마）专属适配说明（仅说明，改这里不会改变程序行为）
-游戏包: 0003266D.jar  平台: LGT  wie: v0.3.5 + patches035
-专属代码: patches035/11-anima-text.patch -> wie-lgt/src/runtime/anima_text.rs
-普通画字函数: 0x3578 draw_text(ctx, cp949, x, y)
-剧情对话函数: 0x19394、0x197ac（整句替换，避免逐字绘制导致匹配不上）
-剧情脚本: script/*/*.zet = 4 字节解压长度 + LZMA(lc=0 lp=0 pb=0, 字典 64K)
+# 阿尼玛（아니마）文字替换规则。改完重新启动游戏生效。“#”后面是注释。
+format = 1
+match = 阿尼玛, 아니마, 0003266D
+
+# 指纹：全部对得上才会改游戏（地址: 字节）
+check = 0x3578: 0d c0 a0 e1 f0 df 2d e9 04 b0 4c e2 14 d0 4d e2
+check = 0xb20ac: b9 ae c1 a6
+
+# 屏幕结构和字号
+screen = 0x1555b80
+screen_width = 8
+screen_height = 0xc
+screen_buffers = 0x54, 0x58
+buffer_flag = 0x2c
+font_size = 11
+
+# 整句画字函数 draw_text(ctx, 文字, x, y, 对齐, 颜色)
+[draw]
+function = 0x3578
+scan = 0x1000-0xd8fa3
+skip = 0x19784, 0x19b94
+encoding = cp949
+context_param = 0
+text_param = 1
+x_param = 2
+y_param = 3
+align_param = 4
+color_param = 5
+align_center = 1
+align_right = 8
+align_vcenter = 2
+align_bottom = 0x20
+
+# 剧情对话（逐字打出）(state, 文字, x, y, 宽, 行高)
+[dialog]
+function = 0x19394
+callers = 0x147bc, 0x4bcf0
+context = 0x150149c
+done_flag = 0x26
+cursor_row = 0x24
+cursor_column = 0x22
+column_width = 6
+state_color = 0x10
+newline_code = $n
+color_code = $c
+colors = 000000, ffffff, e52101, 43d340, 0095ff, 9d8f80, d846f7, f4c300, 1fd1d8
+
+[dialog]
+function = 0x197ac
+callers = 0x4bd18
+context = 0x150149c
+done_flag = 0x27
+cursor_row = 0x24
+cursor_column = 0x22
+column_width = 6
+state_color = 0x10
+newline_code = $n
+color_code = $c
+colors = 000000, ffffff, e52101, 43d340, 0095ff, 9d8f80, d846f7, f4c300, 1fd1d8

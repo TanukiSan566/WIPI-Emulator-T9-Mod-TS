@@ -2,7 +2,17 @@ name: build-apk
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches: [main]
+    # 只改说明文档时不构建
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "store/**"
+
+# 连续推送时只保留最新一次构建
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write   # 发布 Release 需要
@@ -35,25 +45,32 @@ jobs:
         with:
           path: wipi-translate
 
-      - name: Clone wie core and apply text-hook patch
+      - name: Clone wie v0.3.5 and apply patches
         run: |
-          set -o pipefail
+          set -eo pipefail
           {
-            git clone https://github.com/ParkJeongseop/wie.git wie
+            git clone --depth 1 --branch v0.3.5 https://github.com/dlunch/wie.git wie
             cd wie
-            git checkout 2290ffff
-            git apply --verbose ../wipi-translate/patches/wie-text-hook.patch
-            git apply --verbose ../wipi-translate/patches/wie-audio-duration-throttle.patch
-            git apply --verbose ../wipi-translate/patches/wie-lwc-geometry.patch
-            git apply --verbose ../wipi-translate/patches/wie-text-run.patch
-            git apply --verbose ../wipi-translate/patches/wie-text-fit.patch
-            git apply --verbose ../wipi-translate/patches/wie-audio-midi-fallback.patch
-            git apply --verbose ../wipi-translate/patches/wie-text-wrap.patch
-            git apply --verbose ../wipi-translate/patches/wie-text-clamp.patch
-            git apply --verbose ../wipi-translate/patches/wie-text-fitrows.patch
-            git apply --verbose ../wipi-translate/patches/wie-vas-unlock.patch
-            git apply --verbose ../wipi-translate/patches/wie-null-page.patch
+            for p in ../wipi-translate/patches035/*.patch; do git apply --verbose "$p"; done
           } 2>&1 | tee "$LOGDIR/01-wie.log"
+
+      # 只在 CI 里临时改写 App，仓库源码不变
+      - name: Adapt app to wie v0.3.5
+        working-directory: wipi-translate/rust
+        run: |
+          set -eo pipefail
+          {
+            # 只在 CI 里临时改写, 不改动仓库
+            sed -i 's/wie_core_arm_portable = { package = "wie-core-arm-portable", path = "..\/..\/wie\/wie-core-arm-portable" }/wie_core_arm_native = { package = "wie-core-arm-native", path = "..\/..\/wie\/wie-core-arm-native" }/' Cargo.toml
+            sed -i 's/wie_core_arm_portable/wie_core_arm_native/g' wipi_core/Cargo.toml
+            sed -i '/^\[patch.crates-io\]/,$d' Cargo.toml
+            awk '/^\[/{f=/^\[patch/} f' ../../wie/Cargo.toml >> Cargo.toml
+            (cd .. && git apply --ignore-whitespace app035.patch)
+            # jvm 库加两个堆遍历接口（Java 游戏的金手指要用）
+            (cd ../.. && curl -sSfL https://static.crates.io/crates/jvm/jvm-0.8.3.crate | tar xz && mv jvm-0.8.3 jvm && git apply --verbose wipi-translate/jvm-heap.patch && grep -q heap_objects jvm/src/jvm.rs)
+            printf '\n[patch.crates-io]\njvm = { path = "../../jvm" }\n' >> Cargo.toml
+            rm -f Cargo.lock
+          } 2>&1 | tee "$LOGDIR/01b-app.log"
 
       - uses: actions/setup-java@v5
         with:
@@ -71,7 +88,7 @@ jobs:
             [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager)"
             echo "sdkmanager=$SDKM"
             yes | "$SDKM" --licenses > /dev/null || true
-            "$SDKM" "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0" | grep -v -E '^\[[= ]*\]' || true
+            "$SDKM" "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0" | grep -v -E '^\[[= ]*\]' || true
             ls "$ANDROID_HOME/ndk"
             echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
             echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
@@ -128,22 +145,32 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY" || true
 
-      # APK 和日志发布到 Release（不占 Artifacts 存储配额）。成功/失败都会发布，失败时只有 build.log
+      # 成功：APK 和日志发布到 apk-latest。失败：只把日志发到 build-log，保留上一个能用的 APK。
+      # 被新的推送取消时不发布。
       - name: Publish APK and logs to Release
-        if: always()
+        if: success() || failure()
         env:
           GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ job.status }}
         run: |
           cd "$GITHUB_WORKSPACE/wipi-translate"
           APK=android/app/build/outputs/apk/debug/app-debug.apk
-          cp "$LOGDIR/build.log" "$GITHUB_WORKSPACE/build.log" 2>/dev/null || echo "no build.log" > "$GITHUB_WORKSPACE/build.log"
-          files=("$GITHUB_WORKSPACE/build.log")
-          if [ -f "$APK" ]; then cp "$APK" "$GITHUB_WORKSPACE/wipi-translate.apk"; files+=("$GITHUB_WORKSPACE/wipi-translate.apk"); fi
-          gh release delete apk-latest --yes --cleanup-tag -R "${{ github.repository }}" 2>/dev/null || true
-          gh release create apk-latest "${files[@]}" -R "${{ github.repository }}" --prerelease \
-            --title "APK (run ${{ github.run_number }}, ${{ job.status }})" \
-            --notes "构建结果: ${{ job.status }}。wipi-translate.apk 是安装包，build.log 是日志（错误在前）。" \
-            --target "${{ github.sha }}"
+          LOG="$GITHUB_WORKSPACE/build.log"
+          cp "$LOGDIR/build.log" "$LOG" 2>/dev/null || echo "no build.log" > "$LOG"
+          publish() { # 标签 标题 说明 其余参数（文件和选项）
+            local tag=$1 title=$2 notes=$3; shift 3
+            gh release delete "$tag" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+            gh release create "$tag" "$@" -R "$GITHUB_REPOSITORY" --title "$title" --notes "$notes" --target "$GITHUB_SHA"
+          }
+          if [ "$STATUS" = success ] && [ -f "$APK" ]; then
+            cp "$APK" "$GITHUB_WORKSPACE/wipi-translate.apk"
+            publish apk-latest "APK (run $GITHUB_RUN_NUMBER)" "wipi-translate.apk 是安装包，build.log 是构建日志。" \
+              "$GITHUB_WORKSPACE/wipi-translate.apk" "$LOG" --latest
+            gh release delete build-log --yes --cleanup-tag -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+          else
+            publish build-log "构建失败日志 (run $GITHUB_RUN_NUMBER)" "build.log 里错误在前。上一个成功的 APK 仍在 apk-latest。" \
+              "$LOG" --prerelease
+          fi
 
       # 附带上传一份日志到 Artifacts；配额满时会失败，但不影响整体结果
       - uses: actions/upload-artifact@v4

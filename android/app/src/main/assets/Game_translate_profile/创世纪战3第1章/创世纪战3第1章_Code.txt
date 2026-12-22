@@ -1,0 +1,19 @@
+# 创世纪战3 第1章（창세기전3ep1）文字替换规则。改完重新启动游戏生效。“#”后面是注释。
+format = 1
+match = 창세기전3ep1, 创世纪战3 第1章, 创世纪战3第1章
+
+check = 0x13f60: ff f7 2c fe
+check = 0x13bbc: f0 b5 86 b0
+font_size = 11
+
+# “画一行”函数 (文字, 结束, 起点, x, y, 宽)
+[line]
+call_site = 0x13f60
+function = 0x13bbc
+encoding = utf16
+color_prefix = &
+offscreen = 2000
+framebuffer = 0x1500184
+graphics_context = 0x1500148
+origin_x = 0x150018c
+origin_y = 0x15001a8
