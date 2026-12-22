@@ -1,3 +1,17 @@
+diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
+index 1a3c66d..24e338b 100644
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -94,6 +94,9 @@ pub fn text_hook_active() -> bool {
+ /// Set while drawing text that is already translated, so that the hook does not see it again.
+ pub static TEXT_HOOK_BYPASS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+ 
++/// Host switch for the per-title hooks (game_text / anima_text) that replace text drawn by the game's own glyph code.
++pub static GAME_TEXT_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
++
+ /// Looks a whole game string up in the installed hook (for titles that draw text with their own glyph code).
+ pub fn hook_translation(text: &str) -> Option<(String, Option<Font>)> {
+     let hook = TEXT_HOOK.lock().clone()?;
 diff --git a/wie-lgt/src/runtime.rs b/wie-lgt/src/runtime.rs
 index f87d79e..56a07a6 100644
 --- a/wie-lgt/src/runtime.rs
@@ -327,6 +341,19 @@ index 0000000..7ae3ded
 +
 +    Ok(Jump(lr))
 +}
+diff --git a/wie-lgt/src/runtime/game_text.rs b/wie-lgt/src/runtime/game_text.rs
+index 8587b0e..e9b7d5b 100644
+--- a/wie-lgt/src/runtime/game_text.rs
++++ b/wie-lgt/src/runtime/game_text.rs
+@@ -134,7 +134,7 @@ async fn draw_line(core: &mut ArmCore, (system, jvm): &mut (System, Jvm), text:
+ 
+     let units = read_utf16(core, text)?;
+     let original = String::from_utf16_lossy(&units);
+-    let found = if units.is_empty() {
++    let found = if units.is_empty() || !wie_backend::canvas::GAME_TEXT_ENABLED.load(Ordering::Relaxed) {
+         None
+     } else {
+         wie_backend::canvas::hook_translation(&original)
 diff --git a/wie-lgt/src/runtime/init.rs b/wie-lgt/src/runtime/init.rs
 index 58797c8..6a89e10 100644
 --- a/wie-lgt/src/runtime/init.rs
@@ -339,3 +366,41 @@ index 58797c8..6a89e10 100644
  
      tracing::debug!("Calling entrypoint {entrypoint:#x}");
      let _: () = core
+diff --git a/wie-lgt/src/runtime/wipi_c/graphics.rs b/wie-lgt/src/runtime/wipi_c/graphics.rs
+index 6833776..ed8a343 100644
+--- a/wie-lgt/src/runtime/wipi_c/graphics.rs
++++ b/wie-lgt/src/runtime/wipi_c/graphics.rs
+@@ -1470,3 +1470,33 @@ pub async fn draw_replacement_row(
+         })
+         .await
+ }
++
++/// Draws an already translated, already aligned line with an explicit colour (titles that keep their own pen state).
++#[allow(clippy::too_many_arguments)]
++pub async fn draw_replacement_at(
++    context: &mut dyn WIPICContext,
++    dst: WIPICIndirectPtr,
++    font: wie_backend::canvas::Font,
++    text: alloc::string::String,
++    x: i32,
++    y: i32,
++    color: wie_backend::canvas::Color,
++    size: f32,
++) -> Result<()> {
++    let resolved = resolve_framebuffer(context, dst)?;
++    resolved
++        .framebuffer
++        .draw(context, PixelOperation::Alpha(255), move |canvas| {
++            use core::sync::atomic::Ordering;
++            let clip = Clip {
++                x: 0,
++                y: 0,
++                width: 1024,
++                height: 1024,
++            };
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(true, Ordering::Relaxed);
++            canvas.draw_text_sized(&font, &text, x, y, TextAlignment::Left, color, clip, size);
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(false, Ordering::Relaxed);
++        })
++        .await
++}
