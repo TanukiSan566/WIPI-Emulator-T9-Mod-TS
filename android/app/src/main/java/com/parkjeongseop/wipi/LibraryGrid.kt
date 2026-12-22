@@ -1,4 +1,4 @@
-// Doja 风格分页游戏列表（每页 5 行）：排序（日期/ABC/大小）、实体方向键、A-Z 触摸定位、文件夹批量导入
+// Doja 风格分页游戏列表（每页 5 行）：排序（日期/ABC/大小）、实体方向键、A-Z 触摸定位、搜索（含 T9 数字）、文件夹批量导入
 package com.parkjeongseop.wipi
 
 import android.content.Context
@@ -14,19 +14,33 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,6 +70,19 @@ private val LETTERS = ('A'..'Z').toList() + '#'
 
 private val pinyin: Transliterator? by lazy {
     if (Build.VERSION.SDK_INT >= 29) Transliterator.getInstance("Han-Latin; Latin-ASCII") else null
+}
+
+private val pinyinCache = HashMap<Char, String?>()
+
+private fun pinyinOf(c: Char): String? =
+    pinyinCache.getOrPut(c) { pinyin?.transliterate(c.toString()) }
+
+/** 实体键打出的搜索字符（数字或字母）；其他键返回 null */
+private fun typedChar(e: KeyEvent): Char? = when {
+    e.isCtrlPressed || e.isMetaPressed -> null
+    e.keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> '0' + (e.keyCode - KeyEvent.KEYCODE_0)
+    e.keyCode in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> '0' + (e.keyCode - KeyEvent.KEYCODE_NUMPAD_0)
+    else -> e.unicodeChar.toChar().takeIf { it.isLetter() }
 }
 
 /** 去掉 (KTF) 这类前缀后取首字母；韩文按罗马音，中文按拼音 */
@@ -116,6 +143,7 @@ private const val WHEEL_SLOTS = 5
  * 左软键/菜单键：轻按 = 当前游戏菜单，长按 = 主菜单（排序、跳页、导入、设置）。
  * 确认键（中间键）：轻按 = 启动游戏，长按 = 当前游戏菜单（导出原文 / 导入翻译 / 导出翻译（排错）/ 测试声音 / 画面大小 / 删除）。
  * 启动位置：可选“上次玩的游戏”（默认）或“第一个”，在 ⋮ 菜单里切换。
+ * 搜索：直接按数字键（T9）或点 🔍；# 键或点输入框调出输入法打中文/英文/韩文；* 清空；返回键删一个字，删空后退出搜索。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -146,24 +174,71 @@ fun GameGrid(
     fun markLast(game: GameEntry) = prefs.edit().putString("lastGameId", game.id).apply()
     val play = { game: GameEntry -> markLast(game); onPlay(game) }
     val openMenu = { game: GameEntry -> markLast(game); onMenu(game) }
-    // 进入列表（或换排序）时的初始位置：上次玩的游戏在当前排序里的位置；找不到就是第一个
-    var selected by remember(sort) {
-        val lastId = prefs.getString("lastGameId", null)
-        mutableIntStateOf(if (startPos == "last" && lastId != null) sorted.indexOfFirst { it.id == lastId }.coerceAtLeast(0) else 0)
+    // 光标按游戏 id 记，不按序号：译名是后台读进来的，读完列表会重新排序，记序号会指到别的游戏
+    fun startId(): String? = if (startPos == "last") prefs.getString("lastGameId", null) else null
+    var selectedId by remember(sort) { mutableStateOf(startId()) }
+    var fallback by remember(sort) { mutableIntStateOf(0) } // 找不到这个 id（比如刚删掉）时停在原来的位置
+    fun mainIndex(): Int {
+        val i = sorted.indexOfFirst { it.id == selectedId }
+        return if (i >= 0) i else fallback.coerceIn(0, (sorted.size - 1).coerceAtLeast(0))
+    }
+    // 搜索状态
+    var searching by remember { mutableStateOf(false) }
+    var field by remember { mutableStateOf(TextFieldValue("")) }
+    var hit by remember { mutableIntStateOf(0) } // 搜索结果里的光标
+    var typing by remember { mutableStateOf(false) } // 输入框有焦点（正在用输入法）
+    var focusRequest by remember { mutableStateOf(false) }
+    val fieldFocus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val entries = remember(sorted, names) {
+        sorted.map { g -> GameSearch.Entry(listOf(shown(g), g.name, g.filename.substringBeforeLast('.')), ::pinyinOf) }
+    }
+    val query = if (searching) field.text else ""
+    val filtering = GameSearch.normalize(query).isNotEmpty()
+    val list = remember(sorted, entries, query) {
+        if (filtering) GameSearch.search(entries, query).map { sorted[it] } else sorted
+    }
+    fun currentIndex(): Int = if (filtering) hit.coerceIn(0, (list.size - 1).coerceAtLeast(0)) else mainIndex()
+    fun select(i: Int) {
+        if (filtering) hit = i
+        else {
+            selectedId = sorted.getOrNull(i)?.id
+            fallback = i
+        }
+    }
+    fun setQuery(text: String) {
+        field = TextFieldValue(text, TextRange(text.length))
+        hit = 0
+    }
+    fun leaveField() {
+        typing = false
+        keyboard?.hide()
+        focusManager.clearFocus()
+    }
+    fun closeSearch() {
+        leaveField()
+        searching = false
+        focusRequest = false
+        setQuery("")
+    }
+    fun openTextInput() {
+        searching = true
+        focusRequest = true
     }
     var mainMenu by remember { mutableStateOf(false) }
     var jumpDialog by remember { mutableStateOf(false) }
-    val index = selected.coerceIn(0, (sorted.size - 1).coerceAtLeast(0))
-    val pageCount = ((sorted.size + PAGE_SIZE - 1) / PAGE_SIZE).coerceAtLeast(1)
+    val index = currentIndex()
+    val pageCount = ((list.size + PAGE_SIZE - 1) / PAGE_SIZE).coerceAtLeast(1)
     val page = index / PAGE_SIZE
-    val currentLetter = sorted.getOrNull(index)?.let { sortKey(shown(it)).first }
+    val currentLetter = list.getOrNull(index)?.let { sortKey(shown(it)).first }
     // 轮盘上只放有游戏的字母（没有死停靠点）
     val activeLetters = remember(sorted, sort, names) {
         if (sort != "abc") emptyList() else LETTERS.filter { l -> sorted.any { sortKey(shown(it)).first == l } }
     }
 
     fun movePage(delta: Int) {
-        selected = (index + delta * PAGE_SIZE).coerceIn(0, sorted.lastIndex.coerceAtLeast(0))
+        select((index + delta * PAGE_SIZE).coerceIn(0, list.lastIndex.coerceAtLeast(0)))
     }
 
     val softKey = remember { booleanArrayOf(false, false) } // [按下中, 已触发长按]
@@ -173,11 +248,11 @@ fun GameGrid(
     val centerDown = remember { longArrayOf(-1L) } // 当前这次确认键按压的 downTime
     val overlayOpen = mainMenu || jumpDialog
 
-    DisposableEffect(keysEnabled, sorted, overlayOpen) {
+    DisposableEffect(keysEnabled, sorted, list, filtering, overlayOpen) {
         val handler: (KeyEvent) -> Boolean = { e ->
             val down = e.action == KeyEvent.ACTION_DOWN
-            val current = selected.coerceIn(0, sorted.lastIndex)
-            val last = sorted.lastIndex
+            val current = currentIndex()
+            val last = list.lastIndex
             // 长按时越过首尾回绕到另一端（短按停在首尾）
             fun move(delta: Int): Int {
                 val t = current + delta
@@ -196,15 +271,55 @@ fun GameGrid(
                 KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_PAGE_DOWN -> PAGE_SIZE * pageSpeed
                 else -> null
             }
+            val ch = typedChar(e)
+            val isBack = e.keyCode == KeyEvent.KEYCODE_BACK || e.keyCode == KeyEvent.KEYCODE_DEL
+            val vertical = e.keyCode == KeyEvent.KEYCODE_DPAD_UP || e.keyCode == KeyEvent.KEYCODE_DPAD_DOWN
             when {
-                delta != null -> {
-                    if (down) selected = move(delta)
+                // 搜索中按返回/删除键：删一个字（按住则全清），没字了就退出搜索
+                searching && isBack -> {
+                    if (down) {
+                        when {
+                            field.text.isEmpty() -> if (e.repeatCount == 0) closeSearch()
+                            e.repeatCount == 0 -> setQuery(field.text.dropLast(1))
+                            else -> setQuery("")
+                        }
+                    }
                     true
                 }
+                // 正在用输入法：上下键/确认键回到列表，其余按键留给输入框
+                typing && (vertical || LibraryKeys.isCenter(e.keyCode)) -> {
+                    if (down && e.repeatCount == 0) {
+                        leaveField()
+                        LibraryKeys.swallowDownTime = e.downTime
+                    }
+                    true
+                }
+                typing -> false
+                // T9 直接搜索：按数字（或实体字母键）就开始
+                ch != null -> {
+                    if (down && e.repeatCount == 0) {
+                        searching = true
+                        setQuery(field.text + ch)
+                    }
+                    true
+                }
+                e.keyCode == KeyEvent.KEYCODE_POUND -> {
+                    if (down && e.repeatCount == 0) openTextInput()
+                    true
+                }
+                searching && e.keyCode == KeyEvent.KEYCODE_STAR -> {
+                    if (down) setQuery("")
+                    true
+                }
+                delta != null -> {
+                    if (down && list.isNotEmpty()) select(move(delta))
+                    true
+                }
+                list.isEmpty() -> LibraryKeys.isCenter(e.keyCode)
                 LibraryKeys.isCenter(e.keyCode) -> {
                     // 有的机器的确认键按住时不发“重复按下”事件，所以不能只靠 repeatCount：
                     // 按下时起一个计时器，到点就自动弹出菜单（不用等松手）；松手时再按按住的时长兜底判断一次
-                    val game = sorted[current]
+                    val game = list[current]
                     if (down) centerDown[0] = e.downTime
                     fun fire() {
                         if (centerKey[0] && !centerKey[1]) {
@@ -236,7 +351,7 @@ fun GameGrid(
                         if (e.repeatCount == 0) { softKey[0] = true; softKey[1] = false }
                         else if (softKey[0] && !softKey[1]) { softKey[1] = true; mainMenu = true } // 长按 = 主菜单
                     } else {
-                        if (softKey[0] && !softKey[1]) openMenu(sorted[current]) // 轻按 = 游戏菜单
+                        if (softKey[0] && !softKey[1]) openMenu(list[current]) // 轻按 = 游戏菜单
                         softKey[0] = false; softKey[1] = false
                     }
                     true
@@ -257,6 +372,9 @@ fun GameGrid(
                     prefs.edit().putString("librarySort", id).apply()
                 }) { Text(if (sort == id) "● $label" else label) }
             }
+            IconButton(onClick = { if (searching) closeSearch() else openTextInput() }) {
+                Icon(Icons.Filled.Search, tr("搜索", "Search"), tint = accent)
+            }
             Box {
                 TextButton(onClick = { mainMenu = true }) { Text("⋮", fontSize = 18.sp) }
                 DropdownMenu(expanded = mainMenu, onDismissRequest = { mainMenu = false }) {
@@ -272,10 +390,46 @@ fun GameGrid(
                         })
                     }
                     HorizontalDivider()
+                    DropdownMenuItem(text = { Text(tr("搜索游戏", "Search games")) }, onClick = { mainMenu = false; openTextInput() })
                     DropdownMenuItem(text = { Text(tr("跳转到页…", "Go to page…")) }, onClick = { mainMenu = false; jumpDialog = true })
                     DropdownMenuItem(text = { Text(tr("批量导入文件夹", "Import folder")) }, onClick = { mainMenu = false; onImportFolder() })
                     DropdownMenuItem(text = { Text(tr("添加游戏", "Add game")) }, onClick = { mainMenu = false; onAddGame() })
                     DropdownMenuItem(text = { Text(tr("设置 / 按键映射", "Settings / key mapping")) }, onClick = { mainMenu = false; onSettings() })
+                }
+            }
+        }
+        if (searching) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 10.dp).fillMaxWidth()
+                    .border(1.dp, accent, RoundedCornerShape(12.dp)).padding(start = 10.dp),
+            ) {
+                Box(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                    if (field.text.isEmpty()) {
+                        Text(tr("按数字键搜索，# 键打字", "Type digits, # for keyboard"), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                    }
+                    BasicTextField(
+                        value = field,
+                        onValueChange = {
+                            if (it.text != field.text) hit = 0
+                            field = it
+                        },
+                        singleLine = true,
+                        textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface, fontSize = 16.sp),
+                        cursorBrush = SolidColor(accent),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { leaveField() }),
+                        modifier = Modifier.fillMaxWidth().focusRequester(fieldFocus).onFocusChanged { typing = it.isFocused },
+                    )
+                }
+                Text("✕", fontSize = 16.sp, modifier = Modifier.clickable { closeSearch() }.padding(horizontal = 12.dp, vertical = 8.dp))
+            }
+            // 输入框出现之后才能要焦点
+            LaunchedEffect(focusRequest) {
+                if (focusRequest) {
+                    fieldFocus.requestFocus()
+                    keyboard?.show()
+                    focusRequest = false
                 }
             }
         }
@@ -287,7 +441,7 @@ fun GameGrid(
             ) {
                 for (slot in 0 until PAGE_SIZE) {
                     val i = page * PAGE_SIZE + slot
-                    val game = sorted.getOrNull(i)
+                    val game = list.getOrNull(i)
                     if (game == null) {
                         Spacer(Modifier.weight(1f))
                         continue
@@ -305,7 +459,7 @@ fun GameGrid(
                                     if (isSelected) accent else MaterialTheme.colorScheme.outline,
                                     RoundedCornerShape(14.dp),
                                 )
-                                .combinedClickable(onClick = { selected = i; play(game) }, onLongClick = { selected = i; openMenu(game) })
+                                .combinedClickable(onClick = { select(i); play(game) }, onLongClick = { select(i); openMenu(game) })
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                         ) {
                             Text(
@@ -336,7 +490,7 @@ fun GameGrid(
                     }
                 }
             }
-            if (sort == "abc" && activeLetters.isNotEmpty()) {
+            if (!filtering && sort == "abc" && activeLetters.isNotEmpty()) {
                 // 右侧字母轮盘：5 个字母，当前字母黄色放大；上下拖动逐个切换，点按直接跳
                 val n = activeLetters.size
                 val cur = activeLetters.indexOf(currentLetter).coerceAtLeast(0)
@@ -345,11 +499,11 @@ fun GameGrid(
                     Column(
                         Modifier.width(34.dp).fillMaxHeight().pointerInput(activeLetters, sorted) {
                             fun letterNow(): Int =
-                                activeLetters.indexOf(sortKey(shown(sorted[selected.coerceIn(0, sorted.lastIndex)])).first).coerceAtLeast(0)
+                                activeLetters.indexOf(sortKey(shown(sorted[mainIndex()])).first).coerceAtLeast(0)
                             fun jumpTo(letterIdx: Int) {
                                 val letter = activeLetters[letterIdx.coerceIn(0, activeLetters.lastIndex)]
                                 val target = sorted.indexOfFirst { sortKey(shown(it)).first == letter }
-                                if (target >= 0) selected = target
+                                if (target >= 0) select(target)
                             }
                             awaitEachGesture {
                                 val down = awaitFirstDown()
@@ -412,7 +566,11 @@ fun GameGrid(
         ) {
             TextButton(onClick = { movePage(-1) }, enabled = page > 0) { Text("◀", fontSize = 18.sp, color = accent) }
             Text(
-                tr("第${page + 1}/${pageCount}页 共${sorted.size}个", "Page ${page + 1}/$pageCount · ${sorted.size} games"),
+                when {
+                    !filtering -> tr("第${page + 1}/${pageCount}页 共${sorted.size}个", "Page ${page + 1}/$pageCount · ${sorted.size} games")
+                    list.isEmpty() -> tr("没有匹配的游戏", "No matching games")
+                    else -> tr("第${page + 1}/${pageCount}页 找到${list.size}个", "Page ${page + 1}/$pageCount · ${list.size} found")
+                },
                 modifier = Modifier.weight(1f).clickable { jumpDialog = true },
                 textAlign = TextAlign.Center,
                 fontSize = 14.sp,
@@ -424,7 +582,7 @@ fun GameGrid(
     if (jumpDialog) {
         var text by remember { mutableStateOf("") }
         val go = {
-            text.toIntOrNull()?.let { n -> selected = ((n.coerceIn(1, pageCount) - 1) * PAGE_SIZE).coerceAtMost(sorted.lastIndex) }
+            text.toIntOrNull()?.let { n -> select(((n.coerceIn(1, pageCount) - 1) * PAGE_SIZE).coerceAtMost(list.lastIndex).coerceAtLeast(0)) }
             jumpDialog = false
         }
         AlertDialog(
