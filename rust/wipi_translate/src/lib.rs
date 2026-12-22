@@ -62,6 +62,7 @@ pub fn diag_report() -> String {
 pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
     stop();
     let cfg = Config::from_json(cfg_json)?;
+    wie_backend::canvas::GAME_TEXT_ENABLED.store(cfg.game_text, std::sync::atomic::Ordering::Relaxed);
     let cache = cache::Cache::open(data_dir, &cfg.target);
     if !cfg.enabled && !cfg.record_source && cache.is_empty() {
         return Ok(());

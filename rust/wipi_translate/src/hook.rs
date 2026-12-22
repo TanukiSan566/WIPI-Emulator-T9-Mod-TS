@@ -171,10 +171,12 @@ impl TranslateHook {
 
 impl TextHook for TranslateHook {
     fn translate(&self, text: &str) -> Option<String> {
-        self.translate_text(text)
+        // 有些游戏把结尾的 \0 也算进长度，不去掉会和原文库对不上
+        self.translate_text(text.trim_end_matches('\0'))
     }
 
     fn translate_run(&self, glyph: &str, tail: &str) -> Option<RunAction> {
+        let (glyph, tail) = (glyph.trim_end_matches('\0'), tail.trim_end_matches('\0'));
         let gap = {
             let mut last = self.last_call.lock().unwrap();
             let gap = last.elapsed();

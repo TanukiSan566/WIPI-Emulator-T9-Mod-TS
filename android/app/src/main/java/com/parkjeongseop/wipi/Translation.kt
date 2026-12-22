@@ -141,6 +141,9 @@ class TranslationPrefs(private val prefs: SharedPreferences) {
     /** 开始游戏前询问是否先预翻译已记录的原文 */
     var askPretranslate by mutableStateOf0(flag("askPretranslate", true)) { putFlag("askPretranslate", it) }
 
+    /** 程序替换翻译（专用适配） */
+    var gameText by mutableStateOf0(flag("gameText", true)) { putFlag("gameText", it) }
+
     // 기계 번역
     var engine by mutableStateOf0(str("engine", "mlkit")) { put("engine", it) }
     var deeplKey by mutableStateOf0(str("deeplKey")) { put("deeplKey", it) }
@@ -162,7 +165,7 @@ class TranslationPrefs(private val prefs: SharedPreferences) {
 
     fun configJson(): String = JSONObject()
         .put("enabled", enabled).put("target", target).put("translator", translator)
-        .put("engine", engine).put("fallback", fallback).put("wait_on_miss", waitOnMiss).put("record_source", recordSource)
+        .put("engine", engine).put("fallback", fallback).put("wait_on_miss", waitOnMiss).put("record_source", recordSource).put("game_text", gameText)
         .put("deepl_key", deeplKey).put("baidu_appid", baiduAppid).put("baidu_key", baiduKey)
         .put("youdao_appkey", youdaoAppkey).put("youdao_secret", youdaoSecret)
         .put("ai_provider", aiProvider)
@@ -258,6 +261,7 @@ private fun TranslationHome(p: TranslationPrefs, onBack: () -> Unit, go: (TrPage
 
             CategoryHeader(tr("游戏原文", "Game source text"))
             SwitchItem(tr("开始游戏前询问预翻译", "Ask to pre-translate before playing"), tr("还有未翻译的原文时，开始游戏前问你要不要先翻一部分（约 20% 或全部），避免进游戏后卡顿。", "Offer to pre-translate recorded text before starting a game."), p.askPretranslate) { p.askPretranslate = it }
+            SwitchItem(tr("程序替换翻译（专用适配）", "In-game text replacement"), tr("用于自带字库画字、普通文字翻译抓不到的游戏（目前支持：创世纪战3 第1章、阿尼玛）。关闭后显示原文。下次启动游戏生效。", "For titles that draw text with their own glyphs. Takes effect on the next game start."), p.gameText) { p.gameText = it }
             SwitchItem(tr("记录游戏原文", "Record source text"), tr("每个游戏单独保存一份原文文件 source.txt（不重复）。", "Saves a per-game source.txt (deduplicated)."), p.recordSource) { p.recordSource = it }
             NavItem(tr("游戏原文与离线翻译", "Source text & offline translation"), tr("用机器翻译或 AI 把原文文件整个翻译，也可导出给外部 AI、再导入译文。", "Translate a game's source file in one go, or export/import.")) { go(TrPage.Source) }
         }

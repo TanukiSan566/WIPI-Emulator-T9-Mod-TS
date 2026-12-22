@@ -1,0 +1,245 @@
+diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
+index 1a3c66d..24e338b 100644
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -94,6 +94,9 @@ pub fn text_hook_active() -> bool {
+ /// Set while drawing text that is already translated, so that the hook does not see it again.
+ pub static TEXT_HOOK_BYPASS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+ 
++/// Host switch for the per-title hooks (game_text / anima_text) that replace text drawn by the game's own glyph code.
++pub static GAME_TEXT_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
++
+ /// Looks a whole game string up in the installed hook (for titles that draw text with their own glyph code).
+ pub fn hook_translation(text: &str) -> Option<(String, Option<Font>)> {
+     let hook = TEXT_HOOK.lock().clone()?;
+diff --git a/wie-lgt/src/runtime.rs b/wie-lgt/src/runtime.rs
+index f87d79e..56a07a6 100644
+--- a/wie-lgt/src/runtime.rs
++++ b/wie-lgt/src/runtime.rs
+@@ -1,4 +1,5 @@
+ mod globals;
++mod anima_text;
+ mod game_text;
+ pub mod init;
+ mod java;
+diff --git a/wie-lgt/src/runtime/anima_text.rs b/wie-lgt/src/runtime/anima_text.rs
+new file mode 100644
+index 0000000..44a883a
+--- /dev/null
++++ b/wie-lgt/src/runtime/anima_text.rs
+@@ -0,0 +1,152 @@
++//! 아니마（阿尼玛）用自带点阵字库画字，不经过 MC_grpDrawString。
++//! 它所有画字都经由字面量池里的函数地址调用 `draw_text(ctx, cp949, x, y, [flags, color])`（ARM，0x3578）。
++//! 这里把字面量池里的地址换成 SVC 桩：有译文时由模拟器画到游戏自己的后备缓冲，没有时原样跳回原函数。
++//! 只有指令和字符串指纹都对得上的游戏才会改。
++
++use alloc::{string::String, vec::Vec};
++use core::sync::atomic::{AtomicU32, Ordering};
++
++use encoding_rs::EUC_KR;
++
++use jvm::Jvm;
++use wipi_types::wipic::WIPICIndirectPtr;
++use wie_backend::System;
++use wie_backend::canvas::{
++    Color, GAME_TEXT_ENABLED, hook_translation, string_width,
++};
++use wie_core_arm::{ArmCore, EmulatedFunction, ResultWriter, SvcId};
++use wie_util::{ByteRead, ByteWrite, Result, read_generic};
++
++use super::wipi_c::{context::LgtWIPICContext, graphics::draw_replacement_at};
++
++const CATEGORY: u32 = 0x2e;
++const DRAW_TEXT: u32 = 0x3578;
++const TEXT_START: u32 = 0x1000;
++const TEXT_END: u32 = 0x1000 + 0xd7fa3;
++/// 屏幕状态：+8 宽、+0xc 高、+0x54/+0x58 两个后备缓冲指针；上下文 +0x2c 为 1 时用后者
++const SCREEN: u32 = 0x1555b80;
++/// `mov ip, sp; push {..}; sub fp, ip, #4; sub sp, sp, #0x14`
++const PROLOGUE: [u32; 4] = [0xe1a0c00d, 0xe92ddff0, 0xe24cb004, 0xe24dd014];
++const SIZE: f32 = 11.0;
++
++static LOGGED: AtomicU32 = AtomicU32::new(0);
++
++pub fn install(core: &mut ArmCore, system: &System, jvm: &Jvm) -> Result<()> {
++    for (i, expected) in PROLOGUE.iter().enumerate() {
++        let mut word = [0; 4];
++        if core.read_bytes(DRAW_TEXT + i as u32 * 4, &mut word).is_err() || u32::from_le_bytes(word) != *expected {
++            return Ok(());
++        }
++    }
++    // "문제 발생"
++    let mut marker = [0; 4];
++    if core.read_bytes(0xb20ac, &mut marker).is_err() || marker != [0xb9, 0xae, 0xc1, 0xa6] {
++        return Ok(());
++    }
++
++    core.register_svc_handler(CATEGORY, handle, &(system.clone(), jvm.clone()))?;
++    let stub = core.make_svc_stub(CATEGORY, 0u32)?;
++    let mut patched = 0;
++    let mut address = TEXT_START;
++    while address + 4 <= TEXT_END {
++        let value: u32 = read_generic(core, address)?;
++        if value == DRAW_TEXT {
++            core.write_bytes(address, &stub.to_le_bytes())?;
++            patched += 1;
++        }
++        address += 4;
++    }
++    tracing::info!("GAMETEXT anima hook installed, {patched} call literals");
++    Ok(())
++}
++
++struct Jump(u32);
++
++impl ResultWriter<Jump> for Jump {
++    fn write(self, core: &mut ArmCore, _: u32) -> Result<()> {
++        core.set_next_pc(self.0)
++    }
++}
++
++async fn handle(core: &mut ArmCore, context: &mut (System, Jvm), _: SvcId) -> Result<Jump> {
++    EmulatedFunction::call(&draw_text, core, context).await
++}
++
++async fn draw_text(core: &mut ArmCore, (system, jvm): &mut (System, Jvm), ctx: u32, text: u32) -> Result<Jump> {
++    let (_, lr) = core.read_pc_lr()?;
++    let original_function = Jump(DRAW_TEXT);
++    if text == 0 || !GAME_TEXT_ENABLED.load(Ordering::Relaxed) {
++        return Ok(original_function);
++    }
++
++    let mut bytes = Vec::new();
++    for i in 0..512 {
++        let mut byte = [0; 1];
++        core.read_bytes(text + i, &mut byte)?;
++        if byte[0] == 0 {
++            break;
++        }
++        bytes.push(byte[0]);
++    }
++    if bytes.is_empty() {
++        return Ok(original_function);
++    }
++    let original: String = EUC_KR.decode(&bytes).0.into_owned();
++    let found = hook_translation(&original);
++    if LOGGED.fetch_add(1, Ordering::Relaxed) < 200 {
++        tracing::info!("GAMETEXT anima hit={} text={original}", found.is_some());
++    }
++    let Some((translated, Some(font))) = found else {
++        return Ok(original_function);
++    };
++
++    let x = core.read_param(2)? as i32;
++    let y = core.read_param(3)? as i32;
++    let flags = core.read_param(4)?;
++    let rgb = core.read_param(5)?;
++
++    let width: i32 = read_generic(core, SCREEN + 8)?;
++    let height: i32 = read_generic(core, SCREEN + 0xc)?;
++    let mut second = [0; 1];
++    core.read_bytes(ctx + 0x2c, &mut second)?;
++    let buffer: u32 = read_generic(core, SCREEN + if second[0] == 1 { 0x58 } else { 0x54 })?;
++    if !(1..=1024).contains(&width) || !(1..=1024).contains(&height) || buffer == 0 {
++        tracing::warn!("GAMETEXT anima unexpected screen {width}x{height} {buffer:#x}");
++        return Ok(original_function);
++    }
++
++    let mut size = SIZE;
++    let mut text_width = string_width(&font, &translated, size);
++    // 原文大约占的宽度（韩文 11、半角 6 像素）：译文超出时缩小字号，避免压到对话框边线；短句至少给 120 像素
++    let original_width: u32 = original.chars().map(|c| if c.is_ascii() { 6 } else { 11 }).sum();
++    let limit = (original_width.max(120) as f32).min(width as f32);
++    if text_width > limit {
++        size = (size * limit / text_width).max(8.0);
++        text_width = string_width(&font, &translated, size);
++    }
++    let text_width = text_width as i32;
++    let mut left = x;
++    if flags & 1 != 0 {
++        left -= text_width / 2;
++    } else if flags & 8 != 0 {
++        left -= text_width;
++    }
++    left = left.min(width - text_width).max(0);
++    let mut top = y;
++    if flags & 2 != 0 {
++        top -= size as i32 / 2;
++    } else if flags & 0x20 != 0 {
++        top -= size as i32;
++    }
++
++    let color = Color {
++        a: 0xff,
++        r: (rgb >> 16) as u8,
++        g: (rgb >> 8) as u8,
++        b: rgb as u8,
++    };
++    let mut wipic = LgtWIPICContext::new(core.clone(), system.clone(), jvm.clone());
++    draw_replacement_at(&mut wipic, WIPICIndirectPtr(buffer), font, translated, left, top, color, size).await?;
++
++    Ok(Jump(lr))
++}
+diff --git a/wie-lgt/src/runtime/game_text.rs b/wie-lgt/src/runtime/game_text.rs
+index 8587b0e..e9b7d5b 100644
+--- a/wie-lgt/src/runtime/game_text.rs
++++ b/wie-lgt/src/runtime/game_text.rs
+@@ -134,7 +134,7 @@ async fn draw_line(core: &mut ArmCore, (system, jvm): &mut (System, Jvm), text:
+ 
+     let units = read_utf16(core, text)?;
+     let original = String::from_utf16_lossy(&units);
+-    let found = if units.is_empty() {
++    let found = if units.is_empty() || !wie_backend::canvas::GAME_TEXT_ENABLED.load(Ordering::Relaxed) {
+         None
+     } else {
+         wie_backend::canvas::hook_translation(&original)
+diff --git a/wie-lgt/src/runtime/init.rs b/wie-lgt/src/runtime/init.rs
+index 58797c8..6a89e10 100644
+--- a/wie-lgt/src/runtime/init.rs
++++ b/wie-lgt/src/runtime/init.rs
+@@ -78,6 +78,7 @@ pub async fn load_native(core: &mut ArmCore, system: &System, jvm: &Jvm, jar_pat
+     tracing::debug!("ptr_init_param_2: {ptr_init_param_2:#x}");
+ 
+     super::game_text::install(core, system, jvm)?;
++    super::anima_text::install(core, system, jvm)?;
+ 
+     tracing::debug!("Calling entrypoint {entrypoint:#x}");
+     let _: () = core
+diff --git a/wie-lgt/src/runtime/wipi_c/graphics.rs b/wie-lgt/src/runtime/wipi_c/graphics.rs
+index 6833776..ed8a343 100644
+--- a/wie-lgt/src/runtime/wipi_c/graphics.rs
++++ b/wie-lgt/src/runtime/wipi_c/graphics.rs
+@@ -1470,3 +1470,33 @@ pub async fn draw_replacement_row(
+         })
+         .await
+ }
++
++/// Draws an already translated, already aligned line with an explicit colour (titles that keep their own pen state).
++#[allow(clippy::too_many_arguments)]
++pub async fn draw_replacement_at(
++    context: &mut dyn WIPICContext,
++    dst: WIPICIndirectPtr,
++    font: wie_backend::canvas::Font,
++    text: alloc::string::String,
++    x: i32,
++    y: i32,
++    color: wie_backend::canvas::Color,
++    size: f32,
++) -> Result<()> {
++    let resolved = resolve_framebuffer(context, dst)?;
++    resolved
++        .framebuffer
++        .draw(context, PixelOperation::Alpha(255), move |canvas| {
++            use core::sync::atomic::Ordering;
++            let clip = Clip {
++                x: 0,
++                y: 0,
++                width: 1024,
++                height: 1024,
++            };
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(true, Ordering::Relaxed);
++            canvas.draw_text_sized(&font, &text, x, y, TextAlignment::Left, color, clip, size);
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(false, Ordering::Relaxed);
++        })
++        .await
++}

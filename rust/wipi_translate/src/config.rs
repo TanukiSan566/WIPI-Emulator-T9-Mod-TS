@@ -43,6 +43,8 @@ pub struct Config {
     pub ai_prompt: String,
     /// 게임 원문을 `source.txt`에 기록할지
     pub record_source: bool,
+    /// 程序替换翻译：对自带字库画字的游戏（专用适配）是否启用替换
+    pub game_text: bool,
 }
 
 impl Default for Config {
@@ -67,6 +69,7 @@ impl Default for Config {
             deepseek_key: String::new(),
             deepseek_model: String::new(),
             record_source: true,
+            game_text: true,
             ai_base: String::new(),
             ai_key: String::new(),
             ai_model: String::new(),
