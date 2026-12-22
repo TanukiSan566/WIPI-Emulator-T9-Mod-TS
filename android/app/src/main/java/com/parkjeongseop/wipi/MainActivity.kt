@@ -18,6 +18,9 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -109,6 +112,11 @@ const val SCREEN_HEIGHT = 320
 const val SOUNDFONT_NAME = "GeneralUser-GS.sf2"
 
 private enum class Screen { Library, Emulator }
+
+/** 报错界面的实体键处理（由 ErrorOverlay 注册） */
+private object ErrorKeys {
+    var listener: ((KeyEvent) -> Boolean)? = null
+}
 
 /** 实体按键触发的暂停开关（由 EmulatorScreen 注册） */
 object EmulatorHooks {
@@ -573,6 +581,8 @@ class MainActivity : ComponentActivity() {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) capture(event.keyCode)
             return true
         }
+        // 报错界面挡着时，按键全部归它，不能漏到下面的游戏列表
+        if (ErrorKeys.listener?.invoke(event) == true) return true
         // 长按确认键开出菜单的那次按压：剩下的重复按下/松手不能再传给界面（否则会点到顶栏按钮）
         if (!emulatorActive && LibraryKeys.isCenter(event.keyCode) && event.downTime == LibraryKeys.swallowDownTime) return true
         if (!emulatorActive && LibraryKeys.listener?.invoke(event) == true) return true
@@ -864,6 +874,60 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ── 运行报错界面 ──
+
+    @Composable
+    private fun ErrorOverlay(message: String, keysEnabled: Boolean, onDismiss: () -> Unit) {
+        val dismiss by rememberUpdatedState(onDismiss)
+        // 设置页等盖在上面时（keysEnabled=false）不接管按键
+        DisposableEffect(keysEnabled) {
+            // 只认报错出现之后才按下的键，松手时才关闭：游戏里按住没放的键不会一闪就把报错关掉
+            var armed = -1L
+            if (keysEnabled) ErrorKeys.listener = listener@{ e ->
+                val code = e.keyCode
+                if (!ButtonMap.assignable(code)) return@listener false // 音量键等照常交给系统
+                val mapped = settings.buttonMap[code]
+                val closes = code == KeyEvent.KEYCODE_BACK || LibraryKeys.isCenter(code) || mapped == "OK" || mapped == "CLR"
+                if (closes) {
+                    if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) armed = e.downTime
+                    else if (e.action == KeyEvent.ACTION_UP && e.downTime == armed && !e.isCanceled) dismiss()
+                }
+                true
+            }
+            onDispose { ErrorKeys.listener = null }
+        }
+        BackHandler(enabled = keysEnabled) { dismiss() } // 手势返回
+        Box(
+            modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.6f))
+                .pointerInput(Unit) { detectTapGestures { } } // 挡住触摸
+                .systemBarsPadding().padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.errorContainer, RoundedCornerShape(12.dp))
+                    .padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    message,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                )
+                Text(
+                    tr("按返回键或确定键返回游戏菜单", "Press Back or OK to return to the game list"),
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(vertical = 12.dp),
+                )
+                Button(onClick = { dismiss() }) { Text(tr("返回游戏菜单", "Back to game list")) }
+            }
+        }
+    }
+
     // ── 게임 라이브러리 화면 (iOS LibraryView가 명세) ──
 
     @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
@@ -1128,7 +1192,7 @@ class MainActivity : ComponentActivity() {
                     GameGrid(
                         games = games,
                         names = names,
-                        keysEnabled = keysEnabled && menuTarget == null && deleteTarget == null && importError == null && busy == null,
+                        keysEnabled = keysEnabled && error == null && menuTarget == null && deleteTarget == null && importError == null && busy == null,
                         onPlay = onPlay,
                         onMenu = { menuScreen = declaredScreen(it); menuTarget = it },
                         onImportFolder = { folderPicker.launch(null) },
@@ -1203,24 +1267,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-
-                // 실행 에러: 하단 배너, 탭하면 닫힘
-                error?.let {
-                    Text(
-                        it,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        fontSize = 13.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.errorContainer)
-                            .pointerInput(Unit) { detectTapGestures { onDismissError() } }
-                            .padding(12.dp),
-                    )
-                }
             }
         }
+
+        // 运行报错：全屏盖住列表，只能按返回键 / 确定键（或点按钮）回到游戏菜单
+        error?.let { ErrorOverlay(it, keysEnabled, onDismissError) }
 
         // 임포트 실패 알럿 (iOS alert 대응)
         importError?.let {
