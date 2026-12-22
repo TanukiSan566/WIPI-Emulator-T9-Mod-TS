@@ -235,6 +235,7 @@ object SharedFiles {
             migrateTxtNames(entry, all, names)
             val session = ShareSession(entry, fileKey(entry, all, names), settings.translation.target, System.currentTimeMillis())
             session.importUserTranslation()
+            session.importGameProfile(context)
             session
         } catch (e: Exception) {
             AppLog.e("txt: begin failed", e)
@@ -242,6 +243,11 @@ object SharedFiles {
         }
     }
 }
+
+private const val PROFILE_DIR = "Game_translate_profile"
+
+/** 专属文件夹名 → 用来认出游戏的关键字 */
+private val GAME_PROFILES = mapOf("阿尼玛" to listOf("阿尼玛", "아니마", "0003266D"))
 
 private val NUMBERED_LINE = Regex("^[\\uFEFF \\t]*[0０][ ]*[.．。][ ]*[0-9０-９ ]+[=＝]")
 
@@ -308,6 +314,38 @@ class ShareSession internal constructor(
         privateTranslated.writeText(lines.joinToString("\n") + "\n")
         val result = WipiNative.nativeTranslateImport(entry.dataDir.absolutePath, target)
         AppLog.i("txt: import ${sharedTranslated.name} -> $result")
+    }
+
+    /**
+     * 游戏专属译文：共享文件夹/Game_translate_profile/<游戏>/<游戏>_译文.txt。
+     * 第一次启动时从安装包复制（已有的文件不覆盖，保留用户改动），之后每次启动导入。
+     */
+    fun importGameProfile(context: Context) {
+        if (target != "zh-CN") return
+        val id = listOf(entry.name, entry.filename, key).joinToString(" ")
+        val profile = GAME_PROFILES.entries.firstOrNull { (_, marks) -> marks.any { id.contains(it, ignoreCase = true) } }?.key ?: return
+        try {
+            val dir = File(SharedFiles.root(), "$PROFILE_DIR/$profile").apply { mkdirs() }
+            for (name in context.assets.list("$PROFILE_DIR/$profile").orEmpty()) {
+                val out = File(dir, name)
+                if (!out.exists()) context.assets.open("$PROFILE_DIR/$profile/$name").use { input -> out.outputStream().use { input.copyTo(it) } }
+            }
+            val translated = File(dir, "${profile}_译文.txt")
+            if (!translated.exists()) return
+            translateDir.mkdirs()
+            val data = entry.dataDir.absolutePath
+            var r = WipiNative.nativeImportNumbered(data, target, translated.absolutePath)
+            if (r.startsWith("error:")) {
+                // 导入器要求先有这个游戏的编号清单
+                val tmp = File(translateDir, "export.tmp.txt")
+                WipiNative.nativeExportNumbered(data, entry.gameFile.absolutePath, tmp.absolutePath)
+                tmp.delete()
+                r = WipiNative.nativeImportNumbered(data, target, translated.absolutePath)
+            }
+            AppLog.i("txt: profile import $profile -> $r")
+        } catch (e: Exception) {
+            AppLog.e("txt: profile import failed", e)
+        }
     }
 
     /** 文件里大部分非空行是不是 `0.0001=译文` 这种编号格式 */

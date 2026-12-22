@@ -181,7 +181,12 @@ fn same_prefix(p: char, t: &str) -> Option<usize> {
 /// 补充词条：`@原文=译文`。游戏有时把一句话拆成几段分别画（单字名牌、页尾的“예”“아니오”、拼出来的任务提示），
 /// 这些片段不在导出的编号里，用这种整行写出原文的形式补进译文库。原文里的换行写 `\n`。
 fn parse_glossary(line: &str) -> Option<(String, &str)> {
-    let rest = line.trim_start_matches(['\u{feff}', ' ', '\t']).strip_prefix(['@', '＠'])?;
+    let mut rest = line.trim_start_matches(['\u{feff}', ' ', '\t']);
+    // 游戏专属译文文件（Game_translate_profile）在行首带序号：`S0001@原文=译文`
+    if let Some(r) = rest.strip_prefix('S') {
+        rest = r.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    let rest = rest.strip_prefix(['@', '＠'])?;
     // 原文里本身带 `=` 时写成 `\=`（如 `(100원 \= 1 KOIN)`）；分隔符是第一个没有被转义的 `=`
     let mut prev_backslash = false;
     let sep = rest.char_indices().find(|&(_, c)| {

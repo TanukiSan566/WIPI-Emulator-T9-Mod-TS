@@ -76,7 +76,7 @@ jobs:
             [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager)"
             echo "sdkmanager=$SDKM"
             yes | "$SDKM" --licenses > /dev/null || true
-            "$SDKM" "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0" | grep -v -E '^\[[= ]*\]' || true
+            "$SDKM" "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0" | grep -v -E '^\[[= ]*\]' || true
             ls "$ANDROID_HOME/ndk"
             echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
             echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"

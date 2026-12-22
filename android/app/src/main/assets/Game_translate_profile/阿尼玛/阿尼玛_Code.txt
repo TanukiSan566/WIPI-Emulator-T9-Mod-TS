@@ -1,0 +1,6 @@
+# 阿尼玛（아니마）专属适配说明（仅说明，改这里不会改变程序行为）
+游戏包: 0003266D.jar  平台: LGT  wie: v0.3.5 + patches035
+专属代码: patches035/11-anima-text.patch -> wie-lgt/src/runtime/anima_text.rs
+普通画字函数: 0x3578 draw_text(ctx, cp949, x, y)
+剧情对话函数: 0x19394、0x197ac（整句替换，避免逐字绘制导致匹配不上）
+剧情脚本: script/*/*.zet = 4 字节解压长度 + LZMA(lc=0 lp=0 pb=0, 字典 64K)

@@ -1,17 +1,3 @@
-diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
-index 1a3c66d..24e338b 100644
---- a/wie-backend/src/canvas.rs
-+++ b/wie-backend/src/canvas.rs
-@@ -94,6 +94,9 @@ pub fn text_hook_active() -> bool {
- /// Set while drawing text that is already translated, so that the hook does not see it again.
- pub static TEXT_HOOK_BYPASS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
- 
-+/// Host switch for the per-title hooks (game_text / anima_text) that replace text drawn by the game's own glyph code.
-+pub static GAME_TEXT_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
-+
- /// Looks a whole game string up in the installed hook (for titles that draw text with their own glyph code).
- pub fn hook_translation(text: &str) -> Option<(String, Option<Font>)> {
-     let hook = TEXT_HOOK.lock().clone()?;
 diff --git a/wie-lgt/src/runtime.rs b/wie-lgt/src/runtime.rs
 index f87d79e..56a07a6 100644
 --- a/wie-lgt/src/runtime.rs
@@ -24,10 +10,10 @@ index f87d79e..56a07a6 100644
  mod java;
 diff --git a/wie-lgt/src/runtime/anima_text.rs b/wie-lgt/src/runtime/anima_text.rs
 new file mode 100644
-index 0000000..44a883a
+index 0000000..7ae3ded
 --- /dev/null
 +++ b/wie-lgt/src/runtime/anima_text.rs
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,313 @@
 +//! 아니마（阿尼玛）用自带点阵字库画字，不经过 MC_grpDrawString。
 +//! 它所有画字都经由字面量池里的函数地址调用 `draw_text(ctx, cp949, x, y, [flags, color])`（ARM，0x3578）。
 +//! 这里把字面量池里的地址换成 SVC 桩：有译文时由模拟器画到游戏自己的后备缓冲，没有时原样跳回原函数。
@@ -59,6 +45,14 @@ index 0000000..44a883a
 +const PROLOGUE: [u32; 4] = [0xe1a0c00d, 0xe92ddff0, 0xe24cb004, 0xe24dd014];
 +const SIZE: f32 = 11.0;
 +
++/// 剧情对话的两个逐字绘制函数 `f(state, cp949, x, y, [width, line_height])`：它们内部一个字一个字地调 `draw_text`，
++/// 整句译文永远对不上，所以要在这一层整段替换。（函数地址, 调用它的字面量地址, state 里“打字完成”标志的偏移, SVC 分类）
++const DIALOGS: [(u32, &[u32], u32, u32); 2] = [(0x19394, &[0x147bc, 0x4bcf0], 0x26, 0x30), (0x197ac, &[0x4bd18], 0x27, 0x31)];
++/// 上面两个函数里面指向 `draw_text` 的字面量：不能改。没有译文时它们要原样画韩文，改了会变成逐字请求翻译
++const DIALOG_INNER: [u32; 2] = [0x19784, 0x19b94];
++/// 传给 `draw_text` 的绘图上下文
++const DIALOG_CTX: u32 = 0x150149c;
++
 +static LOGGED: AtomicU32 = AtomicU32::new(0);
 +
 +pub fn install(core: &mut ArmCore, system: &System, jvm: &Jvm) -> Result<()> {
@@ -80,13 +74,25 @@ index 0000000..44a883a
 +    let mut address = TEXT_START;
 +    while address + 4 <= TEXT_END {
 +        let value: u32 = read_generic(core, address)?;
-+        if value == DRAW_TEXT {
++        if value == DRAW_TEXT && !DIALOG_INNER.contains(&address) {
 +            core.write_bytes(address, &stub.to_le_bytes())?;
 +            patched += 1;
 +        }
 +        address += 4;
 +    }
-+    tracing::info!("GAMETEXT anima hook installed, {patched} call literals");
++    let mut dialogs = 0;
++    for (function, literals, done_flag, category) in DIALOGS {
++        core.register_svc_handler(category, handle_dialog, &(system.clone(), jvm.clone(), function, done_flag))?;
++        let stub = core.make_svc_stub(category, 0u32)?;
++        for &literal in literals {
++            let value: u32 = read_generic(core, literal)?;
++            if value == function {
++                core.write_bytes(literal, &stub.to_le_bytes())?;
++                dialogs += 1;
++            }
++        }
++    }
++    tracing::info!("GAMETEXT anima hook installed, {patched} call literals, {dialogs} dialog calls");
 +    Ok(())
 +}
 +
@@ -180,19 +186,147 @@ index 0000000..44a883a
 +
 +    Ok(Jump(lr))
 +}
-diff --git a/wie-lgt/src/runtime/game_text.rs b/wie-lgt/src/runtime/game_text.rs
-index 8587b0e..e9b7d5b 100644
---- a/wie-lgt/src/runtime/game_text.rs
-+++ b/wie-lgt/src/runtime/game_text.rs
-@@ -134,7 +134,7 @@ async fn draw_line(core: &mut ArmCore, (system, jvm): &mut (System, Jvm), text:
- 
-     let units = read_utf16(core, text)?;
-     let original = String::from_utf16_lossy(&units);
--    let found = if units.is_empty() {
-+    let found = if units.is_empty() || !wie_backend::canvas::GAME_TEXT_ENABLED.load(Ordering::Relaxed) {
-         None
-     } else {
-         wie_backend::canvas::hook_translation(&original)
++
++type DialogContext = (System, Jvm, u32, u32);
++
++async fn handle_dialog(core: &mut ArmCore, context: &mut DialogContext, _: SvcId) -> Result<Jump> {
++    EmulatedFunction::call(&draw_dialog, core, context).await
++}
++
++/// `$n` 是换行、`$cN` 是换色。查译文和记录原文都用去掉控制码的整句，机器翻译不会把控制码弄坏。
++/// 返回（纯文本, 第一个换色码）
++fn strip_codes(text: &str) -> (String, Option<u32>) {
++    let mut out = String::new();
++    let mut color = None;
++    let mut chars = text.chars();
++    while let Some(c) = chars.next() {
++        if c != '$' {
++            out.push(c);
++            continue;
++        }
++        match chars.next() {
++            Some('n') => {
++                if !out.ends_with(' ') {
++                    out.push(' ');
++                }
++            }
++            Some('c') => {
++                let code = chars.next().and_then(|d| d.to_digit(10));
++                color = color.or(code);
++            }
++            _ => {}
++        }
++    }
++    (String::from(out.trim()), color)
++}
++
++/// 游戏自己的颜色表（`$c0`..`$c8`）
++const DIALOG_COLORS: [u32; 9] = [0, 0xffffff, 0xe52101, 0x43d340, 0x95ff, 0x9d8f80, 0xd846f7, 0xf4c300, 0x1fd1d8];
++
++/// 按对话框宽度折行。行尾放不下的标点留在本行，避免一行只剩一个句号
++fn wrap(font: &wie_backend::canvas::Font, text: &str, width: f32, size: f32) -> Vec<String> {
++    let mut lines = Vec::new();
++    let mut line = String::new();
++    for c in text.chars() {
++        if c == '\n' {
++            lines.push(core::mem::take(&mut line));
++            continue;
++        }
++        line.push(c);
++        if string_width(font, &line, size) > width && line.chars().count() > 1 && !"，。！？、：；）”’…,.!?)".contains(c) {
++            line.pop();
++            lines.push(core::mem::take(&mut line));
++            if c != ' ' {
++                line.push(c);
++            }
++        }
++    }
++    if !line.is_empty() {
++        lines.push(line);
++    }
++    lines
++}
++
++async fn draw_dialog(core: &mut ArmCore, (system, jvm, function, done_flag): &mut DialogContext, state: u32, text: u32) -> Result<Jump> {
++    let (_, lr) = core.read_pc_lr()?;
++    let original_function = Jump(*function);
++    if text == 0 || !GAME_TEXT_ENABLED.load(Ordering::Relaxed) {
++        return Ok(original_function);
++    }
++
++    let mut bytes = Vec::new();
++    for i in 0..1024 {
++        let mut byte = [0; 1];
++        core.read_bytes(text + i, &mut byte)?;
++        if byte[0] == 0 {
++            break;
++        }
++        bytes.push(byte[0]);
++    }
++    let (original, code) = strip_codes(&EUC_KR.decode(&bytes).0);
++    if original.is_empty() {
++        return Ok(original_function);
++    }
++    let found = hook_translation(&original);
++    if LOGGED.fetch_add(1, Ordering::Relaxed) < 200 {
++        tracing::info!("GAMETEXT anima dialog hit={} text={original}", found.is_some());
++    }
++    let Some((translated, Some(font))) = found else {
++        return Ok(original_function);
++    };
++
++    let x = core.read_param(2)? as u16 as i16 as i32;
++    let y = core.read_param(3)? as u16 as i16 as i32;
++    let width = core.read_param(4)? as u16 as i16 as i32;
++    let line_height = (core.read_param(5)? as u16 as i16 as i32).clamp(10, 40);
++
++    let screen_width: i32 = read_generic(core, SCREEN + 8)?;
++    let screen_height: i32 = read_generic(core, SCREEN + 0xc)?;
++    let mut second = [0; 1];
++    core.read_bytes(DIALOG_CTX + 0x2c, &mut second)?;
++    let buffer: u32 = read_generic(core, SCREEN + if second[0] == 1 { 0x58 } else { 0x54 })?;
++    if !(1..=1024).contains(&screen_width) || !(1..=1024).contains(&screen_height) || buffer == 0 || width < 24 {
++        tracing::warn!("GAMETEXT anima dialog unexpected screen {screen_width}x{screen_height} {buffer:#x} width {width}");
++        return Ok(original_function);
++    }
++
++    let rgb = match code.and_then(|c| DIALOG_COLORS.get(c as usize)) {
++        Some(&c) => c,
++        None => read_generic(core, state + 0x10)?,
++    };
++    let color = Color {
++        a: 0xff,
++        r: (rgb >> 16) as u8,
++        g: (rgb >> 8) as u8,
++        b: rgb as u8,
++    };
++
++    // 游戏原来这一页占几行，就尽量压在几行里（最少 3 行），放不下再缩字号
++    let rows = (original.chars().map(|c| if c.is_ascii() { 6 } else { 12 }).sum::<i32>() / width + 1).max(3) as usize;
++    let mut size = SIZE;
++    let mut lines = wrap(&font, &translated, width as f32, size);
++    while lines.len() > rows && size > 8.0 {
++        size -= 1.0;
++        lines = wrap(&font, &translated, width as f32, size);
++    }
++
++    let mut wipic = LgtWIPICContext::new(core.clone(), system.clone(), jvm.clone());
++    let count = lines.len();
++    let last_width = lines.last().map_or(0, |l| string_width(&font, l, size) as i32);
++    for (i, line) in lines.into_iter().enumerate() {
++        let top = y + i as i32 * line_height;
++        draw_replacement_at(&mut wipic, WIPICIndirectPtr(buffer), font.clone(), line, x, top, color, size).await?;
++    }
++
++    // 和原函数画完整句时一样：置“打字完成”标志、记下光标停在哪（翻页键和提示箭头要用）
++    core.write_bytes(state + *done_flag, &[1])?;
++    let row = count.saturating_sub(1).min(2) as u16;
++    let column = (last_width.min(width) / 6) as u16;
++    core.write_bytes(state + 0x24, &row.to_le_bytes())?;
++    core.write_bytes(state + 0x22, &column.to_le_bytes())?;
++
++    Ok(Jump(lr))
++}
 diff --git a/wie-lgt/src/runtime/init.rs b/wie-lgt/src/runtime/init.rs
 index 58797c8..6a89e10 100644
 --- a/wie-lgt/src/runtime/init.rs
@@ -205,41 +339,3 @@ index 58797c8..6a89e10 100644
  
      tracing::debug!("Calling entrypoint {entrypoint:#x}");
      let _: () = core
-diff --git a/wie-lgt/src/runtime/wipi_c/graphics.rs b/wie-lgt/src/runtime/wipi_c/graphics.rs
-index 6833776..ed8a343 100644
---- a/wie-lgt/src/runtime/wipi_c/graphics.rs
-+++ b/wie-lgt/src/runtime/wipi_c/graphics.rs
-@@ -1470,3 +1470,33 @@ pub async fn draw_replacement_row(
-         })
-         .await
- }
-+
-+/// Draws an already translated, already aligned line with an explicit colour (titles that keep their own pen state).
-+#[allow(clippy::too_many_arguments)]
-+pub async fn draw_replacement_at(
-+    context: &mut dyn WIPICContext,
-+    dst: WIPICIndirectPtr,
-+    font: wie_backend::canvas::Font,
-+    text: alloc::string::String,
-+    x: i32,
-+    y: i32,
-+    color: wie_backend::canvas::Color,
-+    size: f32,
-+) -> Result<()> {
-+    let resolved = resolve_framebuffer(context, dst)?;
-+    resolved
-+        .framebuffer
-+        .draw(context, PixelOperation::Alpha(255), move |canvas| {
-+            use core::sync::atomic::Ordering;
-+            let clip = Clip {
-+                x: 0,
-+                y: 0,
-+                width: 1024,
-+                height: 1024,
-+            };
-+            wie_backend::canvas::TEXT_HOOK_BYPASS.store(true, Ordering::Relaxed);
-+            canvas.draw_text_sized(&font, &text, x, y, TextAlignment::Left, color, clip, size);
-+            wie_backend::canvas::TEXT_HOOK_BYPASS.store(false, Ordering::Relaxed);
-+        })
-+        .await
-+}
