@@ -21,7 +21,7 @@ use wie_backend::{GuestMemory, HeapSlot, JavaHeap};
 use crate::{
     cache::cache_dir,
     record::{escape, unescape},
-    scan::{self, Mode, is_hangul, looks_like_text},
+    scan::{self, is_hangul, looks_like_text},
 };
 
 pub const SCAN_FILE: &str = "scan.txt";
@@ -133,7 +133,7 @@ pub fn scan_guest(memory: &mut dyn GuestMemory) -> usize {
             if st.range_hash.insert((range.start, range.end), h) == Some(h) {
                 continue;
             }
-            scan::scan_euckr(&st.buf, Mode::Memory, true, &mut found);
+            scan::scan_memory(&st.buf, &mut found);
         }
         found
     })
