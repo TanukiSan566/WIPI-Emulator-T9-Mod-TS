@@ -399,11 +399,17 @@ private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, onBack: () -> U
         tick++
     }
 
+    // 在这一页导出时，专属配置文件夹里也生成一份（编号格式）
+    fun mirrorToProfile() {
+        GameProfiles.dirFor(ctx, Settings(ctx), game)?.let { GameProfiles.exportInto(it, game, p.target) }
+    }
+
     val saveSource = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri: Uri? ->
         uri ?: return@rememberLauncherForActivityResult
         val f = File(tdir, "source.txt")
         message = if (f.exists()) {
             ctx.contentResolver.openOutputStream(uri)?.use { it.write(f.readBytes()) }
+            mirrorToProfile()
             tr("已导出原文文件", "Source exported")
         } else tr("还没有原文，先玩一会儿这个游戏。", "No source yet - play the game first.")
     }
@@ -412,6 +418,7 @@ private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, onBack: () -> U
         val r = WipiNative.nativeTranslateExport(dir, p.target)
         if (r.startsWith("ok:")) {
             ctx.contentResolver.openOutputStream(uri)?.use { it.write(File(tdir, "translated.${p.target}.txt").readBytes()) }
+            mirrorToProfile()
         }
         report(r) { tr("已导出译文文件（$it 行已翻译）", "Exported ($it translated)") }
     }

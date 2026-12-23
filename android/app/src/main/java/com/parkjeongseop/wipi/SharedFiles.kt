@@ -252,6 +252,9 @@ class ShareSession internal constructor(
     private val target: String,
     private val startedAt: Long,
 ) {
+    /** 本局游戏的专属配置文件夹（没有专属配置时为 null）：游戏结束时原文和译文也放一份进去 */
+    var profileDir: File? = null
+
     private val translateDir = File(entry.dataDir, "translate")
     private val privateSource = File(translateDir, "source.txt")
     private val privateTranslated = File(translateDir, "translated.$target.txt")
@@ -328,6 +331,13 @@ class ShareSession internal constructor(
 
     /** 游戏结束后：同步原文，并把当前译文（含用户译文和机器翻译，行号与原文一致）导出到 txt/ */
     fun exportAll() {
+        exportShared()
+        // 专属配置文件夹里放编号格式（和「导出原文」一致）。不放在 exportShared 里：
+        // 自带字库的游戏可能没有 source.txt，但游戏包和内存里扫到的原文仍然要导出
+        profileDir?.let { GameProfiles.exportInto(it, entry, target) }
+    }
+
+    private fun exportShared() {
         try {
             if (!privateSource.exists()) return
             copyIfChanged(privateSource, sharedSource)
@@ -356,30 +366,91 @@ class ShareSession internal constructor(
 object GameProfiles {
     private const val DIR = "Game_translate_profile"
 
-    /** 每次启动游戏前调用（在 [SharedFiles.begin] 之后、启动模拟器之前） */
-    fun apply(context: Context, settings: Settings, entry: GameEntry) {
+    /** 共享文件夹里和这个游戏匹配的专属配置文件夹；没有专属配置或没有存储权限时返回 null */
+    fun dirFor(context: Context, settings: Settings, entry: GameEntry): File? {
+        if (!SharedFiles.hasAccess(context)) return null
+        return try {
+            val root = File(SharedFiles.root(), DIR)
+            copyBundled(context, root)
+            find(root, settings, entry)?.first
+        } catch (e: Exception) {
+            AppLog.e("profile: lookup failed", e)
+            null
+        }
+    }
+
+    /** 按 _Code.txt 的 match 找游戏的专属配置：返回（文件夹，规则内容） */
+    private fun find(root: File, settings: Settings, entry: GameEntry): Pair<File, String>? {
+        val ids = listOf(entry.name, entry.filename, GameListExport.displayNames(settings)[entry.name].orEmpty()).joinToString("\n")
+        for (dir in root.listFiles().orEmpty().filter { it.isDirectory }.sortedBy { it.name }) {
+            val codeFile = File(dir, "${dir.name}_Code.txt")
+            if (!codeFile.isFile) continue
+            val code = codeFile.readText().removePrefix("\uFEFF")
+            val marks = code.lineSequence().map { it.substringBefore('#') }
+                .firstOrNull { it.substringBefore('=').trim() == "match" }
+                ?.substringAfter('=')?.split(',', '，')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+            if (marks.any { ids.contains(it, ignoreCase = true) }) return dir to code
+        }
+        return null
+    }
+
+    /**
+     * 把一个导出成功的文件复制到专属配置文件夹，命名为 <游戏>_<kind>.txt。
+     * kind 只用「导出原文 / 导出译文 / debug」，不会碰作为导入输入的 <游戏>_译文.txt。
+     */
+    fun copyExport(dir: File, kind: String, from: File) {
+        try {
+            val out = File(dir, "${dir.name}_$kind.txt")
+            from.copyTo(out, overwrite = true)
+            AppLog.i("profile: copied ${out.name}")
+        } catch (e: Exception) {
+            AppLog.w("profile: copy $kind failed: $e")
+        }
+    }
+
+    /** 直接在专属配置文件夹里生成编号原文和同编号的译文 */
+    fun exportInto(dir: File, entry: GameEntry, target: String) {
+        try {
+            val data = entry.dataDir.absolutePath
+            val source = File(dir, "${dir.name}_导出原文.txt")
+            val s = WipiNative.nativeExportNumbered(data, entry.gameFile.absolutePath, source.absolutePath)
+            if (!s.startsWith("ok:")) {
+                AppLog.i("profile: export ${source.name} -> $s")
+                return
+            }
+            val translated = File(dir, "${dir.name}_导出译文.txt")
+            val n = WipiNative.nativeExportTranslations(data, target, translated.absolutePath)
+            AppLog.i("profile: export ${source.name} -> $s, ${translated.name} -> $n")
+        } catch (e: Exception) {
+            AppLog.e("profile: export failed", e)
+        }
+    }
+
+    /**
+     * 每次启动游戏前调用（在 [SharedFiles.begin] 之后、启动模拟器之前）。
+     * 返回用到的共享专属配置文件夹（没有匹配或没有存储权限时为 null）。
+     */
+    fun apply(context: Context, settings: Settings, entry: GameEntry): File? {
         WipiNative.nativeSetGameProfile("") // 清掉上一个游戏的规则
         try {
             val shared = if (SharedFiles.hasAccess(context)) File(SharedFiles.root(), DIR).also { copyBundled(context, it) } else null
             // 没有存储权限时直接用安装包自带的规则
             val root = shared ?: File(context.cacheDir, DIR).also { it.deleteRecursively(); copyBundled(context, it) }
-            val ids = listOf(entry.name, entry.filename, GameListExport.displayNames(settings)[entry.name].orEmpty()).joinToString("\n")
-            for (dir in root.listFiles().orEmpty().filter { it.isDirectory }.sortedBy { it.name }) {
-                val codeFile = File(dir, "${dir.name}_Code.txt")
-                if (!codeFile.isFile) continue
-                val code = codeFile.readText().removePrefix("\uFEFF")
-                val marks = code.lineSequence().map { it.substringBefore('#') }
-                    .firstOrNull { it.substringBefore('=').trim() == "match" }
-                    ?.substringAfter('=')?.split(',', '，')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
-                if (marks.none { ids.contains(it, ignoreCase = true) }) continue
-                WipiNative.nativeSetGameProfile(code)
-                AppLog.i("profile: ${dir.name} rules loaded")
-                importTranslation(entry, settings.translation.target, File(dir, "${dir.name}_译文.txt"))
-                return
+            val (dir, code) = find(root, settings, entry) ?: return null
+            val sharedDir = dir.takeIf { shared != null }
+            WipiNative.nativeSetGameProfile(code)
+            AppLog.i("profile: ${dir.name} rules loaded")
+            // 译文导入失败不能影响本局结束时的导出
+            try {
+                importTranslation(entry, settings.translation.target, File(dir, "${dir.name}_译文.txt"), sharedDir)
+            } catch (e: Exception) {
+                AppLog.e("profile: translation import failed", e)
             }
+            return sharedDir
         } catch (e: Exception) {
             AppLog.e("profile: load failed", e)
         }
+        return null
     }
 
     private fun copyBundled(context: Context, root: File) {
@@ -398,14 +469,15 @@ object GameProfiles {
     /** 已有的文件不覆盖。例外：上一版只有说明文字的 _Code.txt（没有 format =）换成规则版，旧文件留作 .bak */
     private fun copy(context: Context, asset: String, out: File) {
         if (out.exists()) {
-            val oldNote = out.name.endsWith("_Code.txt") && out.readLines().none { it.trimStart('\uFEFF', ' ').startsWith("format") }
+            val oldNote = (out.name.endsWith("_Code.txt") && out.readLines().none { it.trimStart('\uFEFF', ' ').startsWith("format") }) ||
+                (out.name == "说明.txt" && !out.readText().contains("_导出原文"))
             if (!oldNote) return
             out.copyTo(File(out.path + ".bak"), overwrite = true)
         }
         context.assets.open(asset).use { input -> out.outputStream().use { input.copyTo(it) } }
     }
 
-    private fun importTranslation(entry: GameEntry, target: String, translated: File) {
+    private fun importTranslation(entry: GameEntry, target: String, translated: File, sharedDir: File?) {
         if (target != "zh-CN" || !translated.isFile) return
         val translateDir = File(entry.dataDir, "translate").apply { mkdirs() }
         val data = entry.dataDir.absolutePath
@@ -413,7 +485,8 @@ object GameProfiles {
         if (r.startsWith("error:")) {
             // 导入器要求先有这个游戏的编号清单
             val tmp = File(translateDir, "export.tmp.txt")
-            WipiNative.nativeExportNumbered(data, entry.gameFile.absolutePath, tmp.absolutePath)
+            val s = WipiNative.nativeExportNumbered(data, entry.gameFile.absolutePath, tmp.absolutePath)
+            if (sharedDir != null && s.startsWith("ok:")) copyExport(sharedDir, "导出原文", tmp)
             tmp.delete()
             r = WipiNative.nativeImportNumbered(data, target, translated.absolutePath)
         }

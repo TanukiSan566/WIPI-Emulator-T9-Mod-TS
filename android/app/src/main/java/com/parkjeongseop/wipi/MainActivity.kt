@@ -496,7 +496,8 @@ class MainActivity : ComponentActivity() {
         // 用户在 SD 卡 txt/ 里放的译文，要在翻译库被打开之前导入（失败也不影响游戏）
         share = SharedFiles.begin(this, settings, entry, all)
         // 游戏专属文字替换规则：必须在启动模拟器之前设好
-        GameProfiles.apply(this, settings, entry)
+        val profileDir = GameProfiles.apply(this, settings, entry)
+        share?.profileDir = profileDir
 
         val ok = WipiNative.nativeStart(bytes, entry.filename, dataDir.absolutePath, soundfontPath(), entry.screenMode)
         AppLog.i("nativeStart -> $ok")
@@ -1006,7 +1007,11 @@ class MainActivity : ComponentActivity() {
                 val r = withContext(Dispatchers.IO) {
                     SharedFiles.migrateTxtNames(game, games, names)
                     game.dataDir.mkdirs()
-                    WipiNative.nativeExportNumbered(game.dataDir.absolutePath, game.gameFile.absolutePath, out.absolutePath)
+                    val result = WipiNative.nativeExportNumbered(game.dataDir.absolutePath, game.gameFile.absolutePath, out.absolutePath)
+                    if (result.startsWith("ok:")) {
+                        GameProfiles.dirFor(this@MainActivity, settings, game)?.let { GameProfiles.copyExport(it, "导出原文", out) }
+                    }
+                    result
                 }
                 busy = null
                 AppLog.i("txt: numbered export ${out.name} -> $r")
@@ -1040,6 +1045,11 @@ class MainActivity : ComponentActivity() {
                         val s = WipiNative.nativeExportNumbered(dir, game.gameFile.absolutePath, source.absolutePath)
                         val n = WipiNative.nativeExportTranslations(dir, target, numbered.absolutePath)
                         val d = WipiNative.nativeExportDebug(dir, target, out.absolutePath)
+                        GameProfiles.dirFor(this@MainActivity, settings, game)?.let {
+                            if (s.startsWith("ok:")) GameProfiles.copyExport(it, "导出原文", source)
+                            if (n.startsWith("ok:")) GameProfiles.copyExport(it, "导出译文", numbered)
+                            if (d.startsWith("ok:")) GameProfiles.copyExport(it, "debug", out)
+                        }
                         Triple(s, n, d)
                     } catch (e: Throwable) {
                         Triple("error:${e.message}", "error:${e.message}", "error:${e.message}")
