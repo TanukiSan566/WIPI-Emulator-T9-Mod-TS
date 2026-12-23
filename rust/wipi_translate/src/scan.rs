@@ -47,6 +47,85 @@ fn is_long_sentence(s: &str) -> bool {
     s.contains(' ') && s.chars().filter(|&c| is_hangul(c)).count() >= 8
 }
 
+/// 内存里的字符串缓冲区被反复使用：短句盖在文件名上又没写结尾 0，就拼出 `전투yubi_snr.scdp.pzd`。
+/// 从文件名那一串（字母数字和 `_ . - /`）开头处截掉，后面的也是上一次的残留。
+pub fn strip_file_residue(s: &str) -> &str {
+    const EXT: [&str; 12] = [".pzd", ".pzx", ".scd", ".tis", ".dat", ".bin", ".bmp", ".png", ".gif", ".mid", ".mmf", ".wav"];
+    let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/');
+    let mut start = None;
+    for (i, c) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
+        if is_name(c) && i < s.len() {
+            start.get_or_insert(i);
+        } else if let Some(a) = start.take() {
+            let run = s[a..i].to_ascii_lowercase();
+            if EXT.iter().any(|e| run.contains(e)) {
+                return s[..a].trim_end();
+            }
+        }
+    }
+    s
+}
+
+/// 整句后面粘了一个乱字（`…없습니다.쬀`）：去掉，否则干净的那句会被当成它的“半句话”滤掉
+pub fn trim_stray_tail(s: &str) -> &str {
+    let mut tail = s.chars().rev();
+    if let (Some(last), Some('.' | '?' | '!')) = (tail.next(), tail.next())
+        && is_hangul(last)
+        && !crate::common::COMMON.contains(last)
+        && s.chars().filter(|&c| is_hangul(c)).count() >= 8
+    {
+        return &s[..s.len() - last.len_utf8()];
+    }
+    s
+}
+
+/// 游戏包里按结构读出来的字符串（偏移表、长度前缀、class 常量）：可信，不当乱码处理
+pub fn structured_strings(game: &[u8]) -> HashSet<String> {
+    let mut out = Vec::new();
+    structured_entry(game, 0, &mut out);
+    out.into_iter().collect()
+}
+
+fn structured_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+    if depth < 3 && data[..data.len().min(512)].windows(4).any(|w| w == b"PK\x03\x04") {
+        if let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(data)) {
+            for i in 0..zip.len() {
+                let Ok(file) = zip.by_index(i) else { continue };
+                let mut buf = Vec::new();
+                if file.take(16 << 20).read_to_end(&mut buf).is_ok() {
+                    structured_entry(&buf, depth + 1, out);
+                }
+            }
+            return;
+        }
+    }
+    if let Some(parts) = offset_table(data).or_else(|| bare_offset_table(data)) {
+        out.extend(parts);
+        return;
+    }
+    if scan_class(data, out) {
+        return;
+    }
+    scan_prefixed(data, out);
+    // “1 字节长度 + 文字”的串：按 NUL 切开逐段认
+    for run in data.split(|&b| b < 4) {
+        if let Some(parts) = length_chain(run) {
+            out.extend(parts);
+        }
+    }
+    if depth < 3 {
+        for view in inflated_views(data) {
+            structured_entry(&view, depth + 1, out);
+        }
+    }
+}
+
+/// 很短（韩文 1~3 个字）又含真实文案里见不到的音节：多半是数值字节误解出来的
+pub fn is_suspect_short(s: &str) -> bool {
+    let h: Vec<char> = s.chars().filter(|&c| is_hangul(c)).collect();
+    (1..=3).contains(&h.len()) && h.iter().any(|&c| !crate::common::COMMON.contains(c))
+}
+
 /// 长片段里常用字太少：是把图片/音效数据解成了字
 fn mostly_rare(s: &str) -> bool {
     let (mut total, mut common) = (0, 0);

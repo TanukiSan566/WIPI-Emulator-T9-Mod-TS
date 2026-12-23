@@ -6,6 +6,7 @@
 
 pub mod cache;
 pub mod codes;
+mod common;
 pub mod config;
 pub mod debug;
 pub mod diag;

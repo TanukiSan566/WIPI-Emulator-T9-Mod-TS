@@ -245,6 +245,59 @@ object SharedFiles {
 
 private val NUMBERED_LINE = Regex("^[\\uFEFF \\t]*[0０][ ]*[.．。][ ]*[0-9０-９ ]+[=＝]")
 
+/** 文件里大部分非空行是不是 `0.0001=译文` 这种编号格式（`#` 注释和 `@原文=译文` 不算行数） */
+private fun looksNumbered(file: File): Boolean {
+    val rows = file.readLines().map { it.removePrefix("\uFEFF") }
+        .filter { it.isNotBlank() && !it.startsWith("#") && !it.startsWith("@") }
+    if (rows.isEmpty()) return false
+    return rows.count { NUMBERED_LINE.containsMatchIn(it) } * 10 >= rows.size * 9
+}
+
+/**
+ * 「重新编号」：先按旧编号把译文文件导入译文库，再丢掉旧清单重新导出，最后按新编号写出译文。
+ * 旧编号的译文文件一律改名停用（加 .old-时间），否则下次启动会按新编号套错句子。
+ * 任何一步导入失败就原样返回，不改编号。返回 "ok:条数" 或 "error:..."
+ */
+fun renumberGame(entry: GameEntry, key: String, target: String, profile: File?): String {
+    val data = entry.dataDir.absolutePath
+    val txt = SharedFiles.txtDir()
+    val numberedName = Regex("^" + Regex.escape(key) + "\\.([A-Za-z]{2,6}(-[A-Za-z0-9]{2,8})?)(\\.numbered)?\\.txt$")
+    val old = ArrayList<Pair<File, String>>() // 文件，语言
+    for (f in txt.listFiles().orEmpty()) {
+        val lang = numberedName.matchEntire(f.name)?.groupValues?.get(1) ?: continue
+        if (lang == "export" || lang == "debug") continue
+        if (looksNumbered(f)) old.add(f to lang)
+    }
+    if (profile != null) {
+        val f = File(profile, "${profile.name}_译文.txt")
+        if (f.isFile && looksNumbered(f)) old.add(f to "zh-CN")
+    }
+    // 旧的先导入，同一句以新文件为准
+    old.sortBy { it.first.lastModified() }
+    val index = File(entry.dataDir, "translate/export_index.txt")
+    if (index.exists()) {
+        for ((f, lang) in old) {
+            val r = WipiNative.nativeImportNumbered(data, lang, f.absolutePath)
+            if (r.startsWith("error:")) return "error:${f.name}: ${r.removePrefix("error:")}"
+        }
+    } else if (old.isNotEmpty()) {
+        return "error:没有旧编号清单，无法导入 ${old.first().first.name}"
+    }
+    val result = WipiNative.nativeRenumber(data, entry.gameFile.absolutePath, File(txt, "$key.export.txt").absolutePath)
+    if (!result.startsWith("ok:")) return result
+    val stamp = System.currentTimeMillis()
+    for ((f, lang) in old) {
+        if (!f.renameTo(File(f.path + ".old-$stamp"))) AppLog.w("renumber: could not rename ${f.name}")
+        AppLog.i("renumber: retired ${f.name} ($lang)")
+    }
+    for (lang in (old.map { it.second } + target).distinct()) {
+        val out = File(txt, "$key.$lang.numbered.txt")
+        AppLog.i("renumber: ${out.name} -> ${WipiNative.nativeExportTranslations(data, lang, out.absolutePath)}")
+    }
+    if (profile != null) GameProfiles.exportInto(profile, entry, target)
+    return result
+}
+
 /** 一局游戏里原文/译文和 SD 卡共享文件夹的同步 */
 class ShareSession internal constructor(
     private val entry: GameEntry,
@@ -311,13 +364,6 @@ class ShareSession internal constructor(
         privateTranslated.writeText(lines.joinToString("\n") + "\n")
         val result = WipiNative.nativeTranslateImport(entry.dataDir.absolutePath, target)
         AppLog.i("txt: import ${sharedTranslated.name} -> $result")
-    }
-
-    /** 文件里大部分非空行是不是 `0.0001=译文` 这种编号格式 */
-    private fun looksNumbered(file: File): Boolean {
-        val rows = file.readLines().filter { it.isNotBlank() }
-        if (rows.isEmpty()) return false
-        return rows.count { NUMBERED_LINE.containsMatchIn(it) } * 10 >= rows.size * 9
     }
 
     /** 把原文同步到 txt/游戏名.txt（应用切到后台时也调用，防止被系统杀掉后丢失） */
@@ -403,6 +449,12 @@ object GameProfiles {
             val out = File(dir, "${dir.name}_$kind.txt")
             from.copyTo(out, overwrite = true)
             AppLog.i("profile: copied ${out.name}")
+            // 原文旁边的“可疑短串”文件跟着走；这次没有就删掉上次的
+            if (kind == "导出原文") {
+                val suspect = File(from.parentFile, "${from.nameWithoutExtension}.可疑.txt")
+                val copy = File(dir, "${out.nameWithoutExtension}.可疑.txt")
+                if (suspect.isFile) suspect.copyTo(copy, overwrite = true) else copy.delete()
+            }
         } catch (e: Exception) {
             AppLog.w("profile: copy $kind failed: $e")
         }
@@ -470,7 +522,7 @@ object GameProfiles {
     private fun copy(context: Context, asset: String, out: File) {
         if (out.exists()) {
             val oldNote = (out.name.endsWith("_Code.txt") && out.readLines().none { it.trimStart('\uFEFF', ' ').startsWith("format") }) ||
-                (out.name == "说明.txt" && !out.readText().contains("_导出原文"))
+                (out.name == "说明.txt" && !out.readText().contains("可疑"))
             if (!oldNote) return
             out.copyTo(File(out.path + ".bak"), overwrite = true)
         }

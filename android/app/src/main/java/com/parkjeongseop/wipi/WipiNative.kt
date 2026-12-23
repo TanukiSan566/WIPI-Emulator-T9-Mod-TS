@@ -147,6 +147,9 @@ object WipiNative {
     /** 导出 `0.0001=原文`（记录过的 + 游戏包里扫描到的韩文）。"ok:条数" | "error:..." */
     external fun nativeExportNumbered(dataDir: String, gamePath: String, outPath: String): String
 
+    /** 「重新编号」：丢掉旧编号清单重新导出。"ok:条数" | "error:..." */
+    external fun nativeRenumber(dataDir: String, gamePath: String, outPath: String): String
+
     /** 导入带编号的译文。"ok:写入/认出" | "error:..." */
     external fun nativeSetGameProfile(text: String)
 

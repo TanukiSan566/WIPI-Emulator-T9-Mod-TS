@@ -657,6 +657,25 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeExportNumber
     to_jstring(&mut env, &msg)
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeRenumber<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    data_dir: JString,
+    game_path: JString,
+    out_path: JString,
+) -> JString<'a> {
+    let (d, g, o) = (jstr(&mut env, &data_dir), jstr(&mut env, &game_path), jstr(&mut env, &out_path));
+    let result = std::fs::read(g)
+        .map_err(anyhow::Error::from)
+        .and_then(|game| wipi_translate::export::renumber(std::path::Path::new(&d), &game, std::path::Path::new(&o)));
+    let msg = match result {
+        Ok(n) => format!("ok:{n}"),
+        Err(e) => format!("error:{e}"),
+    };
+    to_jstring(&mut env, &msg)
+}
+
 /// 导入带编号的译文。返回 "ok:<写入>/<认出>" | "error:..."
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeImportNumbered<'a>(

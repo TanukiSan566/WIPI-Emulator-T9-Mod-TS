@@ -32,7 +32,14 @@ pub fn scan_path(data_dir: &Path) -> PathBuf {
 
 /// `scan.txt` 里的全部字符串（按发现顺序）
 pub fn read_scan(data_dir: &Path) -> Vec<String> {
-    fs::read_to_string(scan_path(data_dir)).map(|t| t.lines().map(unescape).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
+    // 旧版本写进去的文件名残留在这里一并去掉
+    fs::read_to_string(scan_path(data_dir)).map(|t| t.lines().filter_map(|l| clean(&unescape(l))).collect()).unwrap_or_default()
+}
+
+/// 去掉文件名残留；剩下的已经没有韩文就整条不要
+fn clean(s: &str) -> Option<String> {
+    let t = scan::trim_stray_tail(scan::strip_file_residue(s));
+    t.chars().any(is_hangul).then(|| t.to_string())
 }
 
 struct State {
@@ -82,6 +89,7 @@ fn with_state(job: impl FnOnce(&mut State) -> Vec<String>) -> usize {
 fn commit(st: &mut State, found: Vec<String>) -> usize {
     let mut added = 0;
     for s in found {
+        let Some(s) = clean(&s) else { continue };
         if st.seen.contains(&s) {
             continue;
         }

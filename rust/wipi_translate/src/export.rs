@@ -62,7 +62,7 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
     let recorded = record::read_source(data_dir);
     // 游戏包/内存里的字符串前面常带 1 字节长度；游戏画出来的不带它，所以新条目存不带的（orig 用来认旧编号里带前缀的老条目）
     let strip = |list: Vec<String>| -> Vec<(String, String)> {
-        list.into_iter().map(|s| { let n = strip_len_prefix(&s).unwrap_or(&s).to_string(); (s, n) }).collect()
+        list.into_iter().map(|s| { let n = scan::trim_stray_tail(strip_len_prefix(&s).unwrap_or(&s)).to_string(); (s, n) }).collect()
     };
     let from_game = strip(game_strings(game));
     let from_memory = strip(crate::memscan::read_scan(data_dir));
@@ -84,9 +84,19 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
             stats.recorded += 1;
         }
     }
+    // 很短又含生僻字、游戏没画过、也不是按结构读出来的：不编号，另写“可疑”文件
+    let mut trusted: HashSet<String> = scan::structured_strings(game);
+    let stripped: Vec<String> = trusted.iter().filter_map(|s| strip_len_prefix(s).map(str::to_string)).collect();
+    trusted.extend(stripped);
+    trusted.extend(recorded.iter().cloned());
+    let mut suspects: Vec<String> = Vec::new();
     for (list, is_memory) in [(&from_game, false), (&from_memory, true)] {
         for (orig, key) in list {
             if !key.chars().any(is_hangul) || seen.contains(orig) || (is_memory && is_proper_prefix(key)) {
+                continue;
+            }
+            if scan::is_suspect_short(key) && !trusted.contains(key) && !trusted.contains(orig) {
+                suspects.push(key.clone());
                 continue;
             }
             if seen.insert(key.clone()) {
@@ -107,9 +117,49 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
     fs::write(index_path(data_dir), lines.join("\n") + "\n")?;
     let numbered: String = lines.iter().enumerate().map(|(i, s)| format!("0.{:04}={s}\n", i + 1)).collect();
     fs::write(out_path, numbered)?;
+    write_suspects(out_path, suspects)?;
     stats.total = index.len();
     tracing::info!("export: {} lines (new: recorded {}, game files {}, memory {})", stats.total, stats.recorded, stats.game, stats.memory);
     Ok(stats)
+}
+
+/// 可疑短串的文件：和导出文件放在一起，`X.export.txt` → `X.export.可疑.txt`
+pub fn suspect_path(out_path: &Path) -> std::path::PathBuf {
+    out_path.with_extension("可疑.txt")
+}
+
+/// 每行 `@原文=`：确认是真文字的，在 `=` 后填译文就能直接「导入翻译」（空着的会被忽略）
+fn write_suspects(out_path: &Path, mut list: Vec<String>) -> Result<()> {
+    let path = suspect_path(out_path);
+    list.sort();
+    list.dedup();
+    if list.is_empty() {
+        let _ = fs::remove_file(path);
+        return Ok(());
+    }
+    let mut s = String::from("# 疑似乱码的短串，不进编号。确认是真文字的在 = 后面填译文，直接「导入翻译」即可。\n");
+    for t in list {
+        s.push_str(&format!("@{}=\n", escape(&t).replace('=', "\\=")));
+    }
+    fs::write(path, s)?;
+    Ok(())
+}
+
+/// 「重新编号」：丢掉旧的编号清单重新导出（旧清单留作 export_index.bak）。
+/// 译文按原文存在译文库里，不受编号影响；**旧编号的译文文件要先导入、再停用**（调用方负责）。
+/// 导出失败时恢复旧清单。
+pub fn renumber(data_dir: &Path, game: &[u8], out_path: &Path) -> Result<usize> {
+    let index = index_path(data_dir);
+    let backup = index.with_extension("bak");
+    let had = index.exists();
+    if had {
+        fs::rename(&index, &backup)?;
+    }
+    let result = export_numbered(data_dir, game, out_path);
+    if result.is_err() && had {
+        fs::rename(&backup, &index)?;
+    }
+    result
 }
 
 /// 写出和导出原文同编号的译文文件：`0.0001=译文`（没有译文的行留空），可以直接用「导入翻译」导回，
@@ -494,5 +544,63 @@ mod tests {
         assert_eq!(c.get("아직 안 번역"), None);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn short_rare_strings_go_to_the_suspect_file_but_names_stay() {
+        let dir = std::env::temp_dir().join(format!("wipi_sus_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(cache_dir(&dir)).unwrap();
+        {
+            let r = Recorder::open(&dir);
+            r.record("굘"); // 游戏画过的字串即使生僻也不算乱码
+            r.record("쭌쭌"); 
+        }
+        fs::write(crate::memscan::scan_path(&dir), "도겸\n행낭\n1캣\nK쭌킁\ny땁N\n전투yubi_snr.scdp.pzd\n주공께는 하늘도 찌를 듯한 의기가 있습니다.\n주공께는 하늘도 찌를 듯한 의기가 있습니다.쬀\n42.pzxn_body_0.pzdzdd황숙지원합니다.\n").unwrap();
+        let game = zip_with("inner.jar", &zip_with("data.bin", &[0u8, 1, 2]));
+        let out = dir.join("g.export.txt");
+        export_numbered(&dir, &game, &out).unwrap();
+        let text = fs::read_to_string(&out).unwrap();
+        for good in ["=도겸\n", "=행낭\n", "=전투\n", "=쭌쭌\n", "의기가 있습니다.\n"] {
+            assert!(text.contains(good), "{good} {text}");
+        }
+        assert!(!text.contains("pzd") && !text.contains('캣') && !text.contains('땁') && !text.contains("황숙") && !text.contains('쬀'), "{text}");
+        let sus = fs::read_to_string(dir.join("g.export.可疑.txt")).unwrap();
+        assert!(sus.contains("@1캣=\n") && sus.contains("@K쭌킁=\n") && sus.contains("@y땁N=\n"), "{sus}");
+        // 填了译文的可疑行能直接导入
+        fs::write(&out, "@1캣=猫\n@K쭌킁=\n").unwrap();
+        assert_eq!(import_numbered(&dir, "zh-CN", &out).unwrap(), (1, 1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renumber_drops_old_noise_and_keeps_translations() {
+        let dir = std::env::temp_dir().join(format!("wipi_renum_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(cache_dir(&dir)).unwrap();
+        fs::write(index_path(&dir), "1캣\n게임 시작\n").unwrap();
+        {
+            let r = Recorder::open(&dir);
+            r.record("게임 시작");
+        }
+        let game = zip_with("inner.jar", &zip_with("data.bin", &[0u8, 1, 2]));
+        let out = dir.join("out.txt");
+        fs::write(&out, "0.0002=开始游戏\n").unwrap();
+        import_numbered(&dir, "zh-CN", &out).unwrap();
+        assert_eq!(renumber(&dir, &game, &out).unwrap(), 1);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "0.0001=게임 시작\n");
+        let tx = dir.join("tx.txt");
+        assert_eq!(export_translations(&dir, "zh-CN", &tx).unwrap(), (1, 1));
+        assert!(fs::read_to_string(&tx).unwrap().contains("0.0001=开始游戏"));
+        assert!(index_path(&dir).with_extension("bak").exists());
+        // 导不出任何东西时旧清单要还在
+        let empty = std::env::temp_dir().join(format!("wipi_renum2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&empty);
+        fs::create_dir_all(cache_dir(&empty)).unwrap();
+        fs::write(index_path(&empty), "OK\n").unwrap();
+        assert!(renumber(&empty, &game, &out).is_err());
+        assert_eq!(fs::read_to_string(index_path(&empty)).unwrap(), "OK\n");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&empty);
     }
 }

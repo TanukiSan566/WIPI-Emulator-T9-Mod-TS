@@ -969,6 +969,7 @@ class MainActivity : ComponentActivity() {
         var importError by remember { mutableStateOf<String?>(null) }
         val readError = stringResource(R.string.import_read_error)
         var deleteTarget by remember { mutableStateOf<GameEntry?>(null) }
+        var renumberTarget by remember { mutableStateOf<GameEntry?>(null) }
         // 길게 누른 게임의 메뉴. menuScreen은 그 게임이 선언한 화면 크기 (0이면 화면 크기 항목을 숨김)
         var menuTarget by remember { mutableStateOf<GameEntry?>(null) }
         var menuIndex by remember { mutableStateOf(0) }      // 菜单里当前选中的一项（上下键移动）
@@ -1062,6 +1063,33 @@ class MainActivity : ComponentActivity() {
                     if (n.startsWith("ok:") && d.startsWith("ok:"))
                         tr("已导出：\n译文 ${n.removePrefix("ok:")} 行有译文：${numbered.absolutePath}\n对照排错：${out.absolutePath}", "Exported:\nTranslations (${n.removePrefix("ok:")} lines translated): ${numbered.absolutePath}\nDebug: ${out.absolutePath}")
                     else tr("导出失败：${(if (n.startsWith("error:")) n else d).removePrefix("error:")}", "Export failed: ${(if (n.startsWith("error:")) n else d).removePrefix("error:")}"),
+                )
+            }
+        }
+
+        // 重新编号：清掉旧清单里的乱码。旧编号的译文文件会先导入再停用（见 renumberGame）
+        fun renumber(game: GameEntry) {
+            if (!SharedFiles.ensureDirs(this@MainActivity)) {
+                toast(tr("请先授权访问存储，再操作一次", "Grant storage access, then try again"))
+                SharedFiles.requestAccess(this@MainActivity)
+                return
+            }
+            busy = game.name
+            scope.launch {
+                val target = settings.translation.target
+                val r = withContext(Dispatchers.IO) {
+                    try {
+                        SharedFiles.migrateTxtNames(game, games, names)
+                        renumberGame(game, SharedFiles.fileKey(game, games, names), target, GameProfiles.dirFor(this@MainActivity, settings, game))
+                    } catch (e: Throwable) {
+                        "error:${e.message}"
+                    }
+                }
+                busy = null
+                AppLog.i("txt: renumber ${game.name} -> $r")
+                toast(
+                    if (r.startsWith("ok:")) tr("已重新编号，共 ${r.removePrefix("ok:")} 条", "Renumbered: ${r.removePrefix("ok:")} lines")
+                    else tr("重新编号失败：${r.removePrefix("error:")}", "Renumber failed: ${r.removePrefix("error:")}"),
                 )
             }
         }
@@ -1204,7 +1232,7 @@ class MainActivity : ComponentActivity() {
                     GameGrid(
                         games = games,
                         names = names,
-                        keysEnabled = keysEnabled && error == null && menuTarget == null && deleteTarget == null && importError == null && busy == null,
+                        keysEnabled = keysEnabled && error == null && menuTarget == null && deleteTarget == null && renumberTarget == null && importError == null && busy == null,
                         onPlay = onPlay,
                         onMenu = { menuScreen = declaredScreen(it); menuTarget = it },
                         onImportFolder = { folderPicker.launch(null) },
@@ -1225,6 +1253,7 @@ class MainActivity : ComponentActivity() {
                                         textPicker.launch(arrayOf("text/*", "application/octet-stream"))
                                     })
                                     add(GameMenuEntry(tr("导出翻译（译文 + 对照）", "Export translation (numbered + debug)")) { exportDebug(game) })
+                                    add(GameMenuEntry(tr("重新编号", "Renumber source text")) { renumberTarget = game })
                                     add(GameMenuEntry(tr("测试声音", "Test sound")) { testSound() })
                                     add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game) })
                                     add(GameMenuEntry(stringResource(R.string.action_delete), danger = true, dividerBefore = true) { deleteTarget = game })
@@ -1292,6 +1321,21 @@ class MainActivity : ComponentActivity() {
                 title = { Text(stringResource(R.string.import_failed_title)) },
                 text = { Text(it) },
                 confirmButton = { TextButton(onClick = { importError = null }) { Text(stringResource(R.string.action_ok)) } },
+            )
+        }
+
+        renumberTarget?.let { target ->
+            AlertDialog(
+                onDismissRequest = { renumberTarget = null },
+                title = { Text(tr("重新编号？", "Renumber?")) },
+                text = { Text(tr("旧的 0.0001 编号会全部改变。本机的编号译文会先导入再改名停用（.old），按新编号重新导出。发给别人或另存在别处的旧编号译文不能再导入。", "All 0.0001 numbers will change. Numbered translation files on this phone are imported first, then retired (.old) and re-exported. Old numbered files kept elsewhere must not be imported afterwards.")) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        renumberTarget = null
+                        renumber(target)
+                    }) { Text(stringResource(R.string.action_ok)) }
+                },
+                dismissButton = { TextButton(onClick = { renumberTarget = null }) { Text(stringResource(R.string.action_cancel)) } },
             )
         }
 
