@@ -110,5 +110,6 @@ impl CallHook for JavaText {
 /// 按当前游戏规则装上或卸下
 pub fn install() {
     let rules = canvas::GAME_PROFILE.lock().clone();
+    tracing::info!("java text rules: {}", parse(&rules).map_or(0, |h| h.methods.len()));
     jvm::set_call_hook(parse(&rules).map(|h| Arc::new(h) as Arc<dyn CallHook>));
 }
