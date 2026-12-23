@@ -17,6 +17,8 @@ android {
     // 2026-07-21 wie 명칭 제거: namespace/JNI 심볼도 com.parkjeongseop.wipi로 통일
     namespace = "com.parkjeongseop.wipi"
     compileSdk = 36
+    // 必须和 build-apk.yml 里安装的 NDK 一致；不写的话 AGP 会另外下载默认版本，占满 CI 磁盘
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "com.parkjeongseop.wipi"

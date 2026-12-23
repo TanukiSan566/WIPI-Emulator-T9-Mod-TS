@@ -32,6 +32,14 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_BUILD_JOBS: "2"
     steps:
+      # 删掉本项目用不到的预装工具，给 NDK、Rust 和 llama.cpp 腾磁盘
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          df -h /
+
       - name: Prepare log dir, swap and memory monitor
         run: |
           mkdir -p "$LOGDIR"
@@ -130,6 +138,7 @@ jobs:
         run: |
           set -o pipefail
           echo "sdk.dir=$ANDROID_HOME" > local.properties
+          df -h /
           gradle assembleDebug --stacktrace 2>&1 | tee "$LOGDIR/05-gradle.log"
 
       # 成功或失败都会执行：把日志整理成 build.log（前面错误，后面构建信息），打包成 build-logs.zip
