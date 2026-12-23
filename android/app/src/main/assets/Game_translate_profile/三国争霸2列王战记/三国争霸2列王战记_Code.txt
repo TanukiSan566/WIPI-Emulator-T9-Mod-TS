@@ -1,0 +1,18 @@
+# 三国争霸2 列王战记（SKT，自带点阵字库）
+format = 1
+match = 삼국쟁패2, 三国争霸2, 0057022676
+
+[java]
+graphics = r.a
+text = r.a(Ljava/lang/String;IIII)V
+text = r.b(Ljava/lang/String;IIII)V
+text = r.a(Ljava/lang/String;IIIII)V
+text = r.b(Ljava/lang/String;IIIII)V
+text = r.a(Ljava/lang/String;IIIIII)V
+text = r.b(Ljava/lang/String;IIIIII)V
+text = r.a(Ljava/lang/String;II)I
+text = r.a(Ljava/lang/String;IIII)I
+text = r.a(Ljava/lang/String;I)I
+text = w.a(Ljava/lang/String;IIIII)Z
+glyph = r.a(CIII)V
+width = r.a(C)I

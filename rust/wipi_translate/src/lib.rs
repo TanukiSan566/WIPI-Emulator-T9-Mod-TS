@@ -12,6 +12,7 @@ pub mod diag;
 pub mod engine;
 pub mod export;
 pub mod hook;
+mod javatext;
 pub mod lang;
 pub mod lines;
 pub mod memscan;
@@ -68,6 +69,7 @@ pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
         return Ok(());
     }
     let engines = if cfg.enabled { Service::engines_for(&cfg) } else { Vec::new() };
+    javatext::install();
     let svc = Service::new(cfg.clone(), cache, engines);
     if cfg.enabled {
         svc.spawn_workers();
@@ -95,6 +97,7 @@ pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
 
 /// 게임 종료 때 부른다: 훅을 떼고 보류 중인 원문을 저장한다.
 pub fn stop() {
+    jvm::set_call_hook(None);
     set_text_hook(None);
     memscan::end();
     if let Some((svc, hook)) = ACTIVE.lock().unwrap().take() {

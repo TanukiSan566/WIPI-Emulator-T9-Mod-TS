@@ -1,0 +1,18 @@
+diff --git a/wie-backend/src/canvas/raster.rs b/wie-backend/src/canvas/raster.rs
+index 9b7e05e..056938a 100644
+--- a/wie-backend/src/canvas/raster.rs
++++ b/wie-backend/src/canvas/raster.rs
+@@ -334,6 +334,13 @@ pub trait Rasterizer {
+             None => (font, string, size, 1.0, 0),
+         };
+         let was_replaced = replaced.is_some();
++        // 平台字体里没有的字（译文里的汉字等）改用替换字体画，否则是一片空白
++        let fallback = if !was_replaced && string.chars().any(|c| !c.is_ascii() && !c.is_control() && font.0.glyph_id(c).0 == 0) {
++            TEXT_HOOK.lock().clone().and_then(|hook| hook.replacement_font())
++        } else {
++            None
++        };
++        let font = fallback.as_ref().unwrap_or(font);
+         let text_alignment = if pitch > 0 { TextAlignment::Left } else { text_alignment };
+ 
+         let px_scale = font.0.pt_to_px_scale(size).unwrap();
