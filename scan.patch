@@ -57,7 +57,7 @@ index 56daa54..57b848b 100644
      fn renumber_drops_old_noise_and_keeps_translations() {
          let dir = std::env::temp_dir().join(format!("wipi_renum_{}", std::process::id()));
 diff --git a/rust/wipi_translate/src/scan.rs b/rust/wipi_translate/src/scan.rs
-index 0350b30..51392dd 100644
+index 0350b30..ab161e8 100644
 --- a/rust/wipi_translate/src/scan.rs
 +++ b/rust/wipi_translate/src/scan.rs
 @@ -118,9 +118,12 @@ fn structured_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
@@ -343,7 +343,7 @@ index 0350b30..51392dd 100644
  /// UTF-8（含 Java `readUTF` 的修改版 UTF-8）里的韩文。只认「音节 + ASCII 可见字符」，随机数据几乎不会凑出来。
  pub fn scan_utf8(data: &[u8], out: &mut Vec<String>) {
      let n = data.len();
-@@ -398,6 +609,138 @@ fn mostly_unusual(s: &str) -> bool {
+@@ -398,6 +609,169 @@ fn mostly_unusual(s: &str) -> bool {
  
  const MAX_PREFIXED: usize = 2000;
  
@@ -391,37 +391,68 @@ index 0350b30..51392dd 100644
 +/// 对白记录 `u16(大端) 长度 + 1 个说话人编号数字 + 正文`：长度不含编号，编号也不是正文。
 +/// 一个文件里至少 3 条像句子的记录才算这种格式。返回整条记录的区间。
 +fn scan_speaker_lines(data: &[u8], out: &mut Vec<String>) -> Vec<(usize, usize)> {
-+    let record = |at: usize| -> Option<(usize, String)> {
++    // 返回（记录结尾，带末字节的正文，去掉末字节的正文，末字节是否明显是控制码）
++    let record = |at: usize| -> Option<(usize, Option<String>, Option<String>, bool)> {
 +        let len = u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]) as usize;
 +        if !(2..=600).contains(&len) || !data.get(at + 2)?.is_ascii_digit() {
 +            return None;
 +        }
 +        let end = at + 3 + len;
-+        let mut body = data.get(at + 3..end)?;
-+        // 有的记录把结尾的一个控制字节也算进长度
-+        if let Some((&last, head)) = body.split_last()
-+            && last < 0x09
-+        {
-+            body = head;
++        let body = data.get(at + 3..end)?;
++        // `800|6|0|…`、`0|16|5|…` 是用 `|` 分隔的脚本行，开头的数字是字段不是说话人编号
++        if body.iter().find(|b| !b.is_ascii_digit()) == Some(&b'|') {
++            return None;
 +        }
-+        let text = exact_text(body)?;
 +        // 换行不算边界：否则普通字符串开头的 `<1999…` 会被当成“长度 + 编号”
-+        let bounded = data.get(end).is_none_or(|&b| b < 0x20 && !matches!(b, b'\n' | b'\r'));
-+        (bounded && prefixed_ok(&text) && looks_like_text(&text)).then_some((end, text))
++        if !data.get(end).is_none_or(|&b| b < 0x20 && !matches!(b, b'\n' | b'\r')) {
++            return None;
++        }
++        let (&last, head) = body.split_last()?;
++        let usable = |b: &[u8]| exact_text(b).filter(|t| prefixed_ok(t) && looks_like_text(t));
++        let full = usable(body);
++        let short = usable(head);
++        let control = last < 0x20 && !matches!(last, b'\n' | b'\r');
++        // 末字节可以是任意值的控制码：整段解不出时，要求后面紧接着下一条记录才认
++        let chained = end == data.len() || data.get(end + 2).is_some_and(u8::is_ascii_digit);
++        // 只看能不能解码：被过滤规则拒掉的短句（`만세!!!`）不能因此切掉末字符
++        let code = control || (chained && exact_text(body).is_none());
++        (full.is_some() || (code && short.is_some())).then_some((end, full, short, code))
 +    };
 +    let mut found = Vec::new();
 +    let mut i = 0;
 +    while i + 5 <= data.len() {
 +        match record(i) {
-+            Some((end, text)) => {
-+                found.push((i, end, text));
++            Some((end, full, short, code)) => {
++                found.push((i, end, full, short, code));
 +                i = end;
 +            }
 +            None => i += 1,
 +        }
 +    }
++    // 多数记录以控制码结尾、且控制码出现过高位字节（任意值）：说明每条都带一个，恰好是可见字符的（如 `)`）也要去掉。
++    // 只有 0x20 以下控制码的文件常常混着不带结束字节的记录，那种不能整体去掉末字节
++    let wild = found.iter().filter(|r| r.4 && data[r.1 - 1] >= 0x20).count();
++    let tailed = wild * 20 > found.len() && found.iter().filter(|r| r.4).count() * 2 > found.len();
++    let mut found: Vec<(usize, usize, String)> = found
++        .into_iter()
++        .filter_map(|(from, to, full, short, code)| {
++            // 末尾是紧跟在韩文或同一个标点后面的 . ! ? ~：像正常句尾（`만세!!!`），不当控制码
++            let natural = matches!(data[..to], [.., a, b] if matches!(b, b'.' | b'!' | b'?' | b'~') && (a >= 0x80 || a == b));
++            let text = if code || (tailed && !natural) { short.or(full) } else { full.or(short) };
++            Some((from, to, text?))
++        })
++        .collect();
 +    if found.iter().filter(|(_, _, t)| t.chars().filter(|&c| is_hangul(c)).count() >= 4).count() < 3 {
 +        return Vec::new();
++    }
++    // 有的游戏编号是两位（`50` + 正文，第二位恒为 0）：绝大多数记录以 0 开头时一并去掉
++    if found.iter().filter(|r| r.2.starts_with('0')).count() * 5 > found.len() * 4 {
++        for r in &mut found {
++            // `0|16|5|…` 这类脚本字段里的 0 是数据本身
++            if let Some(rest) = r.2.strip_prefix('0').filter(|t| !t.starts_with(|c: char| c == '|' || c.is_ascii_digit())) {
++                r.2 = rest.to_string();
++            }
++        }
 +    }
 +    found.into_iter().map(|(from, to, text)| {
 +        out.push(text.trim().to_string());
@@ -482,7 +513,7 @@ index 0350b30..51392dd 100644
  /// 带长度前缀的字符串表：
  /// - `u16(小端) 字数 + UTF-16LE`：KTF/LGT 的 Java 写法游戏把字符串常量这样编进 `client.bin` / `binary.mod`；
  /// - `u16(大端) 字节数 + UTF-8`：`DataOutputStream.writeUTF` 写的语言资源。
-@@ -498,6 +841,7 @@ pub fn scan_memory(data: &[u8], out: &mut Vec<String>) {
+@@ -498,6 +872,7 @@ pub fn scan_memory(data: &[u8], out: &mut Vec<String>) {
          }
      }
      out.append(&mut loose);
@@ -490,7 +521,7 @@ index 0350b30..51392dd 100644
  }
  
  /// 不带条数的偏移表：开头就是一串递增的 u16 偏移，第一个偏移正好是表长
-@@ -509,7 +853,7 @@ fn bare_offset_table(data: &[u8]) -> Option<Vec<String>> {
+@@ -509,7 +884,7 @@ fn bare_offset_table(data: &[u8]) -> Option<Vec<String>> {
          return None;
      }
      offsets.push(data.len());
@@ -499,7 +530,7 @@ index 0350b30..51392dd 100644
      (parts.len() * 2 >= first / 2).then_some(parts)
  }
  
-@@ -568,10 +912,27 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+@@ -568,10 +943,27 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
      if scan_class(data, out) {
          return;
      }
@@ -527,7 +558,7 @@ index 0350b30..51392dd 100644
      if depth < 3 {
          for view in inflated_views(data) {
              scan_entry(&view, depth + 1, out);
-@@ -583,6 +944,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+@@ -583,6 +975,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
  pub fn game_strings(game: &[u8]) -> Vec<String> {
      let mut out = Vec::new();
      scan_entry(game, 0, &mut out);
@@ -535,7 +566,7 @@ index 0350b30..51392dd 100644
      let mut seen = HashSet::new();
      out.retain(|s| seen.insert(s.clone()));
      out
-@@ -602,6 +964,39 @@ mod tests {
+@@ -602,6 +995,39 @@ mod tests {
          out
      }
  
@@ -575,7 +606,7 @@ index 0350b30..51392dd 100644
      #[test]
      fn short_standalone_words_are_found_in_game_files() {
          let mut data = vec![0u8, 1, 2, 0];
-@@ -724,6 +1119,62 @@ mod tests {
+@@ -724,6 +1150,62 @@ mod tests {
          assert!(out.iter().any(|s| s == "스킬 포인트가 부족합니다"), "{out:?}");
      }
  
@@ -638,10 +669,93 @@ index 0350b30..51392dd 100644
      #[test]
      fn offset_table_without_a_count() {
          let parts = ["세율이 너무 높습니다.", "공해와 건강", "시작", "종료"];
-@@ -789,6 +1240,62 @@ mod perf {
+@@ -789,6 +1271,145 @@ mod perf {
  
  #[cfg(test)]
  mod tail_tests {
++    #[test]
++    fn shout_keeps_marks_in_tailed_file() {
++        let lines = [("뭔가 느껴지는 것 같아", 0x95u8), ("위에 그녀가 있는 걸까", 0x95), ("만세!!!", 0), ("너도 이제 그만 자라", 0x95)];
++        let mut data = Vec::new();
++        for (l, tail) in lines {
++            let b = encoding_rs::EUC_KR.encode(l).0;
++            data.extend((b.len() as u16 + u16::from(tail != 0)).to_be_bytes());
++            data.push(b'5');
++            data.extend_from_slice(&b);
++            if tail != 0 {
++                data.push(tail);
++            }
++        }
++        let mut out = Vec::new();
++        super::scan_entry(&data, 0, &mut out);
++        assert_eq!(out, lines.map(|l| l.0));
++    }
++
++    #[test]
++    fn script_lines_keep_their_leading_field() {
++        let line = "50|16|5|뭔가 느껴지는 것 같아";
++        let b = encoding_rs::EUC_KR.encode(line).0;
++        let mut data = Vec::new();
++        for _ in 0..4 {
++            data.extend((b.len() as u16).to_be_bytes());
++            data.extend_from_slice(&b);
++            data.push(0);
++        }
++        let mut out = Vec::new();
++        super::scan_entry(&data, 0, &mut out);
++        assert!(out.iter().any(|s| s == line), "{out:?}");
++    }
++
++    #[test]
++    fn optional_low_control_byte_keeps_last_punctuation() {
++        let lines = [("새로운 국왕이 되셨지요.", true), ("민중의 지지를 얻었습니다.", true), ("만세!!!", false), ("이거 큰일이 났군.", true)];
++        let mut data = Vec::new();
++        for (l, tail) in lines {
++            let b = encoding_rs::EUC_KR.encode(l).0;
++            data.extend((b.len() as u16 + u16::from(tail)).to_be_bytes());
++            data.push(b'5');
++            data.extend_from_slice(&b);
++            if tail {
++                data.push(3);
++            }
++        }
++        let mut out = Vec::new();
++        super::scan_entry(&data, 0, &mut out);
++        assert_eq!(out, lines.map(|l| l.0));
++    }
++
++    #[test]
++    fn two_digit_speaker_codes_and_short_shouts() {
++        let lines = ["그래서 새로운 국왕이 되셨지요.", "만세!!!", "당시 국왕은 대단한 폭군이었습니다.", "이거 큰일이 났군."];
++        let mut data = Vec::new();
++        for l in lines {
++            let b = encoding_rs::EUC_KR.encode(l).0;
++            data.extend((b.len() as u16 + 1).to_be_bytes());
++            data.extend(b"50");
++            data.extend_from_slice(&b);
++        }
++        let mut out = Vec::new();
++        super::scan_entry(&data, 0, &mut out);
++        assert_eq!(out, lines);
++    }
++
++    #[test]
++    fn speaker_records_ending_in_any_control_byte() {
++        let lines = ["그렇게 말해도 소용없어.", "너는 정말 강해졌구나.", "다음에는 반드시 이기겠다."];
++        let mut data = Vec::new();
++        for (l, end) in lines.iter().zip([0x11u8, 0x95, 0x29]) {
++            let b = encoding_rs::EUC_KR.encode(l).0;
++            data.extend((b.len() as u16 + 1).to_be_bytes());
++            data.push(b'4');
++            data.extend_from_slice(&b);
++            data.push(end);
++        }
++        data.push(0);
++        let mut out = Vec::new();
++        super::scan_entry(&data, 0, &mut out);
++        assert_eq!(out, lines);
++    }
++
 +    #[test]
 +    fn le_chain_does_not_swallow_the_next_record_id() {
 +        let lines = ["나무로 된 문이 닫혀 있다.", "아무리 봐도 문은 열리지 않는다.", "라고 적힌 이름판이 보인다."];
