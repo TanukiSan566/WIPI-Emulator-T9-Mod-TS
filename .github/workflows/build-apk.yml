@@ -35,35 +35,40 @@ jobs:
         with:
           path: wipi-translate
 
-      # 扫描改进补丁（仓库根目录的 scan.patch）。已经合进源码时自动跳过；套不上就中止打包
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+
       - name: Apply scan patch
         working-directory: wipi-translate
         run: |
-          if git apply --reverse --check scan.patch 2>/dev/null; then
-            echo "scan.patch 已经应用过，跳过"
-          else
-            git apply --verbose scan.patch
-          fi
+          if git apply --reverse --check scan.patch 2>/dev/null; then echo "already applied"; else git apply --verbose scan.patch; fi
 
-      - name: Clone wie core and apply text-hook patch
+      - name: Clone wie v0.3.5 and apply patches
         run: |
-          set -o pipefail
+          set -eo pipefail
           {
-            git clone https://github.com/ParkJeongseop/wie.git wie
+            git clone --depth 1 --branch v0.3.5 https://github.com/dlunch/wie.git wie
             cd wie
-            git checkout 2290ffff
-            git apply --verbose ../wipi-translate/patches/wie-text-hook.patch
-            git apply --verbose ../wipi-translate/patches/wie-audio-duration-throttle.patch
-            git apply --verbose ../wipi-translate/patches/wie-lwc-geometry.patch
-            git apply --verbose ../wipi-translate/patches/wie-text-run.patch
-            git apply --verbose ../wipi-translate/patches/wie-text-fit.patch
-            git apply --verbose ../wipi-translate/patches/wie-audio-midi-fallback.patch
-            git apply --verbose ../wipi-translate/patches/wie-text-wrap.patch
-            git apply --verbose ../wipi-translate/patches/wie-text-clamp.patch
-            git apply --verbose ../wipi-translate/patches/wie-text-fitrows.patch
-            git apply --verbose ../wipi-translate/patches/wie-vas-unlock.patch
-            git apply --verbose ../wipi-translate/patches/wie-null-page.patch
+            git apply --verbose ../wipi-translate/wie-full.patch
           } 2>&1 | tee "$LOGDIR/01-wie.log"
+
+      # 只在 CI 里临时改写 App，仓库源码不变，旧的 build-apk 仍可用
+      - name: Adapt app to wie v0.3.5
+        working-directory: wipi-translate/rust
+        run: |
+          set -eo pipefail
+          {
+            # 只在 CI 里临时改写, 不改动仓库
+            sed -i 's/wie_core_arm_portable = { package = "wie-core-arm-portable", path = "..\/..\/wie\/wie-core-arm-portable" }/wie_core_arm_native = { package = "wie-core-arm-native", path = "..\/..\/wie\/wie-core-arm-native" }/' Cargo.toml
+            sed -i 's/wie_core_arm_portable/wie_core_arm_native/g' wipi_core/Cargo.toml
+            sed -i '/^\[patch.crates-io\]/,$d' Cargo.toml
+            awk '/^\[/{f=/^\[patch/} f' ../../wie/Cargo.toml >> Cargo.toml
+            (cd .. && if git apply --reverse --ignore-whitespace --check app035.patch 2>/dev/null; then echo "app035 already applied"; else git apply --ignore-whitespace app035.patch; fi)
+            # jvm 库加两个堆遍历接口（Java 游戏的金手指要用）
+            (cd ../.. && curl -sSfL https://static.crates.io/crates/jvm/jvm-0.8.3.crate | tar xz && mv jvm-0.8.3 jvm && git apply --verbose wipi-translate/jvm-full.patch && grep -q set_call_hook jvm/src/lib.rs)
+            printf '\n[patch.crates-io]\njvm = { path = "../../jvm" }\n' >> Cargo.toml
+            rm -f Cargo.lock
+          } 2>&1 | tee "$LOGDIR/01b-app.log"
 
       - uses: actions/setup-java@v5
         with:
@@ -148,11 +153,11 @@ jobs:
           APK=android/app/build/outputs/apk/debug/app-debug.apk
           cp "$LOGDIR/build.log" "$GITHUB_WORKSPACE/build.log" 2>/dev/null || echo "no build.log" > "$GITHUB_WORKSPACE/build.log"
           files=("$GITHUB_WORKSPACE/build.log")
-          if [ -f "$APK" ]; then cp "$APK" "$GITHUB_WORKSPACE/wipi-translate.apk"; files+=("$GITHUB_WORKSPACE/wipi-translate.apk"); fi
-          gh release delete apk-latest --yes --cleanup-tag -R "${{ github.repository }}" 2>/dev/null || true
-          gh release create apk-latest "${files[@]}" -R "${{ github.repository }}" --prerelease \
-            --title "APK (run ${{ github.run_number }}, ${{ job.status }})" \
-            --notes "构建结果: ${{ job.status }}。wipi-translate.apk 是安装包，build.log 是日志（错误在前）。" \
+          if [ -f "$APK" ]; then cp "$APK" "$GITHUB_WORKSPACE/wipi-translate-035.apk"; files+=("$GITHUB_WORKSPACE/wipi-translate-035.apk"); fi
+          gh release delete apk-035 --yes --cleanup-tag -R "${{ github.repository }}" 2>/dev/null || true
+          gh release create apk-035 "${files[@]}" -R "${{ github.repository }}" --prerelease \
+            --title "APK wie-0.3.5 (run ${{ github.run_number }}, ${{ job.status }})" \
+            --notes "构建结果: ${{ job.status }}。wipi-translate-035.apk 是安装包，build.log 是日志（错误在前）。" \
             --target "${{ github.sha }}"
 
       # 附带上传一份日志到 Artifacts；配额满时会失败，但不影响整体结果

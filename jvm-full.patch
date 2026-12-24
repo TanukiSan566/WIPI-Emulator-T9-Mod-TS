@@ -1,0 +1,95 @@
+diff --git a/jvm/src/call_hook.rs b/jvm/src/call_hook.rs
+new file mode 100644
+index 0000000..b037504
+--- /dev/null
++++ b/jvm/src/call_hook.rs
+@@ -0,0 +1,26 @@
++use alloc::{boxed::Box, sync::Arc};
++
++use parking_lot::RwLock;
++
++use crate::{JavaValue, Jvm, Result};
++
++/// What a [`CallHook`] did with a method call.
++pub enum HookAction {
++    /// Run the method with these arguments.
++    Run(Box<[JavaValue]>),
++    /// Skip the method (only for `void` methods).
++    Skip,
++}
++
++/// Observer of Java method calls, used to replace text a title draws with its own glyph code.
++#[async_trait::async_trait]
++pub trait CallHook: Send + Sync {
++    fn wants(&self, class: &str, name: &str, descriptor: &str) -> bool;
++    async fn call(&self, jvm: &Jvm, class: &str, name: &str, descriptor: &str, args: Box<[JavaValue]>) -> Result<HookAction>;
++}
++
++pub(crate) static HOOK: RwLock<Option<Arc<dyn CallHook>>> = RwLock::new(None);
++
++pub fn set_call_hook(hook: Option<Arc<dyn CallHook>>) {
++    *HOOK.write() = hook;
++}
+diff --git a/jvm/src/jvm.rs b/jvm/src/jvm.rs
+index 79c1276..f1f11e1 100644
+--- a/jvm/src/jvm.rs
++++ b/jvm/src/jvm.rs
+@@ -571,6 +571,18 @@ impl Jvm {
+         self.inner.classes.read().contains_key(class_name)
+     }
+ 
++    /// Names of every loaded class, for heap inspection (cheat search).
++    pub fn class_names(&self) -> alloc::vec::Vec<String> {
++        self.inner.classes.read().keys().cloned().collect()
++    }
++
++    /// Every live object, sorted by identity, for heap inspection (cheat search).
++    pub fn heap_objects(&self) -> alloc::vec::Vec<Arc<dyn ClassInstance>> {
++        let mut objects: alloc::vec::Vec<_> = self.inner.all_objects.read().iter().cloned().collect();
++        objects.sort_by_key(|x| x.identity());
++        objects
++    }
++
+     pub fn get_class(&self, class_name: &str) -> Option<Class> {
+         self.inner.classes.read().get(class_name).cloned()
+     }
+@@ -1240,6 +1252,19 @@ impl Jvm {
+         let thread_id = (self.inner.get_current_thread_id)();
+         let method = resolved.method();
+ 
++        let mut args = args;
++        let hook = crate::call_hook::HOOK.read().clone();
++        if let Some(hook) = hook {
++            let class = resolved.class().definition.name();
++            let (name, descriptor) = (method.name(), method.descriptor());
++            if hook.wants(&class, &name, &descriptor) {
++                match hook.call(self, &class, &name, &descriptor, args).await? {
++                    crate::HookAction::Run(new_args) => args = new_args,
++                    crate::HookAction::Skip => return Ok(JavaValue::Void),
++                }
++            }
++        }
++
+         let synchronized_object = method
+             .access_flags()
+             .contains(MethodAccessFlags::SYNCHRONIZED)
+diff --git a/jvm/src/lib.rs b/jvm/src/lib.rs
+index 51e31b8..bd8ac61 100644
+--- a/jvm/src/lib.rs
++++ b/jvm/src/lib.rs
+@@ -4,6 +4,7 @@ extern crate alloc;
+ mod array_class_definition;
+ mod array_class_instance;
+ mod as_any;
++mod call_hook;
+ mod class_definition;
+ mod class_instance;
+ mod class_loader;
+@@ -32,6 +33,7 @@ pub trait JvmCallback: Sync + Send {
+ }
+ 
+ pub use self::{
++    call_hook::{CallHook, HookAction, set_call_hook},
+     array_class_definition::ArrayClassDefinition,
+     array_class_instance::{ArrayClassInstance, ArrayElement},
+     class_definition::ClassDefinition,
