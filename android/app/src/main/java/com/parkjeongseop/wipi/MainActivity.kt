@@ -27,6 +27,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -1258,6 +1260,11 @@ class MainActivity : ComponentActivity() {
                                     add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game) })
                                     add(GameMenuEntry(stringResource(R.string.action_delete), danger = true, dividerBefore = true) { deleteTarget = game })
                                 }
+                                // 菜单比屏幕高时会滚动：按键移动选中项后要把它滚进可见范围，否则光标跑到屏幕外
+                                val itemViews = remember(entries.size) { List(entries.size) { BringIntoViewRequester() } }
+                                LaunchedEffect(menuIndex, menuTarget) {
+                                    if (menuTarget?.id == game.id) runCatching { itemViews.getOrNull(menuIndex)?.bringIntoView() }
+                                }
                                 DropdownMenu(
                                     expanded = menuTarget?.id == game.id,
                                     onDismissRequest = { menuTarget = null },
@@ -1297,7 +1304,7 @@ class MainActivity : ComponentActivity() {
                                         DropdownMenuItem(
                                             text = { Text(e.label, color = if (e.danger) MaterialTheme.colorScheme.error else Color.Unspecified) },
                                             leadingIcon = if (e.checked != null) { { if (e.checked) Icon(Icons.Filled.Check, null) else Spacer(Modifier.size(24.dp)) } } else null,
-                                            modifier = Modifier.background(if (i == menuIndex) MaterialTheme.colorScheme.primaryContainer else Color.Transparent),
+                                            modifier = Modifier.bringIntoViewRequester(itemViews[i]).background(if (i == menuIndex) MaterialTheme.colorScheme.primaryContainer else Color.Transparent),
                                             onClick = {
                                                 // 刚弹出的 350ms 内的点击一律忽略：防止长按的尾巴误点中菜单项
                                                 if (android.os.SystemClock.uptimeMillis() - menuOpenedAt[0] >= 350L) { menuTarget = null; e.run() }

@@ -1,0 +1,121 @@
+diff --git a/wie-core-arm-aot/src/lib.rs b/wie-core-arm-aot/src/lib.rs
+index 9208eb7..f1b6c8e 100644
+--- a/wie-core-arm-aot/src/lib.rs
++++ b/wie-core-arm-aot/src/lib.rs
+@@ -122,6 +122,9 @@ pub struct RunFrame {
+     pub end: u32,
+     pub fault_address: u32,
+     pub scratch: u32,
++    /// Instructions compiled code may still run through loop back edges before it must return to the
++    /// dispatcher, so a guest thread spinning inside one region is still preempted.
++    pub budget: u32,
+ }
+ 
+ /// The owning guest page directory entry. Generated code reads the nullable page pointer at offset zero.
+@@ -197,7 +200,7 @@ mod tests {
+ 
+     #[test]
+     fn generated_code_frame_has_a_fixed_plain_data_layout() {
+-        assert_eq!(size_of::<RunFrame>(), 80);
++        assert_eq!(size_of::<RunFrame>(), 84);
+         assert_eq!(align_of::<RunFrame>(), 4);
+         assert_eq!(offset_of!(RunFrame, regs), 0);
+         assert_eq!(offset_of!(RunFrame, cpsr), 64);
+diff --git a/wie-core-arm-native/src/codegen.rs b/wie-core-arm-native/src/codegen.rs
+index 5515912..935d05d 100644
+--- a/wie-core-arm-native/src/codegen.rs
++++ b/wie-core-arm-native/src/codegen.rs
+@@ -447,7 +447,12 @@ impl Emitter<'_> {
+                 let value = self.builder.ins().iconst(types::I32, i64::from(pc));
+                 self.store_register(&Reg::PC, value);
+             }
+-            self.builder.ins().jump(target.unwrap_or(self.dispatch), &[]);
++            match target {
++                Some(block) if pc <= self.pc => self.back_edge(pc, block),
++                _ => {
++                    self.builder.ins().jump(target.unwrap_or(self.dispatch), &[]);
++                }
++            }
+         } else {
+             let next = match next {
+                 Some(NextPc::Exchange(value)) => {
+@@ -467,6 +472,29 @@ impl Emitter<'_> {
+         }
+     }
+ 
++    /// A loop iteration costs the loop's length. When the budget runs out, publish the loop head and leave.
++    fn back_edge(&mut self, pc: u32, target: Block) {
++        let size = if self.thumb { 2 } else { 4 };
++        let cost = i64::from((self.pc - pc) / size + 1);
++        let budget = self.load_frame(offset_of!(RunFrame, budget));
++        let exhausted = self.builder.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, budget, cost);
++        let leave = self.builder.create_block();
++        let stay = self.builder.create_block();
++        self.builder.ins().brif(exhausted, leave, &[], stay, &[]);
++
++        self.builder.switch_to_block(leave);
++        let zero = self.builder.ins().iconst(types::I32, 0);
++        self.store_frame(offset_of!(RunFrame, budget), zero);
++        let head = self.builder.ins().iconst(types::I32, i64::from(pc));
++        self.store_register(&Reg::PC, head);
++        self.builder.ins().jump(self.dispatch, &[]);
++
++        self.builder.switch_to_block(stay);
++        let remaining = self.builder.ins().iadd_imm_s(budget, -cost);
++        self.store_frame(offset_of!(RunFrame, budget), remaining);
++        self.builder.ins().jump(target, &[]);
++    }
++
+     fn pc_write(&mut self, value: Value, exchange: bool) -> NextPc {
+         if exchange {
+             NextPc::Exchange(value)
+diff --git a/wie-core-arm/src/engine/arm32_cpu.rs b/wie-core-arm/src/engine/arm32_cpu.rs
+index d2d99ed..727dbf5 100644
+--- a/wie-core-arm/src/engine/arm32_cpu.rs
++++ b/wie-core-arm/src/engine/arm32_cpu.rs
+@@ -86,12 +86,17 @@ impl Arm32CpuEngine {
+     }
+ }
+ 
++/// Loop instructions compiled code may run in one `run` call before the thread has to yield. Compiled code
++/// does not count toward `count`, so without this a guest busy-wait never lets another guest thread run.
++const COMPILED_LOOP_BUDGET: u32 = 200_000;
++
+ impl ArmEngine for Arm32CpuEngine {
+     fn run(&mut self, end: u32, count: u32) -> Result<EngineRunResult> {
+         if let Some(aot) = &mut self.aot {
+             aot.poll_recompilations();
+         }
+         let mut budget_consumed = 0;
++        let mut compiled_budget = COMPILED_LOOP_BUDGET;
+         let mut interpret_one = false;
+         let mut lookup_entry = true;
+         let stop_reason = loop {
+@@ -109,6 +114,10 @@ impl ArmEngine for Arm32CpuEngine {
+                 break EngineStopReason::End;
+             }
+ 
++            if compiled_budget == 0 {
++                budget_consumed = count;
++            }
++
+             if budget_consumed == count {
+                 break EngineStopReason::Yield;
+             }
+@@ -129,6 +138,7 @@ impl ArmEngine for Arm32CpuEngine {
+                         regs: core::array::from_fn(|index| self.cpu.reg_get(Mode::User, index as u8)),
+                         cpsr,
+                         end,
++                        budget: compiled_budget,
+                         ..RunFrame::default()
+                     };
+                     let result = {
+@@ -150,6 +160,8 @@ impl ArmEngine for Arm32CpuEngine {
+                         self.cpu.reg_set(Mode::User, index as u8, value);
+                     }
+                     self.cpu.reg_set(Mode::User, reg::CPSR, frame.cpsr);
++                    // Each entry costs at least one, so loops that bounce between regions also run out.
++                    compiled_budget = frame.budget.saturating_sub(1);
+                     if exit == CompiledExit::GuestFault {
+                         return Err(WieError::InvalidMemoryAccess(frame.fault_address));
+                     }

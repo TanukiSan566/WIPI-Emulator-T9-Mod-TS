@@ -1,0 +1,11 @@
+补丁：覆盖到仓库根目录（基于提交 f9949bd），提交后由 GitHub Actions 重新打包 APK。
+
+1. patches035/14-aot-budget.patch（新增）
+   修 ZEEK 停在 Now Loading。原因：即时编译出来的代码里，循环不计指令数，
+   一个线程原地等待时一直不让出，负责加载的线程没机会运行。
+   改法：编译代码每轮循环扣额度，用完就让出线程。
+
+2. android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt（覆盖）
+   修长按菜单里按上下键时，选中项跑到屏幕外、列表不跟着滚动。
+
+本补丁不包含：原文扫描/导出的乱码过滤改动。
