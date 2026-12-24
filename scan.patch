@@ -1,6 +1,76 @@
+diff --git a/rust/wipi_translate/src/scan.rs b/rust/wipi_translate/src/scan.rs
+index 0350b30..eb71fef 100644
 --- a/rust/wipi_translate/src/scan.rs
 +++ b/rust/wipi_translate/src/scan.rs
-@@ -179,6 +179,10 @@
+@@ -208,6 +208,47 @@ fn exact_text(bytes: &[u8]) -> Option<String> {
+     ok.then(|| text.into_owned())
+ }
+ 
++/// `data[from..to]` 前面（或开头）的长度字节正好声明了一段完整文字，而后面紧接着一个可见 ASCII（脚本指令）时，返回文字真正的结尾。
++/// NUL 结尾的串不动（那是 C 字符串，长度由 NUL 决定）；多出的字节里有 `% $ < >` 等控制符记号时也不动。
++fn declared_end(data: &[u8], from: usize, to: usize) -> usize {
++    // 制表/换行处断开的是文本文件里的一行，末尾字符是正文
++    if to >= data.len() || matches!(data[to], 0 | b'\t' | b'\n' | b'\r') {
++        return to;
++    }
++    // 长度 < 0x20 时长度字节在串外；否则它被当成可见字符并进了串首
++    let outside = from.checked_sub(1).map(|at| (from, data[at] as usize)).filter(|&(_, len)| len < 0x20);
++    // 长度正好是换行/制表/空格这些字节时，它同样会并进串首
++    let inside = data.get(from).filter(|b| b.is_ascii_graphic() || b.is_ascii_whitespace()).map(|&len| (from + 1, len as usize));
++    for (start, len) in [outside, inside].into_iter().flatten() {
++        let end = start + len;
++        // 多出来的部分：指令字节，后面最多再带两个解出来不是韩文的字节对（如 `S` + FD E8）
++        if len < 4 || end >= to || to - end > 5 {
++            continue;
++        }
++        let tail = &data[end..to];
++        let noise = !EUC_KR.decode(&tail[1..]).0.chars().any(is_hangul);
++        // 句号/问号/叹号和控制符记号按正文处理；能和前面配对的右括号、引号也是正文
++        if !tail[0].is_ascii_graphic() || b".?!%$<>".contains(&tail[0]) || !noise {
++            continue;
++        }
++        let Some(text) = exact_text(&data[start..end]) else { continue };
++        if !closes_open_mark(&text, tail[0]) {
++            return end;
++        }
++    }
++    to
++}
++
++fn closes_open_mark(text: &str, mark: u8) -> bool {
++    let count = |c: char| text.matches(c).count();
++    match mark {
++        b')' => count('(') > count(')'),
++        b']' => count('[') > count(']'),
++        b'"' | b'\'' => count(mark as char) % 2 == 1,
++        _ => false,
++    }
++}
++
+ /// “1 字节长度 + 文字”首尾相接的一串：必须正好用完整段才算数，免得把句中的空格当成长度
+ fn length_chain(run: &[u8]) -> Option<Vec<String>> {
+     (0..run.len().min(4)).find_map(|start| {
+@@ -246,6 +287,11 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+     if to >= data.len() && !complete {
+         return;
+     }
++    // “1 字节长度 + 文字”后面紧跟脚本指令字节（`…?S`）时，按声明的长度截掉多出来的字节
++    let run_end = to;
++    let to = if mode == Mode::Static { declared_end(data, from, to) } else { to };
++    // 按长度截出来的结尾本身就是字符串边界
++    let cut = to < run_end;
+     if mode == Mode::Static {
+         let run = &data[from..to];
+         if let Some(parts) = length_chain(run) {
+@@ -263,12 +309,16 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+     // 独立字符串的边界：前面是 NUL（或「长度字节 + 前一个字符串的 NUL」/ 数据开头），后面是控制字符/NUL/数据结尾。
+     // 随机的二进制里偶然凑出 2~3 个常用字并不罕见（每 8MB 上千处），所以短的片段必须满足边界；够长（≥4 字）才不看边界。
+     let left_ok = from == 0 || data[from - 1] == 0 || (data[from - 1] < 0x20 && (from < 2 || data[from - 2] == 0));
+-    let right_ctrl = to >= data.len() || data[to] < 0x20;
+-    let right_nul = to >= data.len() || data[to] == 0;
++    let right_ctrl = cut || to >= data.len() || data[to] < 0x20;
++    let right_nul = cut || to >= data.len() || data[to] == 0;
+     let clean = rare * 10 <= common;
      let strong = clean && (common >= 4 || (common >= 2 && left_ok && right_ctrl));
      let single = mode == Mode::Static && common == 1 && rare == 0 && left_ok && right_nul && to - from <= 40;
      if !(strong || single) {
@@ -11,7 +81,7 @@
          return;
      }
      let (text, _, bad) = EUC_KR.decode(&data[from..to]);
-@@ -188,6 +192,137 @@
+@@ -278,6 +328,137 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      }
  }
  
@@ -149,7 +219,7 @@
  /// UTF-8（含 Java `readUTF` 的修改版 UTF-8）里的韩文。只认「音节 + ASCII 可见字符」，随机数据几乎不会凑出来。
  pub fn scan_utf8(data: &[u8], out: &mut Vec<String>) {
      let n = data.len();
-@@ -408,6 +543,7 @@
+@@ -498,6 +679,7 @@ pub fn scan_memory(data: &[u8], out: &mut Vec<String>) {
          }
      }
      out.append(&mut loose);
@@ -157,7 +227,7 @@
  }
  
  /// 不带条数的偏移表：开头就是一串递增的 u16 偏移，第一个偏移正好是表长
-@@ -478,10 +614,15 @@
+@@ -568,10 +750,15 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
      if scan_class(data, out) {
          return;
      }
@@ -173,7 +243,7 @@
      if depth < 3 {
          for view in inflated_views(data) {
              scan_entry(&view, depth + 1, out);
-@@ -493,6 +634,7 @@
+@@ -583,6 +770,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
  pub fn game_strings(game: &[u8]) -> Vec<String> {
      let mut out = Vec::new();
      scan_entry(game, 0, &mut out);
@@ -181,10 +251,42 @@
      let mut seen = HashSet::new();
      out.retain(|s| seen.insert(s.clone()));
      out
-@@ -635,6 +777,62 @@
+@@ -602,6 +790,30 @@ mod tests {
+         out
      }
  
++    #[test]
++    fn opcode_byte_after_a_length_prefixed_line_is_dropped() {
++        for line in ["공격한다고 한건가?", "무슨 일이야?!!", "그게 뭐죠?"] {
++            let mut data = vec![1u8, euc(line).len() as u8];
++            data.extend(euc(line));
++            data.extend([b'S', 0xfd, 0xe8, 2]);
++            assert_eq!(found(&data, Mode::Static), vec![line.to_string()]);
++        }
++        // 文本文件里的一行：末尾数字是正文
++        let row = euc("\n지원물품전달4\t8");
++        assert!(found(&row, Mode::Static).iter().any(|s| s.trim() == "지원물품전달4"));
++        // 短名字截掉指令字节后仍要保留
++        let mut data = vec![9u8];
++        data.extend(euc("해적섬3-2"));
++        data.extend(*b"((\x04\x07");
++        assert_eq!(found(&data, Mode::Static), vec!["해적섬3-2".to_string()]);
++        // NUL 结尾的串里，末尾的字母是正文
++        let line = "당신의 등급은 S";
++        let mut data = vec![0u8, (euc(line).len() - 1) as u8];
++        data.extend(euc(line));
++        data.push(0);
++        assert!(found(&data, Mode::Static).iter().any(|s| s == line));
++    }
++
      #[test]
+     fn short_standalone_words_are_found_in_game_files() {
+         let mut data = vec![0u8, 1, 2, 0];
+@@ -724,6 +936,62 @@ mod tests {
+         assert!(out.iter().any(|s| s == "스킬 포인트가 부족합니다"), "{out:?}");
+     }
+ 
++    #[test]
 +    fn newline_separated_text_files_become_one_entry_per_line() {
 +        let lines = ["롱소드", "불꽃속성의 검.", "예"];
 +        assert_eq!(game_strings(&euc(&format!("\n{}\r\n", lines.join("\n")))), lines.to_vec());
@@ -240,7 +342,6 @@
 +        assert!(game_strings(&data).iter().any(|s| s.starts_with("잘 알겠습니다.")), "{:?}", game_strings(&data));
 +    }
 +
-+    #[test]
+     #[test]
      fn offset_table_without_a_count() {
          let parts = ["세율이 너무 높습니다.", "공해와 건강", "시작", "종료"];
-         let mut at = parts.len() * 2;

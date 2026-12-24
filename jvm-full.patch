@@ -93,3 +93,147 @@ index 51e31b8..bd8ac61 100644
      array_class_definition::ArrayClassDefinition,
      array_class_instance::{ArrayClassInstance, ArrayElement},
      class_definition::ClassDefinition,
+diff --git a/jvm/src/monitor.rs b/jvm/src/monitor.rs
+--- a/jvm/src/monitor.rs
++++ b/jvm/src/monitor.rs
+@@ -14,6 +14,10 @@
+     next_waiter_id: u64,
+     waiters: VecDeque<MonitorWaiter>,
+     active_waits: usize,
++    /// Threads blocked on entry, oldest first. A released monitor goes to the front one, so a thread
++    /// that exits and re-enters straight away cannot keep the others out.
++    entry_queue: VecDeque<u64>,
++    next_ticket: u64,
+ }
+ 
+ struct MonitorWaiter {
+@@ -49,6 +53,8 @@
+                 next_waiter_id: 0,
+                 waiters: VecDeque::new(),
+                 active_waits: 0,
++                entry_queue: VecDeque::new(),
++                next_ticket: 0,
+             }),
+             entry_event: Event::new(),
+         }
+@@ -56,25 +62,40 @@
+ 
+     pub(crate) fn is_active(&self) -> bool {
+         let state = self.state.lock();
+-        state.owner.is_some() || state.active_waits != 0
++        state.owner.is_some() || state.active_waits != 0 || !state.entry_queue.is_empty()
+     }
+ 
+     pub(crate) async fn enter(self: &Arc<Self>, thread_id: u64) {
++        let ticket = {
++            let mut state = self.state.lock();
++            match state.owner {
++                Some(owner) if owner == thread_id => {
++                    state.depth += 1;
++                    return;
++                }
++                None if state.entry_queue.is_empty() => {
++                    state.owner = Some(thread_id);
++                    state.depth = 1;
++                    return;
++                }
++                _ => {}
++            }
++            let ticket = state.next_ticket;
++            state.next_ticket = ticket.wrapping_add(1);
++            state.entry_queue.push_back(ticket);
++            ticket
++        };
++        let _queued = Queued { monitor: self, ticket };
++
+         loop {
+             let listener = self.entry_event.listen();
+             {
+                 let mut state = self.state.lock();
+-                match state.owner {
+-                    None => {
+-                        state.owner = Some(thread_id);
+-                        state.depth = 1;
+-                        return;
+-                    }
+-                    Some(owner) if owner == thread_id => {
+-                        state.depth += 1;
+-                        return;
+-                    }
+-                    Some(_) => {}
++                if state.owner.is_none() && state.entry_queue.front() == Some(&ticket) {
++                    state.entry_queue.pop_front();
++                    state.owner = Some(thread_id);
++                    state.depth = 1;
++                    return;
+                 }
+             }
+             listener.await;
+@@ -98,7 +119,7 @@
+         };
+ 
+         if released {
+-            self.entry_event.notify(1);
++            self.entry_event.notify(usize::MAX);
+         }
+         Ok(())
+     }
+@@ -127,7 +148,7 @@
+             (waiter_id, depth)
+         };
+ 
+-        self.entry_event.notify(1);
++        self.entry_event.notify(usize::MAX);
+ 
+         Ok((
+             MonitorWait {
+@@ -165,6 +186,23 @@
+     }
+ }
+ 
++/// Leaves the entry queue if `enter` is dropped before it gets the monitor.
++struct Queued<'a> {
++    monitor: &'a Monitor,
++    ticket: u64,
++}
++
++impl Drop for Queued<'_> {
++    fn drop(&mut self) {
++        let mut state = self.monitor.state.lock();
++        if let Some(position) = state.entry_queue.iter().position(|&ticket| ticket == self.ticket) {
++            state.entry_queue.remove(position);
++            drop(state);
++            self.monitor.entry_event.notify(usize::MAX);
++        }
++    }
++}
++
+ impl MonitorWait {
+     pub(crate) async fn wait(mut self) {
+         (&mut self.listener).await;
+@@ -237,6 +275,25 @@
+     }
+ 
+     #[tokio::test]
++    async fn a_thread_that_re_enters_at_once_queues_behind_a_blocked_one() {
++        let monitor = Arc::new(Monitor::new());
++        monitor.enter(1).await;
++        let contender = {
++            let monitor = monitor.clone();
++            tokio::spawn(async move {
++                monitor.enter(2).await;
++                monitor.exit(2).unwrap();
++            })
++        };
++        tokio::time::sleep(Duration::from_millis(10)).await;
++
++        monitor.exit(1).unwrap();
++        monitor.enter(1).await;
++        assert!(contender.is_finished());
++        monitor.exit(1).unwrap();
++    }
++
++    #[tokio::test]
+     async fn wait_releases_and_restores_the_full_reentrancy_depth() {
+         let monitor = Arc::new(Monitor::new());
+         monitor.enter(1).await;
