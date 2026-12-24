@@ -68,6 +68,17 @@ pub fn strip_file_residue(s: &str) -> &str {
 
 /// 整句后面粘了一个乱字（`…없습니다.쬀`）：去掉，否则干净的那句会被当成它的“半句话”滤掉
 pub fn trim_stray_tail(s: &str) -> &str {
+    // 句末标点后粘了一个字母或 빛/終（`…하오.x`、`응, 여기.빛`）：是下一条记录的首字节
+    let mut end = s.chars().rev();
+    if let (Some(last), Some('.' | '?' | '!')) = (end.next(), end.next())
+        && (last.is_ascii_alphabetic() || matches!(last, '빛' | '終'))
+    {
+        let body = &s[..s.len() - last.len_utf8()];
+        // 标点前必须是韩文，避免误伤 `ver.A`、网址之类
+        if body.trim_end_matches(['.', '?', '!']).chars().next_back().is_some_and(is_hangul) {
+            return body;
+        }
+    }
     let mut tail = s.chars().rev();
     if let (Some(last), Some('.' | '?' | '!')) = (tail.next(), tail.next())
         && is_hangul(last)
@@ -773,5 +784,21 @@ mod perf {
         assert!(got.iter().any(|s| s == "정말로 이 게임을 끝내시겠습니까?"));
         assert!(got.len() < 80, "too noisy: {}", got.len());
         assert!(ms < 20_000, "too slow: {ms} ms");
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::trim_stray_tail as t;
+
+    #[test]
+    fn single_stray_letter_after_korean_punctuation_is_removed() {
+        assert_eq!(t("후후. 항복하시지.v"), "후후. 항복하시지.");
+        assert_eq!(t("이것은 무엇이지???G"), "이것은 무엇이지???");
+        assert_eq!(t("응, 여기.빛"), "응, 여기.");
+        assert_eq!(t("ver.A"), "ver.A");
+        assert_eq!(t("3.x"), "3.x");
+        assert_eq!(t("파일.cd"), "파일.cd");
+        assert_eq!(t("눈부신 빛"), "눈부신 빛");
     }
 }
