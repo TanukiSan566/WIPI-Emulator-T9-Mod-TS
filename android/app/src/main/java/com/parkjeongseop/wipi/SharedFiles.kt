@@ -485,6 +485,7 @@ object GameProfiles {
     fun apply(context: Context, settings: Settings, entry: GameEntry): File? {
         WipiNative.nativeSetGameProfile("") // 清掉上一个游戏的规则
         try {
+            copyVnetPatches(context)
             val shared = if (SharedFiles.hasAccess(context)) File(SharedFiles.root(), DIR).also { copyBundled(context, it) } else null
             // 没有存储权限时直接用安装包自带的规则
             val root = shared ?: File(context.cacheDir, DIR).also { it.deleteRecursively(); copyBundled(context, it) }
@@ -503,6 +504,22 @@ object GameProfiles {
             AppLog.e("profile: load failed", e)
         }
         return null
+    }
+
+    /** 安装包自带的单游戏联网补丁放进 共享文件夹/vnet/；已有的文件不覆盖 */
+    private fun copyVnetPatches(context: Context) {
+        if (!SharedFiles.hasAccess(context)) return
+        try {
+            val dir = File(SharedFiles.root(), "vnet").apply { mkdirs() }
+            for (name in context.assets.list("vnet").orEmpty()) {
+                // 用户可能按旧说明放在共享文件夹根目录，那份优先级较低，一并视为已有
+                val out = File(dir, name)
+                if (out.exists() || File(SharedFiles.root(), name).exists()) continue
+                context.assets.open("vnet/$name").use { input -> out.outputStream().use { input.copyTo(it) } }
+            }
+        } catch (e: Exception) {
+            AppLog.w("vnet: copy bundled patches failed: $e")
+        }
     }
 
     private fun copyBundled(context: Context, root: File) {

@@ -148,4 +148,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     // 本机离线翻译（韩→中等，语言包每个约 30MB，首次使用时下载）。需要 Google Play 服务；没有时自动改用在线翻译。
     implementation("com.google.mlkit:translate:17.0.3")
+    // 导入 RAR（仅 RAR4）游戏包用；ALZ 是自带解析
+    implementation("com.github.junrar:junrar:7.5.5")
 }

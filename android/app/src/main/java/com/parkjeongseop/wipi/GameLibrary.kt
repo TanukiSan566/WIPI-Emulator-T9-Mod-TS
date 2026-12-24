@@ -66,8 +66,17 @@ class GameLibrary(context: Context) {
 
     /** SAF Uri에서 게임을 임포트 (복사 + 표지/이름 추출·캐시). 실패 시 null. */
     fun importGame(uri: Uri): GameEntry? {
-        val filename = queryDisplayName(uri) ?: uri.lastPathSegment ?: "game.zip"
-        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        val sourceName = queryDisplayName(uri) ?: uri.lastPathSegment ?: "game.zip"
+        val source = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        // ALZ/RAR 先解包成 zip，之后和普通游戏包一样处理
+        val converted = try {
+            ArchiveConvert.toZip(source)
+        } catch (e: Exception) {
+            AppLog.e("unpack failed: $sourceName", e)
+            return null
+        }
+        val bytes = converted ?: source
+        val filename = if (converted != null) sourceName.substringBeforeLast('.') + ".zip" else sourceName
 
         val id = UUID.randomUUID().toString()
         val dir = File(root, id).apply { mkdirs() }
@@ -85,11 +94,23 @@ class GameLibrary(context: Context) {
                 .put("name", name)
                 .put("filename", filename)
                 .put("declaredScreen", WipiNative.nativeGameScreen(bytes))
+                .apply { if (converted != null) put("sourceName", sourceName).put("sourceSize", source.size.toLong()) }
                 .toString()
         )
 
         return load(dir)
     }
+
+    /** 从 ALZ/RAR 解包导入过的原文件（文件名，大小），文件夹扫描时用来跳过 */
+    fun unpackedSources(): List<Pair<String, Long>> =
+        root.listFiles().orEmpty().mapNotNull { dir ->
+            try {
+                val meta = JSONObject(File(dir, "meta.json").readText())
+                if (meta.has("sourceName")) meta.getString("sourceName") to meta.getLong("sourceSize") else null
+            } catch (e: Exception) {
+                null
+            }
+        }
 
     /** 화면 크기 설정을 저장 (meta.json의 다른 항목은 유지) */
     fun setScreenMode(entry: GameEntry, mode: Int) = updateMeta(entry) { it.put("screenMode", mode) }

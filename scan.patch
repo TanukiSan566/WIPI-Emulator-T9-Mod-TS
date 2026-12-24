@@ -1,5 +1,5 @@
 diff --git a/rust/wipi_translate/src/export.rs b/rust/wipi_translate/src/export.rs
-index 56daa54..57b848b 100644
+index 56daa54..0f936cd 100644
 --- a/rust/wipi_translate/src/export.rs
 +++ b/rust/wipi_translate/src/export.rs
 @@ -49,6 +49,12 @@ fn is_glyph_noise(s: &str) -> bool {
@@ -24,7 +24,7 @@ index 56daa54..57b848b 100644
              index.push(s.clone());
              stats.recorded += 1;
          }
-@@ -92,7 +98,7 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
+@@ -92,10 +98,10 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
      let mut suspects: Vec<String> = Vec::new();
      for (list, is_memory) in [(&from_game, false), (&from_memory, true)] {
          for (orig, key) in list {
@@ -32,7 +32,11 @@ index 56daa54..57b848b 100644
 +            if !key.chars().any(is_hangul) || is_filler(key) || seen.contains(orig) || (is_memory && is_proper_prefix(key)) {
                  continue;
              }
-             if scan::is_suspect_short(key) && !trusted.contains(key) && !trusted.contains(orig) {
+-            if scan::is_suspect_short(key) && !trusted.contains(key) && !trusted.contains(orig) {
++            if (scan::is_suspect_short(key) && !trusted.contains(key) && !trusted.contains(orig)) || (scan::is_noise(key) && !recorded.contains(key)) {
+                 suspects.push(key.clone());
+                 continue;
+             }
 @@ -115,7 +121,7 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
      fs::create_dir_all(cache_dir(data_dir))?;
      let lines: Vec<String> = index.iter().map(|s| escape(s)).collect();
@@ -57,7 +61,7 @@ index 56daa54..57b848b 100644
      fn renumber_drops_old_noise_and_keeps_translations() {
          let dir = std::env::temp_dir().join(format!("wipi_renum_{}", std::process::id()));
 diff --git a/rust/wipi_translate/src/scan.rs b/rust/wipi_translate/src/scan.rs
-index 0350b30..ab161e8 100644
+index 0350b30..a1ed2da 100644
 --- a/rust/wipi_translate/src/scan.rs
 +++ b/rust/wipi_translate/src/scan.rs
 @@ -118,9 +118,12 @@ fn structured_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
@@ -74,7 +78,35 @@ index 0350b30..ab161e8 100644
              out.extend(parts);
          }
      }
-@@ -208,9 +211,68 @@ fn exact_text(bytes: &[u8]) -> Option<String> {
+@@ -137,6 +140,27 @@ pub fn is_suspect_short(s: &str) -> bool {
+     (1..=3).contains(&h.len()) && h.iter().any(|&c| !crate::common::COMMON.contains(c))
+ }
+ 
++/// 叠字拟声词里常见的音节：`하하하하하하` `으아아아아아` 是台词，不算乱码
++const ONOMATOPOEIA: &str = "하호후히흐헤해크쿠큭킥끄끼까깔아어오우으이야와악억흑엉앙음뚜띠두둥쾅펑삐쉬슈빠바파타다따라랄룰쿵탕휙척싹꺅꽥";
++
++/// 图片/字库数据被解成字的两种典型样子：同一个字连着重复很多次（`업업업업업업`）；
++/// 很短的串里字母和生僻字粘在一起（`e댁` `w뼁겡`）。命中的进“可疑”文件，不是直接丢掉。
++pub fn is_noise(s: &str) -> bool {
++    let cs: Vec<char> = s.chars().collect();
++    let mut run = 1;
++    for w in cs.windows(2) {
++        run = if w[0] == w[1] && is_hangul(w[0]) && !ONOMATOPOEIA.contains(w[0]) { run + 1 } else { 1 };
++        if run >= 6 {
++            return true;
++        }
++    }
++    let hangul = cs.iter().filter(|&&c| is_hangul(c)).count();
++    if cs.len() > 10 || !(1..=4).contains(&hangul) || cs.contains(&' ') || cs.contains(&'%') || !cs.iter().any(char::is_ascii_alphabetic) {
++        return false;
++    }
++    cs.iter().any(|&c| is_hangul(c) && !crate::common::COMMON.contains(c)) || (hangul == 1 && cs[0].is_ascii_lowercase())
++}
++
+ /// 长片段里常用字太少：是把图片/音效数据解成了字
+ fn mostly_rare(s: &str) -> bool {
+     let (mut total, mut common) = (0, 0);
+@@ -208,9 +232,68 @@ fn exact_text(bytes: &[u8]) -> Option<String> {
      ok.then(|| text.into_owned())
  }
  
@@ -145,7 +177,7 @@ index 0350b30..ab161e8 100644
          let (mut at, mut parts) = (start, Vec::new());
          while at < run.len() {
              let len = run[at] as usize;
-@@ -226,6 +288,15 @@ fn length_chain(run: &[u8]) -> Option<Vec<String>> {
+@@ -226,6 +309,15 @@ fn length_chain(run: &[u8]) -> Option<Vec<String>> {
      })
  }
  
@@ -161,7 +193,7 @@ index 0350b30..ab161e8 100644
  /// 文本表：u16 条数 n，接着 n+1 个递增的 u16 偏移（第一个紧跟在表后面），每两个偏移之间是一句
  fn offset_table(data: &[u8]) -> Option<Vec<String>> {
      let word = |at: usize| data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
-@@ -234,7 +305,7 @@ fn offset_table(data: &[u8]) -> Option<Vec<String>> {
+@@ -234,7 +326,7 @@ fn offset_table(data: &[u8]) -> Option<Vec<String>> {
      if offsets[0] != 4 + 2 * n || offsets.windows(2).any(|w| w[0] > w[1]) || offsets[n] > data.len() {
          return None;
      }
@@ -170,7 +202,7 @@ index 0350b30..ab161e8 100644
      (parts.len() * 2 >= n).then_some(parts)
  }
  
-@@ -246,9 +317,14 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+@@ -246,9 +338,14 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      if to >= data.len() && !complete {
          return;
      }
@@ -186,7 +218,7 @@ index 0350b30..ab161e8 100644
              out.extend(parts);
              return;
          }
-@@ -263,12 +339,16 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+@@ -263,12 +360,16 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      // 独立字符串的边界：前面是 NUL（或「长度字节 + 前一个字符串的 NUL」/ 数据开头），后面是控制字符/NUL/数据结尾。
      // 随机的二进制里偶然凑出 2~3 个常用字并不罕见（每 8MB 上千处），所以短的片段必须满足边界；够长（≥4 字）才不看边界。
      let left_ok = from == 0 || data[from - 1] == 0 || (data[from - 1] < 0x20 && (from < 2 || data[from - 2] == 0));
@@ -205,7 +237,7 @@ index 0350b30..ab161e8 100644
          return;
      }
      let (text, _, bad) = EUC_KR.decode(&data[from..to]);
-@@ -278,6 +358,137 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+@@ -278,6 +379,137 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      }
  }
  
@@ -343,7 +375,7 @@ index 0350b30..ab161e8 100644
  /// UTF-8（含 Java `readUTF` 的修改版 UTF-8）里的韩文。只认「音节 + ASCII 可见字符」，随机数据几乎不会凑出来。
  pub fn scan_utf8(data: &[u8], out: &mut Vec<String>) {
      let n = data.len();
-@@ -398,6 +609,169 @@ fn mostly_unusual(s: &str) -> bool {
+@@ -398,6 +630,169 @@ fn mostly_unusual(s: &str) -> bool {
  
  const MAX_PREFIXED: usize = 2000;
  
@@ -513,7 +545,7 @@ index 0350b30..ab161e8 100644
  /// 带长度前缀的字符串表：
  /// - `u16(小端) 字数 + UTF-16LE`：KTF/LGT 的 Java 写法游戏把字符串常量这样编进 `client.bin` / `binary.mod`；
  /// - `u16(大端) 字节数 + UTF-8`：`DataOutputStream.writeUTF` 写的语言资源。
-@@ -498,6 +872,7 @@ pub fn scan_memory(data: &[u8], out: &mut Vec<String>) {
+@@ -498,6 +893,7 @@ pub fn scan_memory(data: &[u8], out: &mut Vec<String>) {
          }
      }
      out.append(&mut loose);
@@ -521,7 +553,7 @@ index 0350b30..ab161e8 100644
  }
  
  /// 不带条数的偏移表：开头就是一串递增的 u16 偏移，第一个偏移正好是表长
-@@ -509,7 +884,7 @@ fn bare_offset_table(data: &[u8]) -> Option<Vec<String>> {
+@@ -509,7 +905,7 @@ fn bare_offset_table(data: &[u8]) -> Option<Vec<String>> {
          return None;
      }
      offsets.push(data.len());
@@ -530,7 +562,7 @@ index 0350b30..ab161e8 100644
      (parts.len() * 2 >= first / 2).then_some(parts)
  }
  
-@@ -568,10 +943,27 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+@@ -568,10 +964,27 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
      if scan_class(data, out) {
          return;
      }
@@ -558,7 +590,7 @@ index 0350b30..ab161e8 100644
      if depth < 3 {
          for view in inflated_views(data) {
              scan_entry(&view, depth + 1, out);
-@@ -583,6 +975,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+@@ -583,6 +996,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
  pub fn game_strings(game: &[u8]) -> Vec<String> {
      let mut out = Vec::new();
      scan_entry(game, 0, &mut out);
@@ -566,7 +598,7 @@ index 0350b30..ab161e8 100644
      let mut seen = HashSet::new();
      out.retain(|s| seen.insert(s.clone()));
      out
-@@ -602,6 +995,39 @@ mod tests {
+@@ -602,6 +1016,39 @@ mod tests {
          out
      }
  
@@ -606,7 +638,7 @@ index 0350b30..ab161e8 100644
      #[test]
      fn short_standalone_words_are_found_in_game_files() {
          let mut data = vec![0u8, 1, 2, 0];
-@@ -724,6 +1150,62 @@ mod tests {
+@@ -724,6 +1171,62 @@ mod tests {
          assert!(out.iter().any(|s| s == "스킬 포인트가 부족합니다"), "{out:?}");
      }
  
@@ -669,7 +701,7 @@ index 0350b30..ab161e8 100644
      #[test]
      fn offset_table_without_a_count() {
          let parts = ["세율이 너무 높습니다.", "공해와 건강", "시작", "종료"];
-@@ -789,6 +1271,145 @@ mod perf {
+@@ -789,6 +1292,145 @@ mod perf {
  
  #[cfg(test)]
  mod tail_tests {
@@ -815,3 +847,22 @@ index 0350b30..ab161e8 100644
      use super::trim_stray_tail as t;
  
      #[test]
+@@ -802,3 +1444,18 @@ mod tail_tests {
+         assert_eq!(t("눈부신 빛"), "눈부신 빛");
+     }
+ }
++
++#[cfg(test)]
++mod noise_tests {
++    use super::is_noise;
++
++    #[test]
++    fn repeated_and_glued_garbage_is_noise_but_real_lines_are_not() {
++        for bad in ["업업업업업업업업", "칵칵칵칵칵칵칵ㄼ칵칵", "e댁", "w뼁겡"] {
++            assert!(is_noise(bad), "{bad}");
++        }
++        for good in ["크하하하하하하", "으아아아아아아!", "Lv업", "HP회복", "%s님과", "d각성제", "희귀한 디바인몬은 좋아", "씨씨씨"] {
++            assert!(!is_noise(good), "{good}");
++        }
++    }
++}

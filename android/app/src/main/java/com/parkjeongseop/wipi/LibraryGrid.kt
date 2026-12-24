@@ -45,6 +45,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.delay
 
@@ -604,7 +607,15 @@ fun GameGrid(
 
 /** 包内有功能机游戏的特征文件才算游戏 */
 private fun looksLikeGame(context: Context, uri: Uri): Boolean =
-    context.contentResolver.openInputStream(uri)?.use { input ->
+    context.contentResolver.openInputStream(uri)?.use { raw ->
+        var input: InputStream = BufferedInputStream(raw)
+        input.mark(4)
+        val head = ByteArray(4)
+        val read = input.read(head)
+        input.reset()
+        if (read == 4 && ArchiveConvert.isArchive(head)) {
+            input = ByteArrayInputStream(ArchiveConvert.toZip(input.readBytes()) ?: return@use false)
+        }
         val zip = ZipInputStream(input)
         generateSequence { zip.nextEntry }.any {
             val n = it.name.lowercase()
@@ -616,6 +627,7 @@ private fun looksLikeGame(context: Context, uri: Uri): Boolean =
 /** 递归扫描文件夹并导入；已导入过的（同名同大小）跳过。返回 (导入, 跳过, 失败)。在后台线程调用。 */
 fun importFolder(context: Context, tree: Uri, library: GameLibrary, progress: (String) -> Unit): Triple<Int, Int, Int> {
     val known = library.list().map { it.filename to it.gameFile.length() }.toHashSet()
+    known.addAll(library.unpackedSources())
     var added = 0
     var skipped = 0
     var failed = 0
@@ -637,7 +649,7 @@ fun importFolder(context: Context, tree: Uri, library: GameLibrary, progress: (S
                         folders.add(id)
                         continue
                     }
-                    if (!name.endsWith(".zip", true) && !name.endsWith(".jar", true)) continue
+                    if (listOf(".zip", ".jar", ".alz", ".rar").none { name.endsWith(it, true) }) continue
                     val size = c.getLong(3)
                     if ((name to size) in known || size > 64L * 1024 * 1024) {
                         skipped++

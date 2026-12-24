@@ -1207,7 +1207,7 @@ class MainActivity : ComponentActivity() {
                             DropdownMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
                                 DropdownMenuItem(text = { Text(tr("添加游戏", "Add game")) }, onClick = {
                                     addMenu = false
-                                    picker.launch(arrayOf("application/zip", "application/java-archive", "application/octet-stream"))
+                                    picker.launch(GAME_MIME_TYPES)
                                 })
                                 DropdownMenuItem(text = { Text(tr("批量导入文件夹", "Import folder")) }, onClick = {
                                     addMenu = false
@@ -1249,7 +1249,7 @@ class MainActivity : ComponentActivity() {
                         onPlay = onPlay,
                         onMenu = { menuScreen = declaredScreen(it); menuTarget = it },
                         onImportFolder = { folderPicker.launch(null) },
-                        onAddGame = { picker.launch(arrayOf("application/zip", "application/java-archive", "application/octet-stream")) },
+                        onAddGame = { picker.launch(GAME_MIME_TYPES) },
                         onSettings = onSettings,
                     ) { game ->
                                 // 菜单项（实体键和触摸共用）：上下键选择、确认键执行
@@ -1513,4 +1513,11 @@ private class GameMenuEntry(
     val danger: Boolean = false,
     val dividerBefore: Boolean = false,
     val run: () -> Unit,
+)
+
+/** 添加游戏时可选的类型：zip/jar，以及导入时会解包的 ALZ/RAR（octet-stream 兜底文件管理器认不出的类型） */
+private val GAME_MIME_TYPES = arrayOf(
+    "application/zip", "application/java-archive", "application/octet-stream",
+    "application/vnd.rar", "application/x-rar-compressed", "application/x-rar",
+    "application/x-alz", "application/x-alz-compressed",
 )
