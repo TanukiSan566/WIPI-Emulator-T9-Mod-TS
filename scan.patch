@@ -57,13 +57,14 @@ index 56daa54..57b848b 100644
      fn renumber_drops_old_noise_and_keeps_translations() {
          let dir = std::env::temp_dir().join(format!("wipi_renum_{}", std::process::id()));
 diff --git a/rust/wipi_translate/src/scan.rs b/rust/wipi_translate/src/scan.rs
-index 0350b30..2ef3c2a 100644
+index 0350b30..73bd074 100644
 --- a/rust/wipi_translate/src/scan.rs
 +++ b/rust/wipi_translate/src/scan.rs
-@@ -118,9 +118,10 @@ fn structured_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+@@ -118,9 +118,11 @@ fn structured_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
          return;
      }
      scan_prefixed(data, out);
++    scan_speaker_lines(data, out);
 +    scan_be_euckr(data, out);
      // “1 字节长度 + 文字”的串：按 NUL 切开逐段认
      for run in data.split(|&b| b < 4) {
@@ -72,7 +73,7 @@ index 0350b30..2ef3c2a 100644
              out.extend(parts);
          }
      }
-@@ -208,9 +209,68 @@ fn exact_text(bytes: &[u8]) -> Option<String> {
+@@ -208,9 +210,68 @@ fn exact_text(bytes: &[u8]) -> Option<String> {
      ok.then(|| text.into_owned())
  }
  
@@ -143,7 +144,32 @@ index 0350b30..2ef3c2a 100644
          let (mut at, mut parts) = (start, Vec::new());
          while at < run.len() {
              let len = run[at] as usize;
-@@ -246,9 +306,14 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+@@ -226,6 +287,15 @@ fn length_chain(run: &[u8]) -> Option<Vec<String>> {
+     })
+ }
+ 
++/// 偏移表里的一段。有的表指向“长度低字节 + 正文 + 下一条的长度高字节 0”，长度正好对上时去掉它
++fn table_text(seg: &[u8]) -> Option<String> {
++    let body = seg.strip_suffix(&[0]).unwrap_or(seg);
++    match body.split_first() {
++        Some((&len, rest)) if len.is_ascii_graphic() && len as usize == rest.len() && rest.first().is_some_and(|&b| b.is_ascii_digit() || b >= 0xb0) => exact_text(rest),
++        _ => exact_text(body),
++    }
++}
++
+ /// 文本表：u16 条数 n，接着 n+1 个递增的 u16 偏移（第一个紧跟在表后面），每两个偏移之间是一句
+ fn offset_table(data: &[u8]) -> Option<Vec<String>> {
+     let word = |at: usize| data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+@@ -234,7 +304,7 @@ fn offset_table(data: &[u8]) -> Option<Vec<String>> {
+     if offsets[0] != 4 + 2 * n || offsets.windows(2).any(|w| w[0] > w[1]) || offsets[n] > data.len() {
+         return None;
+     }
+-    let parts: Vec<String> = offsets.windows(2).filter_map(|w| exact_text(data[w[0]..w[1]].strip_suffix(&[0]).unwrap_or(&data[w[0]..w[1]]))).collect();
++    let parts: Vec<String> = offsets.windows(2).filter_map(|w| table_text(&data[w[0]..w[1]])).collect();
+     (parts.len() * 2 >= n).then_some(parts)
+ }
+ 
+@@ -246,9 +316,14 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      if to >= data.len() && !complete {
          return;
      }
@@ -159,7 +185,7 @@ index 0350b30..2ef3c2a 100644
              out.extend(parts);
              return;
          }
-@@ -263,12 +328,16 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+@@ -263,12 +338,16 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      // 独立字符串的边界：前面是 NUL（或「长度字节 + 前一个字符串的 NUL」/ 数据开头），后面是控制字符/NUL/数据结尾。
      // 随机的二进制里偶然凑出 2~3 个常用字并不罕见（每 8MB 上千处），所以短的片段必须满足边界；够长（≥4 字）才不看边界。
      let left_ok = from == 0 || data[from - 1] == 0 || (data[from - 1] < 0x20 && (from < 2 || data[from - 2] == 0));
@@ -178,7 +204,7 @@ index 0350b30..2ef3c2a 100644
          return;
      }
      let (text, _, bad) = EUC_KR.decode(&data[from..to]);
-@@ -278,6 +347,137 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+@@ -278,6 +357,137 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      }
  }
  
@@ -316,10 +342,51 @@ index 0350b30..2ef3c2a 100644
  /// UTF-8（含 Java `readUTF` 的修改版 UTF-8）里的韩文。只认「音节 + ASCII 可见字符」，随机数据几乎不会凑出来。
  pub fn scan_utf8(data: &[u8], out: &mut Vec<String>) {
      let n = data.len();
-@@ -398,6 +598,56 @@ fn mostly_unusual(s: &str) -> bool {
+@@ -398,6 +608,97 @@ fn mostly_unusual(s: &str) -> bool {
  
  const MAX_PREFIXED: usize = 2000;
  
++/// 对白记录 `u16(大端) 长度 + 1 个说话人编号数字 + 正文`：长度不含编号，编号也不是正文。
++/// 一个文件里至少 3 条像句子的记录才算这种格式。返回整条记录的区间。
++fn scan_speaker_lines(data: &[u8], out: &mut Vec<String>) -> Vec<(usize, usize)> {
++    let record = |at: usize| -> Option<(usize, String)> {
++        let len = u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]) as usize;
++        if !(2..=600).contains(&len) || !data.get(at + 2)?.is_ascii_digit() {
++            return None;
++        }
++        let end = at + 3 + len;
++        let mut body = data.get(at + 3..end)?;
++        // 有的记录把结尾的一个控制字节也算进长度
++        if let Some((&last, head)) = body.split_last()
++            && last < 0x09
++        {
++            body = head;
++        }
++        let text = exact_text(body)?;
++        // 换行不算边界：否则普通字符串开头的 `<1999…` 会被当成“长度 + 编号”
++        let bounded = data.get(end).is_none_or(|&b| b < 0x20 && !matches!(b, b'\n' | b'\r'));
++        (bounded && prefixed_ok(&text) && looks_like_text(&text)).then_some((end, text))
++    };
++    let mut found = Vec::new();
++    let mut i = 0;
++    while i + 5 <= data.len() {
++        match record(i) {
++            Some((end, text)) => {
++                found.push((i, end, text));
++                i = end;
++            }
++            None => i += 1,
++        }
++    }
++    if found.iter().filter(|(_, _, t)| t.chars().filter(|&c| is_hangul(c)).count() >= 4).count() < 3 {
++        return Vec::new();
++    }
++    found.into_iter().map(|(from, to, text)| {
++        out.push(text.trim().to_string());
++        (from, to)
++    }).collect()
++}
++
 +/// `u16(大端) 字节数 + CP949`：`.dlg` 对白、道具/任务名表常见。长度低字节是可见字符时，按整段扫会把它粘到句首（`U2누군지…`）。
 +/// 只用于游戏包里的文件；一个文件里至少要有几条首尾对得上、像句子的记录才算这种格式。
 +/// 返回认出来的区间，调用方屏蔽掉。
@@ -373,7 +440,7 @@ index 0350b30..2ef3c2a 100644
  /// 带长度前缀的字符串表：
  /// - `u16(小端) 字数 + UTF-16LE`：KTF/LGT 的 Java 写法游戏把字符串常量这样编进 `client.bin` / `binary.mod`；
  /// - `u16(大端) 字节数 + UTF-8`：`DataOutputStream.writeUTF` 写的语言资源。
-@@ -498,6 +748,7 @@ pub fn scan_memory(data: &[u8], out: &mut Vec<String>) {
+@@ -498,6 +799,7 @@ pub fn scan_memory(data: &[u8], out: &mut Vec<String>) {
          }
      }
      out.append(&mut loose);
@@ -381,7 +448,16 @@ index 0350b30..2ef3c2a 100644
  }
  
  /// 不带条数的偏移表：开头就是一串递增的 u16 偏移，第一个偏移正好是表长
-@@ -568,10 +819,21 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+@@ -509,7 +811,7 @@ fn bare_offset_table(data: &[u8]) -> Option<Vec<String>> {
+         return None;
+     }
+     offsets.push(data.len());
+-    let parts: Vec<String> = offsets.windows(2).filter_map(|w| exact_text(data[w[0]..w[1]].strip_suffix(&[0]).unwrap_or(&data[w[0]..w[1]]))).collect();
++    let parts: Vec<String> = offsets.windows(2).filter_map(|w| table_text(&data[w[0]..w[1]])).collect();
+     (parts.len() * 2 >= first / 2).then_some(parts)
+ }
+ 
+@@ -568,10 +870,24 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
      if scan_class(data, out) {
          return;
      }
@@ -391,8 +467,11 @@ index 0350b30..2ef3c2a 100644
 +    }
      let spans = scan_prefixed(data, out);
      let rest = masked(data, &spans);
-+    let spans = scan_be_euckr(&rest, out);
 +    let mut rest = rest;
++    for (from, to) in scan_speaker_lines(&rest, out) {
++        rest[from..to].fill(0);
++    }
++    let spans = scan_be_euckr(&rest, out);
 +    // 填 0 而不是 0xff：紧跟在后面的短词要靠前面的 0 认出开头
 +    for (from, to) in spans {
 +        rest[from..to].fill(0);
@@ -403,7 +482,7 @@ index 0350b30..2ef3c2a 100644
      if depth < 3 {
          for view in inflated_views(data) {
              scan_entry(&view, depth + 1, out);
-@@ -583,6 +845,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+@@ -583,6 +899,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
  pub fn game_strings(game: &[u8]) -> Vec<String> {
      let mut out = Vec::new();
      scan_entry(game, 0, &mut out);
@@ -411,7 +490,7 @@ index 0350b30..2ef3c2a 100644
      let mut seen = HashSet::new();
      out.retain(|s| seen.insert(s.clone()));
      out
-@@ -602,6 +865,39 @@ mod tests {
+@@ -602,6 +919,39 @@ mod tests {
          out
      }
  
@@ -451,7 +530,7 @@ index 0350b30..2ef3c2a 100644
      #[test]
      fn short_standalone_words_are_found_in_game_files() {
          let mut data = vec![0u8, 1, 2, 0];
-@@ -724,6 +1020,62 @@ mod tests {
+@@ -724,6 +1074,62 @@ mod tests {
          assert!(out.iter().any(|s| s == "스킬 포인트가 부족합니다"), "{out:?}");
      }
  
@@ -514,10 +593,36 @@ index 0350b30..2ef3c2a 100644
      #[test]
      fn offset_table_without_a_count() {
          let parts = ["세율이 너무 높습니다.", "공해와 건강", "시작", "종료"];
-@@ -789,6 +1141,21 @@ mod perf {
+@@ -789,6 +1195,47 @@ mod perf {
  
  #[cfg(test)]
  mod tail_tests {
++    #[test]
++    fn speaker_digit_is_not_part_of_the_line() {
++        let lines = ["흥! 두고보라구요! 그리고 촌놈 무시하지 마세요!!@", "결승에 올라갔다면서? 축하해.@", "너도 제법이야. 좋은 승부가 되었으면해."];
++        let mut data = vec![0x25, 0x00, 0x95, 0x00];
++        for l in lines {
++            let b = encoding_rs::EUC_KR.encode(l).0;
++            data.push(0);
++            data.extend((b.len() as u16).to_be_bytes());
++            data.push(b'1');
++            data.extend_from_slice(&b);
++        }
++        let mut out = Vec::new();
++        super::scan_entry(&data, 0, &mut out);
++        assert_eq!(out, lines);
++    }
++
++    #[test]
++    fn offset_table_segments_drop_the_length_byte() {
++        let text = "1거짓말! 우리 마을에서는 나 혼자만 참가했는데..@";
++        let b = encoding_rs::EUC_KR.encode(text).0;
++        let mut seg = vec![b.len() as u8];
++        seg.extend_from_slice(&b);
++        seg.push(0);
++        assert_eq!(super::table_text(&seg).as_deref(), Some(text));
++    }
++
 +    #[test]
 +    fn u16_be_cp949_records_drop_the_length_byte() {
 +        let lines = ["1거짓말! 우리 마을에서는 나 혼자만 참가했는데..@", "2누군지 잘 모르겠지만.. 수상해. 어디서 많이 본 듯한 라인이야!@", "1그래.", "1내 참가 증명서를 봐야겠니?"];
