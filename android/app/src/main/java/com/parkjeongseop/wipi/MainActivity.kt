@@ -1194,16 +1194,27 @@ class MainActivity : ComponentActivity() {
             if (uri != null && !onImport(uri)) importError = readError
         }
 
+        var addMenu by remember { mutableStateOf(false) } // 顶栏 + 的菜单
+
         // Material 표준: TopAppBar(좌정렬 타이틀 + 우측 액션들)
         Scaffold(
             topBar = {
                 TopAppBar(
                     title = { Text(stringResource(R.string.app_name), maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 20.sp) },
                     actions = {
-                        TextButton(onClick = { folderPicker.launch(null) }) { Text(tr("批量导入", "Folder"), fontSize = 13.sp) }
-                        IconButton(onClick = {
-                            picker.launch(arrayOf("application/zip", "application/java-archive", "application/octet-stream"))
-                        }) { Icon(Icons.Filled.Add, stringResource(R.string.action_add_game)) }
+                        Box {
+                            IconButton(onClick = { addMenu = true }) { Icon(Icons.Filled.Add, stringResource(R.string.action_add_game)) }
+                            DropdownMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
+                                DropdownMenuItem(text = { Text(tr("添加游戏", "Add game")) }, onClick = {
+                                    addMenu = false
+                                    picker.launch(arrayOf("application/zip", "application/java-archive", "application/octet-stream"))
+                                })
+                                DropdownMenuItem(text = { Text(tr("批量导入文件夹", "Import folder")) }, onClick = {
+                                    addMenu = false
+                                    folderPicker.launch(null)
+                                })
+                            }
+                        }
                         IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, stringResource(R.string.action_settings)) }
                     },
                 )
@@ -1234,7 +1245,7 @@ class MainActivity : ComponentActivity() {
                     GameGrid(
                         games = games,
                         names = names,
-                        keysEnabled = keysEnabled && error == null && menuTarget == null && deleteTarget == null && renumberTarget == null && importError == null && busy == null,
+                        keysEnabled = keysEnabled && !addMenu && error == null && menuTarget == null && deleteTarget == null && renumberTarget == null && importError == null && busy == null,
                         onPlay = onPlay,
                         onMenu = { menuScreen = declaredScreen(it); menuTarget = it },
                         onImportFolder = { folderPicker.launch(null) },

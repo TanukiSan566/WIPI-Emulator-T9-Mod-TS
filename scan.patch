@@ -1,0 +1,246 @@
+--- a/rust/wipi_translate/src/scan.rs
++++ b/rust/wipi_translate/src/scan.rs
+@@ -179,6 +179,10 @@
+     let strong = clean && (common >= 4 || (common >= 2 && left_ok && right_ctrl));
+     let single = mode == Mode::Static && common == 1 && rare == 0 && left_ok && right_nul && to - from <= 40;
+     if !(strong || single) {
++        // 句子前后粘了参数字节，被解成汉字等生僻字：去掉它们，剩下成句的部分照收
++        if mode == Mode::Static && !clean && common >= 4 {
++            out.extend(sentences_between_junk(&data[from..to]));
++        }
+         return;
+     }
+     let (text, _, bad) = EUC_KR.decode(&data[from..to]);
+@@ -188,6 +192,137 @@
+     }
+ }
+ 
++/// 有规律的填充数据硬解出来的“韩文”：同一个字连着出现，或翻来覆去只有那几个字。
++/// 只用于靠猜编码得到的结果（真文案里的「하하하」走正常路径时不受影响）。
++fn repetitive(s: &str) -> bool {
++    let hangul: Vec<char> = s.chars().filter(|&c| is_hangul(c)).collect();
++    let distinct: HashSet<char> = hangul.iter().copied().collect();
++    let visible = s.chars().filter(|c| !c.is_whitespace()).count();
++    hangul.windows(3).any(|w| w[0] == w[1] && w[1] == w[2]) || ((5..=24).contains(&hangul.len()) && distinct.len() * 2 < hangul.len()) || hangul.len() * 3 < visible
++}
++
++/// 在韩文音节和可见 ASCII 之外的字符处切开，只留至少 4 个字、几乎全是常用字的部分
++fn sentences_between_junk(run: &[u8]) -> Vec<String> {
++    let (text, _, _) = EUC_KR.decode(run);
++    text.split(|c: char| !is_text_char(c))
++        .map(str::trim)
++        .filter(|t| {
++            let (hangul, common) = hangul_counts(t);
++            hangul >= 4 && common * 5 >= hangul * 4 && !repetitive(t) && looks_like_text(t)
++        })
++        .map(str::to_string)
++        .collect()
++}
++
++/// (韩文音节数, 其中常用音节数)
++fn hangul_counts(s: &str) -> (usize, usize) {
++    s.chars().filter(|&c| is_hangul(c)).fold((0, 0), |(n, k), c| (n + 1, k + usize::from(FREQUENT.contains(c))))
++}
++
++const WIDE_EVIDENCE: usize = 5;
++
++/// 双字节 Unicode 文字（游戏包里的文件）。覆盖没有 2 字节长度前缀的几种写法：
++/// - UTF-16LE：4 字节长度前缀、偏移表、整份文本文件；
++/// - UTF-16BE：同上；
++/// - 混合写法：韩文占 2 字节（大端），ASCII 只占 1 字节，NUL 结尾。
++///
++/// 随机数据和 CP949 文字按这种方式硬解也会出“韩文”，但大多是生僻音节，所以要求常用字占四分之三以上。
++fn scan_wide(data: &[u8], out: &mut Vec<String>) {
++    let ascii = |b: u8| (0x20..0x7f).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t');
++    let flush = |text: &mut String, bounded: bool, sentences: &mut Vec<String>, words: &mut Vec<String>| {
++        let t = text.trim();
++        let (hangul, common) = hangul_counts(t);
++        let punctuated = t.contains([' ', '.', '!', '?']);
++        let sure = hangul >= 4 && ((punctuated && common * 5 >= hangul * 4) || common == hangul);
++        let short = hangul >= 2 && common == hangul && bounded;
++        if (sure || short) && !repetitive(t) && looks_like_text(t) {
++            if sure && punctuated { sentences.push(t.to_string()) } else { words.push(t.to_string()) }
++        }
++        text.clear();
++    };
++    // (大端?, ASCII 是否单字节)
++    for (big, mixed) in [(false, false), (true, false), (true, true)] {
++        let (mut sentences, mut words) = (Vec::new(), Vec::new());
++        for offset in 0..if mixed { 1 } else { 2 } {
++            let mut text = String::new();
++            let mut start = offset;
++            let mut i = offset;
++            while i < data.len() {
++                let pair = data.get(i..i + 2).map(|b| if big { u16::from_be_bytes([b[0], b[1]]) } else { u16::from_le_bytes([b[0], b[1]]) });
++                let wide = pair.and_then(|u| char::from_u32(u32::from(u))).filter(|&c| if is_hangul(c) { is_ks_syllable(c) } else { u8::try_from(c).is_ok_and(ascii) });
++                let step = match wide {
++                    Some(c) => {
++                        text.push(c);
++                        2
++                    }
++                    None if mixed && ascii(data[i]) => {
++                        text.push(data[i] as char);
++                        1
++                    }
++                    None => {
++                        // 前后都是 0（或数据边界）才算独立的短词
++                        let zero = |at: usize| data.get(at).is_none_or(|&b| b == 0);
++                        let bounded = (start == 0 || zero(start - 1)) && zero(i);
++                        flush(&mut text, bounded, &mut sentences, &mut words);
++                        let step = if mixed { 1 } else { 2 };
++                        start = i + step;
++                        step
++                    }
++                };
++                i += step;
++            }
++            flush(&mut text, false, &mut sentences, &mut words);
++        }
++        // 短词（名字、菜单项）没有标点可对照，只有这个文件确实用这种写法写过好几句话时才认
++        if sentences.len() >= WIDE_EVIDENCE {
++            out.append(&mut words);
++        }
++        out.append(&mut sentences);
++    }
++}
++
++/// 整份就是一个文本文件（每行一句）：按行拆开。不拆的话几百句会并成一条，翻译引擎吃不下，画面上也对不上。
++fn text_lines(data: &[u8]) -> Option<Vec<String>> {
++    let body = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data);
++    if body.contains(&0) || body.iter().filter(|&&b| b == b'\n').count() < 2 {
++        return None;
++    }
++    let text = match std::str::from_utf8(body) {
++        Ok(t) => t.into(),
++        Err(_) => {
++            let (t, _, bad) = EUC_KR.decode(body);
++            if bad {
++                return None;
++            }
++            t
++        }
++    };
++    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
++        return None;
++    }
++    let lines: Vec<String> = text.lines().map(str::trim).filter(|l| l.chars().any(is_hangul)).map(str::to_string).collect();
++    (!lines.is_empty()).then_some(lines)
++}
++
++/// 超过这个长度、又带换行的“一句”其实是整段列表
++const MAX_JOINED: usize = 300;
++
++fn split_long(out: &mut Vec<String>) {
++    let long = |s: &String| s.chars().count() > MAX_JOINED && s.contains('\n');
++    if out.iter().any(long) {
++        *out = std::mem::take(out)
++            .into_iter()
++            .flat_map(|s| {
++                if long(&s) {
++                    s.lines().map(str::trim).filter(|l| l.chars().any(is_hangul)).map(str::to_string).collect()
++                } else {
++                    vec![s]
++                }
++            })
++            .collect();
++    }
++}
++
+ /// UTF-8（含 Java `readUTF` 的修改版 UTF-8）里的韩文。只认「音节 + ASCII 可见字符」，随机数据几乎不会凑出来。
+ pub fn scan_utf8(data: &[u8], out: &mut Vec<String>) {
+     let n = data.len();
+@@ -408,6 +543,7 @@
+         }
+     }
+     out.append(&mut loose);
++    split_long(out);
+ }
+ 
+ /// 不带条数的偏移表：开头就是一串递增的 u16 偏移，第一个偏移正好是表长
+@@ -478,10 +614,15 @@
+     if scan_class(data, out) {
+         return;
+     }
++    if let Some(lines) = text_lines(data) {
++        out.extend(lines);
++        return;
++    }
+     let spans = scan_prefixed(data, out);
+     let rest = masked(data, &spans);
+     scan_euckr(&rest, Mode::Static, true, out);
+     scan_utf8(&rest, out);
++    scan_wide(&rest, out);
+     if depth < 3 {
+         for view in inflated_views(data) {
+             scan_entry(&view, depth + 1, out);
+@@ -493,6 +634,7 @@
+ pub fn game_strings(game: &[u8]) -> Vec<String> {
+     let mut out = Vec::new();
+     scan_entry(game, 0, &mut out);
++    split_long(&mut out);
+     let mut seen = HashSet::new();
+     out.retain(|s| seen.insert(s.clone()));
+     out
+@@ -635,6 +777,62 @@
+     }
+ 
+     #[test]
++    fn newline_separated_text_files_become_one_entry_per_line() {
++        let lines = ["롱소드", "불꽃속성의 검.", "예"];
++        assert_eq!(game_strings(&euc(&format!("\n{}\r\n", lines.join("\n")))), lines.to_vec());
++        assert_eq!(game_strings(lines.join("\n").as_bytes()), lines.to_vec());
++    }
++
++    #[test]
++    fn wide_strings_without_a_u16_length_are_found() {
++        let want = "저장되었습니다.";
++        let units = || want.encode_utf16();
++        // UTF-16LE，4 字节长度前缀
++        let mut le = vec![0x70u8, 0xb5, 8, 0, 0, 0];
++        le.extend(units().flat_map(u16::to_le_bytes));
++        le.extend([0, 0, 0x24, 0x72]);
++        // UTF-16BE，NUL 结尾
++        let mut be = vec![0u8, 0xbe, 0, 0x26, 0, 0];
++        be.extend(units().flat_map(u16::to_be_bytes));
++        be.extend([0, 0]);
++        for data in [le, be] {
++            assert!(game_strings(&data).iter().any(|s| s == want), "{:?}", game_strings(&data));
++        }
++    }
++
++    #[test]
++    fn one_byte_ascii_mixed_with_big_endian_hangul() {
++        let want = "확률이 아주 낮습니다.";
++        let mut data = vec![0x2eu8, 1, 0x37, 1, 0];
++        for c in want.chars() {
++            if c.is_ascii() {
++                data.push(c as u8);
++            } else {
++                data.extend((c as u16).to_be_bytes());
++            }
++        }
++        data.push(0);
++        assert!(game_strings(&data).iter().any(|s| s == want), "{:?}", game_strings(&data));
++    }
++
++    #[test]
++    fn long_wide_paragraphs_with_common_repeats_are_kept() {
++        let want = "거의 모든 미션에는 필수 조건이 있습니다. 필수 조건을 만족하고, 목표 재산을 달성해야 합니다. 조건을 만족하지 못하면 미션에 실패합니다.";
++        let mut data = vec![0u8, 0xbe, 0, 0];
++        data.extend(want.encode_utf16().flat_map(u16::to_be_bytes));
++        data.extend([0, 0]);
++        assert!(game_strings(&data).iter().any(|s| s == want), "{:?}", game_strings(&data));
++    }
++
++    #[test]
++    fn a_junk_byte_pair_does_not_drop_the_sentence() {
++        let mut data = vec![0x0eu8];
++        data.extend(euc("잘 알겠습니다."));
++        data.extend([b'a', 0xfd, 0xe8, 0x02]);
++        assert!(game_strings(&data).iter().any(|s| s.starts_with("잘 알겠습니다.")), "{:?}", game_strings(&data));
++    }
++
++    #[test]
+     fn offset_table_without_a_count() {
+         let parts = ["세율이 너무 높습니다.", "공해와 건강", "시작", "종료"];
+         let mut at = parts.len() * 2;
