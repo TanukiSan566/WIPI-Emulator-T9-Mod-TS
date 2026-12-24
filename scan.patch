@@ -1,14 +1,84 @@
+diff --git a/rust/wipi_translate/src/export.rs b/rust/wipi_translate/src/export.rs
+index 56daa54..57b848b 100644
+--- a/rust/wipi_translate/src/export.rs
++++ b/rust/wipi_translate/src/export.rs
+@@ -49,6 +49,12 @@ fn is_glyph_noise(s: &str) -> bool {
+     matches!((cs.next(), cs.next()), (Some(c), None) if is_hangul(c))
+ }
+ 
++/// 内存里的填充字节硬解出来的“韩文”（同一两个字重复几万次）：不是文案
++fn is_filler(s: &str) -> bool {
++    let hangul = s.chars().filter(|&c| is_hangul(c));
++    hangul.clone().count() >= 30 && hangul.collect::<HashSet<char>>().len() <= 2
++}
++
+ /// 写出 `0.NNNN=原文` 文件。返回总条数。
+ pub fn export_numbered(data_dir: &Path, game: &[u8], out_path: &Path) -> Result<usize> {
+     export_numbered_stats(data_dir, game, out_path).map(|s| s.total)
+@@ -79,7 +85,7 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
+ 
+     let mut stats = ExportStats::default();
+     for s in &recorded {
+-        if s.chars().any(is_hangul) && !(is_glyph_noise(s) && !scanned.contains(s.as_str())) && seen.insert(s.clone()) {
++        if s.chars().any(is_hangul) && !is_filler(s) && !(is_glyph_noise(s) && !scanned.contains(s.as_str())) && seen.insert(s.clone()) {
+             index.push(s.clone());
+             stats.recorded += 1;
+         }
+@@ -92,7 +98,7 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
+     let mut suspects: Vec<String> = Vec::new();
+     for (list, is_memory) in [(&from_game, false), (&from_memory, true)] {
+         for (orig, key) in list {
+-            if !key.chars().any(is_hangul) || seen.contains(orig) || (is_memory && is_proper_prefix(key)) {
++            if !key.chars().any(is_hangul) || is_filler(key) || seen.contains(orig) || (is_memory && is_proper_prefix(key)) {
+                 continue;
+             }
+             if scan::is_suspect_short(key) && !trusted.contains(key) && !trusted.contains(orig) {
+@@ -115,7 +121,7 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
+     fs::create_dir_all(cache_dir(data_dir))?;
+     let lines: Vec<String> = index.iter().map(|s| escape(s)).collect();
+     fs::write(index_path(data_dir), lines.join("\n") + "\n")?;
+-    let numbered: String = lines.iter().enumerate().map(|(i, s)| format!("0.{:04}={s}\n", i + 1)).collect();
++    let numbered: String = lines.iter().enumerate().filter(|(_, s)| !is_filler(s)).map(|(i, s)| format!("0.{:04}={s}\n", i + 1)).collect();
+     fs::write(out_path, numbered)?;
+     write_suspects(out_path, suspects)?;
+     stats.total = index.len();
+@@ -573,6 +579,13 @@ mod tests {
+         let _ = fs::remove_dir_all(&dir);
+     }
+ 
++    #[test]
++    fn filler_runs_are_not_exported() {
++        assert!(is_filler(&"뻣".repeat(5000)));
++        assert!(!is_filler("하하하하하하! 정말 재미있구나."));
++        assert!(!is_filler("새하얀 안개로 뒤덮여 신비한 분위기를 자아내는 섬 백도. 험한 해로로 외지인의 발길이 끊긴 뒤"));
++    }
++
+     #[test]
+     fn renumber_drops_old_noise_and_keeps_translations() {
+         let dir = std::env::temp_dir().join(format!("wipi_renum_{}", std::process::id()));
 diff --git a/rust/wipi_translate/src/scan.rs b/rust/wipi_translate/src/scan.rs
-index 0350b30..eb71fef 100644
+index 0350b30..f934840 100644
 --- a/rust/wipi_translate/src/scan.rs
 +++ b/rust/wipi_translate/src/scan.rs
-@@ -208,6 +208,47 @@ fn exact_text(bytes: &[u8]) -> Option<String> {
+@@ -120,7 +120,7 @@ fn structured_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+     scan_prefixed(data, out);
+     // “1 字节长度 + 文字”的串：按 NUL 切开逐段认
+     for run in data.split(|&b| b < 4) {
+-        if let Some(parts) = length_chain(run) {
++        if let Some(parts) = length_chain(run, 4) {
+             out.extend(parts);
+         }
+     }
+@@ -208,9 +208,68 @@ fn exact_text(bytes: &[u8]) -> Option<String> {
      ok.then(|| text.into_owned())
  }
  
 +/// `data[from..to]` 前面（或开头）的长度字节正好声明了一段完整文字，而后面紧接着一个可见 ASCII（脚本指令）时，返回文字真正的结尾。
 +/// NUL 结尾的串不动（那是 C 字符串，长度由 NUL 决定）；多出的字节里有 `% $ < >` 等控制符记号时也不动。
 +fn declared_end(data: &[u8], from: usize, to: usize) -> usize {
++    if let Some(end) = tagged_end(data, from, to) {
++        return end;
++    }
 +    // 制表/换行处断开的是文本文件里的一行，末尾字符是正文
 +    if to >= data.len() || matches!(data[to], 0 | b'\t' | b'\n' | b'\r') {
 +        return to;
@@ -37,6 +107,21 @@ index 0350b30..eb71fef 100644
 +    to
 +}
 +
++/// `长度(1 或 2 字节) + 文字 + 1 个角色标记字母 + NUL`（对白表常见）。后面是 NUL，所以条件从严：
++/// 长度分毫不差、只多一个英文字母、文字以句末标点收尾。
++fn tagged_end(data: &[u8], from: usize, to: usize) -> Option<usize> {
++    if to >= data.len() || data[to] != 0 || to < from + 9 || !data[to - 1].is_ascii_alphabetic() {
++        return None;
++    }
++    let end = to - 1;
++    let short = from.checked_sub(1).map(|at| (from, data[at] as usize)).filter(|&(_, len)| len < 0x20);
++    let wide = (from >= 2 && data[from - 1] == 0).then(|| (from, data[from - 2] as usize));
++    let inside = (data[from].is_ascii_graphic() || data[from].is_ascii_whitespace()).then(|| (from + 1, data[from] as usize));
++    [short, wide, inside].into_iter().flatten().find(|&(start, len)| start + len == end)?;
++    let (text, _, bad) = EUC_KR.decode(&data[from..end]);
++    (!bad && text.trim_end().ends_with(['.', '?', '!', '~', '…'])).then_some(end)
++}
++
 +fn closes_open_mark(text: &str, mark: u8) -> bool {
 +    let count = |c: char| text.matches(c).count();
 +    match mark {
@@ -48,9 +133,14 @@ index 0350b30..eb71fef 100644
 +}
 +
  /// “1 字节长度 + 文字”首尾相接的一串：必须正好用完整段才算数，免得把句中的空格当成长度
- fn length_chain(run: &[u8]) -> Option<Vec<String>> {
-     (0..run.len().min(4)).find_map(|start| {
-@@ -246,6 +287,11 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+-fn length_chain(run: &[u8]) -> Option<Vec<String>> {
+-    (0..run.len().min(4)).find_map(|start| {
++fn length_chain(run: &[u8], starts: usize) -> Option<Vec<String>> {
++    (0..run.len().min(starts)).find_map(|start| {
+         let (mut at, mut parts) = (start, Vec::new());
+         while at < run.len() {
+             let len = run[at] as usize;
+@@ -246,9 +305,14 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      if to >= data.len() && !complete {
          return;
      }
@@ -61,8 +151,12 @@ index 0350b30..eb71fef 100644
 +    let cut = to < run_end;
      if mode == Mode::Static {
          let run = &data[from..to];
-         if let Some(parts) = length_chain(run) {
-@@ -263,12 +309,16 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+-        if let Some(parts) = length_chain(run) {
++        if let Some(parts) = length_chain(run, if cut { 1 } else { 4 }) {
+             out.extend(parts);
+             return;
+         }
+@@ -263,12 +327,16 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      // 独立字符串的边界：前面是 NUL（或「长度字节 + 前一个字符串的 NUL」/ 数据开头），后面是控制字符/NUL/数据结尾。
      // 随机的二进制里偶然凑出 2~3 个常用字并不罕见（每 8MB 上千处），所以短的片段必须满足边界；够长（≥4 字）才不看边界。
      let left_ok = from == 0 || data[from - 1] == 0 || (data[from - 1] < 0x20 && (from < 2 || data[from - 2] == 0));
@@ -81,7 +175,7 @@ index 0350b30..eb71fef 100644
          return;
      }
      let (text, _, bad) = EUC_KR.decode(&data[from..to]);
-@@ -278,6 +328,137 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+@@ -278,6 +346,137 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      }
  }
  
@@ -219,7 +313,7 @@ index 0350b30..eb71fef 100644
  /// UTF-8（含 Java `readUTF` 的修改版 UTF-8）里的韩文。只认「音节 + ASCII 可见字符」，随机数据几乎不会凑出来。
  pub fn scan_utf8(data: &[u8], out: &mut Vec<String>) {
      let n = data.len();
-@@ -498,6 +679,7 @@ pub fn scan_memory(data: &[u8], out: &mut Vec<String>) {
+@@ -498,6 +697,7 @@ pub fn scan_memory(data: &[u8], out: &mut Vec<String>) {
          }
      }
      out.append(&mut loose);
@@ -227,7 +321,7 @@ index 0350b30..eb71fef 100644
  }
  
  /// 不带条数的偏移表：开头就是一串递增的 u16 偏移，第一个偏移正好是表长
-@@ -568,10 +750,15 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+@@ -568,10 +768,15 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
      if scan_class(data, out) {
          return;
      }
@@ -243,7 +337,7 @@ index 0350b30..eb71fef 100644
      if depth < 3 {
          for view in inflated_views(data) {
              scan_entry(&view, depth + 1, out);
-@@ -583,6 +770,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+@@ -583,6 +788,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
  pub fn game_strings(game: &[u8]) -> Vec<String> {
      let mut out = Vec::new();
      scan_entry(game, 0, &mut out);
@@ -251,7 +345,7 @@ index 0350b30..eb71fef 100644
      let mut seen = HashSet::new();
      out.retain(|s| seen.insert(s.clone()));
      out
-@@ -602,6 +790,30 @@ mod tests {
+@@ -602,6 +808,39 @@ mod tests {
          out
      }
  
@@ -271,6 +365,15 @@ index 0350b30..eb71fef 100644
 +        data.extend(euc("해적섬3-2"));
 +        data.extend(*b"((\x04\x07");
 +        assert_eq!(found(&data, Mode::Static), vec!["해적섬3-2".to_string()]);
++        // 对白表：长度 + 文字 + 角色标记 + NUL
++        for width in [1usize, 2] {
++            let line = "그러니 여행을 허락해 주세요.";
++            let mut data = vec![0u8, 0];
++            data.extend(&(euc(line).len() as u16).to_le_bytes()[..width]);
++            data.extend(euc(line));
++            data.extend([b'A', 0, 0x15]);
++            assert_eq!(found(&data, Mode::Static), vec![line.to_string()]);
++        }
 +        // NUL 结尾的串里，末尾的字母是正文
 +        let line = "당신의 등급은 S";
 +        let mut data = vec![0u8, (euc(line).len() - 1) as u8];
@@ -282,7 +385,7 @@ index 0350b30..eb71fef 100644
      #[test]
      fn short_standalone_words_are_found_in_game_files() {
          let mut data = vec![0u8, 1, 2, 0];
-@@ -724,6 +936,62 @@ mod tests {
+@@ -724,6 +963,62 @@ mod tests {
          assert!(out.iter().any(|s| s == "스킬 포인트가 부족합니다"), "{out:?}");
      }
  
