@@ -47,7 +47,7 @@ jobs:
         run: |
           set -eo pipefail
           {
-            git clone --depth 1 --branch v0.3.5 https://github.com/dlunch/wie.git wie
+            git clone --depth 1 --branch v0.3.6 https://github.com/dlunch/wie.git wie
             cd wie
             git apply --verbose ../wipi-translate/wie-full.patch
           } 2>&1 | tee "$LOGDIR/01-wie.log"
@@ -65,7 +65,7 @@ jobs:
             awk '/^\[/{f=/^\[patch/} f' ../../wie/Cargo.toml >> Cargo.toml
             (cd .. && if git apply --reverse --ignore-whitespace --check app035.patch 2>/dev/null; then echo "app035 already applied"; else git apply --ignore-whitespace app035.patch; fi)
             # jvm 库加两个堆遍历接口（Java 游戏的金手指要用）
-            (cd ../.. && curl -sSfL https://static.crates.io/crates/jvm/jvm-0.8.3.crate | tar xz && mv jvm-0.8.3 jvm && git apply --verbose wipi-translate/jvm-full.patch && grep -q set_call_hook jvm/src/lib.rs)
+            (cd ../.. && curl -sSfL https://static.crates.io/crates/jvm/jvm-0.8.4.crate | tar xz && mv jvm-0.8.4 jvm && git apply --verbose wipi-translate/jvm-full.patch && grep -q set_call_hook jvm/src/lib.rs)
             printf '\n[patch.crates-io]\njvm = { path = "../../jvm" }\n' >> Cargo.toml
             rm -f Cargo.lock
           } 2>&1 | tee "$LOGDIR/01b-app.log"

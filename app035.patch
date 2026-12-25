@@ -1,8 +1,8 @@
 diff --git a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
-index 8a5162d..e168507 100644
+index 015f022..a805907 100644
 --- a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
 +++ b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
-@@ -380,7 +380,10 @@ class MainActivity : ComponentActivity() {
+@@ -395,7 +395,10 @@ class MainActivity : ComponentActivity() {
                          val (pcm, midi) = settings.effectiveVolumes()
                          WipiNative.nativeSetVolume(pcm, midi)
                      },
@@ -14,7 +14,7 @@ index 8a5162d..e168507 100644
                      onClose = { showSettings = false },
                  )
              }
-@@ -494,6 +497,7 @@ class MainActivity : ComponentActivity() {
+@@ -512,6 +515,7 @@ class MainActivity : ComponentActivity() {
              val (pcm, midi) = settings.effectiveVolumes()
              WipiNative.nativeSetVolume(pcm, midi)
              WipiNative.nativeSetSpeed(settings.gameSpeed)
@@ -62,7 +62,7 @@ index 058a6c7..cb5c7fc 100644
                  headlineContent = { Text(stringResource(R.string.settings_show_performance)) },
                  supportingContent = { Text(stringResource(R.string.settings_show_performance_footer)) },
 diff --git a/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt b/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt
-index 3c2ab96..65ef3d1 100644
+index 0179226..3a66219 100644
 --- a/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt
 +++ b/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt
 @@ -55,6 +55,8 @@ object WipiNative {
@@ -122,8 +122,23 @@ index 001d0e1..c6384e7 100644
 +    <string name="settings_frame_limit_off">Off</string>
 +    <string name="settings_frame_limit_footer">Caps frames per second. Use it when a game runs too fast; lower is slower. Game speed also scales this limit.</string>
  </resources>
+diff --git a/rust/wipi_android/src/bin/headless.rs b/rust/wipi_android/src/bin/headless.rs
+index c7e8fe1..f974929 100644
+--- a/rust/wipi_android/src/bin/headless.rs
++++ b/rust/wipi_android/src/bin/headless.rs
+@@ -290,7 +290,9 @@ fn run() -> anyhow::Result<()> {
+         }
+ 
+         let tick_start = std::time::Instant::now();
+-        emulator.tick()?;
++        if matches!(emulator.tick()?, wie_backend::NextTick::Exited) {
++            break;
++        }
+         let tick_time = tick_start.elapsed();
+         if tick_time.as_micros() >= 20 {
+             busy_this_second += tick_time;
 diff --git a/rust/wipi_android/src/jni_bridge.rs b/rust/wipi_android/src/jni_bridge.rs
-index 65b6d35..57c5244 100644
+index 6685eab..7dfc25f 100644
 --- a/rust/wipi_android/src/jni_bridge.rs
 +++ b/rust/wipi_android/src/jni_bridge.rs
 @@ -191,6 +191,12 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetSpeed(_en
@@ -207,10 +222,10 @@ index 3a76c7f..80eb0a5 100644
      } else {
          anyhow::bail!("Unknown file format")
 diff --git a/rust/wipi_core/src/platform/audio.rs b/rust/wipi_core/src/platform/audio.rs
-index 166bbb5..be731da 100644
+index 7beccc0..48964cb 100644
 --- a/rust/wipi_core/src/platform/audio.rs
 +++ b/rust/wipi_core/src/platform/audio.rs
-@@ -402,6 +402,8 @@ struct Engine {
+@@ -409,6 +409,8 @@ struct Engine {
      pending: VecDeque<Control>,
      pcm_volume: f32,
      midi_volume: f32,
@@ -219,7 +234,7 @@ index 166bbb5..be731da 100644
      shut: bool,
      /// 诊断：最近 5 秒输出的最大电平
      peak: f32,
-@@ -442,6 +444,7 @@ impl Engine {
+@@ -450,6 +452,7 @@ impl Engine {
              pending: VecDeque::new(),
              pcm_volume: 1.0,
              midi_volume: 1.0,
@@ -227,7 +242,7 @@ index 166bbb5..be731da 100644
              shut: false,
              peak: 0.0,
              peak_frames: 0,
-@@ -476,6 +479,9 @@ impl Engine {
+@@ -485,6 +488,9 @@ impl Engine {
  
          while let Some(control) = self.pending.pop_front() {
              match control {
@@ -237,7 +252,7 @@ index 166bbb5..be731da 100644
                  Control::Backend(AudioCommand::Play { handle, sequence, repeat }) => {
                      if self.record_stats {
                          let midi = sequence.events.iter().filter(|e| matches!(e.data, AudioEventData::Midi(_))).count();
-@@ -715,7 +721,7 @@ impl Engine {
+@@ -725,7 +731,7 @@ impl Engine {
          self.mix_left.fill(0.0);
          self.mix_right.fill(0.0);
  
@@ -246,7 +261,7 @@ index 166bbb5..be731da 100644
          for slot in &mut self.slots {
              let (gain_start, gain_end) = match slot.state {
                  SlotState::Free => continue,
-@@ -762,7 +768,7 @@ impl Engine {
+@@ -772,7 +778,7 @@ impl Engine {
              };
          }
  
@@ -413,7 +428,7 @@ index 159ceeb..beb95ce 100644
 +    }
 +}
 diff --git a/rust/wipi_core/src/platform/lcd.rs b/rust/wipi_core/src/platform/lcd.rs
-index 4cce6e0..0bdfffa 100644
+index 4cce6e0..9009e81 100644
 --- a/rust/wipi_core/src/platform/lcd.rs
 +++ b/rust/wipi_core/src/platform/lcd.rs
 @@ -94,6 +94,8 @@ impl Screen for LcdPlatform {
@@ -425,11 +440,34 @@ index 4cce6e0..0bdfffa 100644
      fn font(&self) -> &Font {
          self.inner.font()
      }
+@@ -126,9 +128,6 @@ impl Platform for LcdPlatform {
+         self.inner.write_stderr(buf)
+     }
+ 
+-    fn exit(&self) {
+-        self.inner.exit()
+-    }
+ 
+     fn vibrate(&self, duration_ms: u64, intensity: u8) {
+         self.inner.vibrate(duration_ms, intensity)
 diff --git a/rust/wipi_core/src/platform/mod.rs b/rust/wipi_core/src/platform/mod.rs
-index f7d99b0..d7fa9e3 100644
+index 403c7c9..9fb7583 100644
 --- a/rust/wipi_core/src/platform/mod.rs
 +++ b/rust/wipi_core/src/platform/mod.rs
-@@ -196,6 +196,8 @@ pub struct SharedPlatform(pub std::sync::Arc<MobilePlatform>);
+@@ -176,6 +176,12 @@ impl MobilePlatform {
+     }
+ 
+     /// 게임의 종료 요청이 있었는지 확인하고 플래그를 지운다.
++    /// The core reports that the game quit (`NextTick::Exited`); the front end then closes the game screen.
++    pub fn request_exit(&self) {
++        tracing::info!("app requested exit");
++        self.exit_requested.store(true, Ordering::SeqCst);
++    }
++
+     pub fn take_exit_requested(&self) -> bool {
+         self.exit_requested.swap(false, Ordering::SeqCst)
+     }
+@@ -216,6 +222,8 @@ pub struct SharedPlatform(pub std::sync::Arc<MobilePlatform>);
  
  #[async_trait::async_trait]
  impl Platform for SharedPlatform {
@@ -438,7 +476,17 @@ index f7d99b0..d7fa9e3 100644
      fn font(&self) -> &Font {
          self.0.font()
      }
-@@ -234,6 +236,8 @@ impl Platform for SharedPlatform {
+@@ -240,9 +248,6 @@ impl Platform for SharedPlatform {
+     fn write_stderr(&self, buf: &[u8]) {
+         self.0.write_stderr(buf)
+     }
+-    fn exit(&self) {
+-        self.0.exit()
+-    }
+     fn vibrate(&self, duration_ms: u64, intensity: u8) {
+         self.0.vibrate(duration_ms, intensity)
+     }
+@@ -254,6 +259,8 @@ impl Platform for SharedPlatform {
  
  #[async_trait::async_trait]
  impl Platform for MobilePlatform {
@@ -447,6 +495,17 @@ index f7d99b0..d7fa9e3 100644
      fn font(&self) -> &Font {
          &self.font
      }
+@@ -293,10 +300,6 @@ impl Platform for MobilePlatform {
+         tracing::warn!("stderr: {}", String::from_utf8_lossy(buf));
+     }
+ 
+-    fn exit(&self) {
+-        tracing::info!("app requested exit");
+-        self.exit_requested.store(true, Ordering::SeqCst);
+-    }
+ 
+     fn vibrate(&self, duration_ms: u64, intensity: u8) {
+         tracing::info!("vibrate({duration_ms}ms, {intensity}%)");
 diff --git a/rust/wipi_core/src/platform/screen.rs b/rust/wipi_core/src/platform/screen.rs
 index d4641bd..91c7f0e 100644
 --- a/rust/wipi_core/src/platform/screen.rs
@@ -535,9 +594,18 @@ index d4641bd..91c7f0e 100644
          for c in image.colors() {
              pixels.extend_from_slice(&[c.r, c.g, c.b, c.a]);
 diff --git a/rust/wipi_core/src/session.rs b/rust/wipi_core/src/session.rs
-index d93553d..8dca8db 100644
+index b8bc4cf..c4a7f6b 100644
 --- a/rust/wipi_core/src/session.rs
 +++ b/rust/wipi_core/src/session.rs
+@@ -16,7 +16,7 @@ use std::{
+     time::{Duration, Instant},
+ };
+ 
+-use wie_backend::{Emulator, Event, KeyCode};
++use wie_backend::{NextTick, Emulator, Event, KeyCode};
+ 
+ use crate::{
+     ScreenMode,
 @@ -525,19 +525,21 @@ fn emulator_thread(
              emulator.tick()
          }));
@@ -563,16 +631,22 @@ index d93553d..8dca8db 100644
                  let extra = tick_time.mul_f64((100 - speed) as f64 / speed as f64);
                  std::thread::sleep(extra.min(Duration::from_millis(100)));
              }
-@@ -550,7 +552,7 @@ fn emulator_thread(
+@@ -550,7 +552,13 @@ fn emulator_thread(
          }
  
          match step {
 -            Ok(Ok(())) => {}
++            Ok(Ok(NextTick::Exited)) => {
++                // 游戏自己退出：之后不能再 tick
++                scan_text(emulator.as_mut());
++                platform.request_exit();
++                break;
++            }
 +            Ok(Ok(_)) => {}
              Ok(Err(e)) => {
                  *lock_error(&error) = Some(SessionError {
                      kind: ErrorKind::Runtime,
-@@ -788,6 +790,14 @@ pub fn set_speed(percent: u32) {
+@@ -789,6 +797,14 @@ pub fn set_speed(percent: u32) {
      }
  }
  

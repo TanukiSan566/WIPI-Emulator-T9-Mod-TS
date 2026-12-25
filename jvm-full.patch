@@ -31,10 +31,10 @@ index 0000000..b037504
 +    *HOOK.write() = hook;
 +}
 diff --git a/jvm/src/jvm.rs b/jvm/src/jvm.rs
-index 79c1276..f1f11e1 100644
+index 06735ab..2dc76af 100644
 --- a/jvm/src/jvm.rs
 +++ b/jvm/src/jvm.rs
-@@ -571,6 +571,18 @@ impl Jvm {
+@@ -600,6 +600,18 @@ impl Jvm {
          self.inner.classes.read().contains_key(class_name)
      }
  
@@ -53,7 +53,7 @@ index 79c1276..f1f11e1 100644
      pub fn get_class(&self, class_name: &str) -> Option<Class> {
          self.inner.classes.read().get(class_name).cloned()
      }
-@@ -1240,6 +1252,19 @@ impl Jvm {
+@@ -1269,6 +1281,19 @@ impl Jvm {
          let thread_id = (self.inner.get_current_thread_id)();
          let method = resolved.method();
  
@@ -94,9 +94,10 @@ index 51e31b8..bd8ac61 100644
      array_class_instance::{ArrayClassInstance, ArrayElement},
      class_definition::ClassDefinition,
 diff --git a/jvm/src/monitor.rs b/jvm/src/monitor.rs
+index d678c3f..3c93f13 100644
 --- a/jvm/src/monitor.rs
 +++ b/jvm/src/monitor.rs
-@@ -14,6 +14,10 @@
+@@ -14,6 +14,10 @@ struct MonitorState {
      next_waiter_id: u64,
      waiters: VecDeque<MonitorWaiter>,
      active_waits: usize,
@@ -107,7 +108,7 @@ diff --git a/jvm/src/monitor.rs b/jvm/src/monitor.rs
  }
  
  struct MonitorWaiter {
-@@ -49,6 +53,8 @@
+@@ -49,6 +53,8 @@ impl Monitor {
                  next_waiter_id: 0,
                  waiters: VecDeque::new(),
                  active_waits: 0,
@@ -116,7 +117,7 @@ diff --git a/jvm/src/monitor.rs b/jvm/src/monitor.rs
              }),
              entry_event: Event::new(),
          }
-@@ -56,25 +62,40 @@
+@@ -56,25 +62,40 @@ impl Monitor {
  
      pub(crate) fn is_active(&self) -> bool {
          let state = self.state.lock();
@@ -169,7 +170,7 @@ diff --git a/jvm/src/monitor.rs b/jvm/src/monitor.rs
                  }
              }
              listener.await;
-@@ -98,7 +119,7 @@
+@@ -98,7 +119,7 @@ impl Monitor {
          };
  
          if released {
@@ -178,7 +179,7 @@ diff --git a/jvm/src/monitor.rs b/jvm/src/monitor.rs
          }
          Ok(())
      }
-@@ -127,7 +148,7 @@
+@@ -127,7 +148,7 @@ impl Monitor {
              (waiter_id, depth)
          };
  
@@ -187,7 +188,7 @@ diff --git a/jvm/src/monitor.rs b/jvm/src/monitor.rs
  
          Ok((
              MonitorWait {
-@@ -165,6 +186,23 @@
+@@ -165,6 +186,23 @@ impl Monitor {
      }
  }
  
@@ -211,10 +212,11 @@ diff --git a/jvm/src/monitor.rs b/jvm/src/monitor.rs
  impl MonitorWait {
      pub(crate) async fn wait(mut self) {
          (&mut self.listener).await;
-@@ -237,6 +275,25 @@
+@@ -236,6 +274,25 @@ mod tests {
+         assert!(entered.load(Ordering::SeqCst));
      }
  
-     #[tokio::test]
++    #[tokio::test]
 +    async fn a_thread_that_re_enters_at_once_queues_behind_a_blocked_one() {
 +        let monitor = Arc::new(Monitor::new());
 +        monitor.enter(1).await;
@@ -233,7 +235,6 @@ diff --git a/jvm/src/monitor.rs b/jvm/src/monitor.rs
 +        monitor.exit(1).unwrap();
 +    }
 +
-+    #[tokio::test]
+     #[tokio::test]
      async fn wait_releases_and_restores_the_full_reentrancy_depth() {
          let monitor = Arc::new(Monitor::new());
-         monitor.enter(1).await;

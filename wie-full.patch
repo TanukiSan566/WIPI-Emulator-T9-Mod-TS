@@ -11,7 +11,7 @@ index ae645bd..7c68f8b 100644
  bytemuck = { workspace = true }
  glam = { workspace = true }
 diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
-index 2d5b0e2..b05292c 100644
+index be4edd7..fd07f52 100644
 --- a/wie-backend/src/canvas.rs
 +++ b/wie-backend/src/canvas.rs
 @@ -3,7 +3,15 @@ mod raster;
@@ -575,7 +575,7 @@ index 29da7d8..056938a 100644
      }
  
 diff --git a/wie-backend/src/lib.rs b/wie-backend/src/lib.rs
-index a28cd5a..ad317bc 100644
+index c378880..179da34 100644
 --- a/wie-backend/src/lib.rs
 +++ b/wie-backend/src/lib.rs
 @@ -24,7 +24,7 @@ pub use self::{
@@ -587,10 +587,10 @@ index a28cd5a..ad317bc 100644
      task::YieldFuture,
      task_runner::{DefaultTaskRunner, TaskRunner},
      time::Instant,
-@@ -39,6 +39,13 @@ pub trait Emulator {
-     fn handle_event(&mut self, event: Event);
-     fn tick(&mut self) -> Result<NextTick>;
+@@ -42,6 +42,13 @@ pub trait Emulator {
      fn is_preparing(&self) -> bool;
+     /// Takes the guest state at the fault behind an error of `tick`, zlib-compressed.
+     fn take_fault_dump(&mut self) -> Option<Vec<u8>>;
 +    /// Compat: inspection hooks the front end expects; no platform provides them yet.
 +    fn memory(&mut self) -> Option<&mut dyn GuestMemory> {
 +        None
@@ -601,7 +601,7 @@ index a28cd5a..ad317bc 100644
  }
  
  pub struct ProfileSample {
-@@ -131,3 +138,29 @@ mod test {
+@@ -134,3 +141,29 @@ mod test {
          Ok(())
      }
  }
@@ -632,7 +632,7 @@ index a28cd5a..ad317bc 100644
 +    fn put_integer(&self, slot: &HeapSlot, value: i64) -> wie_util::Result<bool>;
 +}
 diff --git a/wie-backend/src/system.rs b/wie-backend/src/system.rs
-index 5ef6796..808012b 100644
+index 6059909..898639b 100644
 --- a/wie-backend/src/system.rs
 +++ b/wie-backend/src/system.rs
 @@ -1,6 +1,7 @@
@@ -642,7 +642,7 @@ index 5ef6796..808012b 100644
 +mod virtual_net;
  
  use alloc::{borrow::ToOwned, boxed::Box, string::String, sync::Arc};
- 
+ use core::{future::Future, mem::take};
 @@ -21,6 +22,7 @@ use self::{audio::Audio, event_queue::EventQueue};
  pub use self::{
      event_queue::{Event, KeyCode},
@@ -667,7 +667,7 @@ index 5ef6796..808012b 100644
              }),
          }
      }
-@@ -135,4 +139,8 @@ impl System {
+@@ -149,4 +153,8 @@ impl System {
      pub fn event_queue(&self) -> RwLockWriteGuard<'_, EventQueue> {
          self.inner.event_queue.write()
      }
@@ -1060,10 +1060,10 @@ index 9208eb7..f1b6c8e 100644
          assert_eq!(offset_of!(RunFrame, regs), 0);
          assert_eq!(offset_of!(RunFrame, cpsr), 64);
 diff --git a/wie-core-arm-native/src/codegen.rs b/wie-core-arm-native/src/codegen.rs
-index 5515912..935d05d 100644
+index 413e134..73a93c9 100644
 --- a/wie-core-arm-native/src/codegen.rs
 +++ b/wie-core-arm-native/src/codegen.rs
-@@ -447,7 +447,12 @@ impl Emitter<'_> {
+@@ -345,7 +345,12 @@ impl Emitter<'_> {
                  let value = self.builder.ins().iconst(types::I32, i64::from(pc));
                  self.store_register(&Reg::PC, value);
              }
@@ -1077,7 +1077,7 @@ index 5515912..935d05d 100644
          } else {
              let next = match next {
                  Some(NextPc::Exchange(value)) => {
-@@ -467,6 +472,29 @@ impl Emitter<'_> {
+@@ -365,6 +370,29 @@ impl Emitter<'_> {
          }
      }
  
@@ -1225,10 +1225,10 @@ index 7937108..d5188dc 100644
          let Some(header_address) = address.checked_sub(size_of::<ListAllocationHeader>() as u32) else {
              return Ok(false);
 diff --git a/wie-core-arm/src/core.rs b/wie-core-arm/src/core.rs
-index 35164b2..ca2487f 100644
+index d5cc0b4..196dccb 100644
 --- a/wie-core-arm/src/core.rs
 +++ b/wie-core-arm/src/core.rs
-@@ -5,6 +5,7 @@ use bytemuck::cast_slice;
+@@ -6,6 +6,7 @@ use miniz_oxide::deflate::{CompressionLevel, compress_to_vec_zlib};
  use spin::Mutex;
  
  use wie_backend::{Options, ProfileCallback, ProfileSample, YieldFuture};
@@ -1236,7 +1236,7 @@ index 35164b2..ca2487f 100644
  use wie_util::{ByteRead, ByteWrite, Result, WieError, read_generic, write_generic};
  
  use crate::{
-@@ -23,6 +24,7 @@ const SVC_STUB_SIZE: u32 = 16;
+@@ -25,6 +26,7 @@ const SVC_STUB_SIZE: u32 = 16;
  const INSTRUCTIONS_PER_YIELD: u32 = 10_000;
  pub const RUN_FUNCTION_LR: u32 = 0x7f000000;
  pub const HEAP_BASE: u32 = 0x40000000;
@@ -1244,18 +1244,18 @@ index 35164b2..ca2487f 100644
  pub const HEAP_SIZE: u32 = 0x10000000;
  
  /// Limit on stack frames recorded per sample. Bounds memory and protects
-@@ -86,6 +88,10 @@ impl ArmCore {
+@@ -95,6 +97,10 @@ impl ArmCore {
  
-         engine.mem_map(FUNCTIONS_BASE, FUNCTIONS_SIZE, MemoryPermission::ReadExecute);
-         engine.mem_map(GLOBAL_DATA_BASE, 0x4000, MemoryPermission::ReadWriteExecute);
+         engine.mem_map(FUNCTIONS_BASE, FUNCTIONS_SIZE);
+         engine.mem_map(GLOBAL_DATA_BASE, 0x4000);
 +        // Real handsets have no memory protection at address 0: a read of *NULL just returns whatever is there. Some titles rely on
 +        // that (Demon Hunter KTF asks its own malloc for 0 bytes, gets NULL, reads *NULL and then skips an empty loop), so keep one
 +        // zero-filled page mapped there instead of failing with "Invalid memory access; address: 0".
-+        engine.mem_map(0, 0x1000, MemoryPermission::ReadWrite);
++        engine.mem_map(0, 0x1000);
  
          let profile = profile.map(|callback| ProfileState {
              samples: BTreeMap::new(),
-@@ -781,6 +787,28 @@ impl ByteWrite for ArmCore {
+@@ -838,6 +844,28 @@ impl ByteWrite for ArmCore {
      }
  }
  
@@ -1264,9 +1264,9 @@ index 35164b2..ca2487f 100644
 +        // A title's image is loaded below the heap; what is mapped above it belongs to the runtime.
 +        let mut ranges: Vec<Range<u32>> = Vec::new();
 +        {
-+            let inner = self.inner.lock();
++            let mapped = self.inner.lock().engine.mapped_ranges();
 +            for page in (0..HEAP_BASE).step_by(DATA_RANGE_STEP as usize) {
-+                if !inner.engine.is_mapped(page, 1) {
++                if !mapped.iter().any(|range| range.contains(&u64::from(page))) {
 +                    continue;
 +                }
 +                match ranges.last_mut() {
@@ -1285,10 +1285,10 @@ index 35164b2..ca2487f 100644
      fn get(core: &ArmCore) -> R;
  }
 diff --git a/wie-core-arm/src/engine/arm32_cpu.rs b/wie-core-arm/src/engine/arm32_cpu.rs
-index d2d99ed..727dbf5 100644
+index 691f230..036c958 100644
 --- a/wie-core-arm/src/engine/arm32_cpu.rs
 +++ b/wie-core-arm/src/engine/arm32_cpu.rs
-@@ -86,12 +86,17 @@ impl Arm32CpuEngine {
+@@ -91,12 +91,17 @@ impl Arm32CpuEngine {
      }
  }
  
@@ -1306,7 +1306,7 @@ index d2d99ed..727dbf5 100644
          let mut interpret_one = false;
          let mut lookup_entry = true;
          let stop_reason = loop {
-@@ -109,6 +114,10 @@ impl ArmEngine for Arm32CpuEngine {
+@@ -114,6 +119,10 @@ impl ArmEngine for Arm32CpuEngine {
                  break EngineStopReason::End;
              }
  
@@ -1317,7 +1317,7 @@ index d2d99ed..727dbf5 100644
              if budget_consumed == count {
                  break EngineStopReason::Yield;
              }
-@@ -129,6 +138,7 @@ impl ArmEngine for Arm32CpuEngine {
+@@ -134,6 +143,7 @@ impl ArmEngine for Arm32CpuEngine {
                          regs: core::array::from_fn(|index| self.cpu.reg_get(Mode::User, index as u8)),
                          cpsr,
                          end,
@@ -1325,7 +1325,7 @@ index d2d99ed..727dbf5 100644
                          ..RunFrame::default()
                      };
                      let result = {
-@@ -150,6 +160,8 @@ impl ArmEngine for Arm32CpuEngine {
+@@ -155,6 +165,8 @@ impl ArmEngine for Arm32CpuEngine {
                          self.cpu.reg_set(Mode::User, index as u8, value);
                      }
                      self.cpu.reg_set(Mode::User, reg::CPSR, frame.cpsr);
@@ -1335,7 +1335,7 @@ index d2d99ed..727dbf5 100644
                          return Err(WieError::InvalidMemoryAccess(frame.fault_address));
                      }
 diff --git a/wie-j2me/src/emulator.rs b/wie-j2me/src/emulator.rs
-index 50df83d..4c4a7d1 100644
+index 8194fa4..5d22885 100644
 --- a/wie-j2me/src/emulator.rs
 +++ b/wie-j2me/src/emulator.rs
 @@ -122,6 +122,7 @@ impl J2MESuite {
@@ -1388,7 +1388,7 @@ index 50df83d..4c4a7d1 100644
          if let Err(error) = Canvas::set_key_codes(
              &jvm,
              [
-@@ -250,6 +252,10 @@ impl Emulator for J2MEEmulator {
+@@ -256,6 +258,10 @@ impl Emulator for J2MEEmulator {
          false
      }
  
@@ -1654,10 +1654,10 @@ index a394e4c..227b249 100644
  pub use jvm_implementation::{JvmImplementation, RustJavaJvmImplementation};
  use runtime::JvmRuntime;
 diff --git a/wie-ktf/src/emulator.rs b/wie-ktf/src/emulator.rs
-index fe5a647..1c50ec7 100644
+index 0a228a8..1579700 100644
 --- a/wie-ktf/src/emulator.rs
 +++ b/wie-ktf/src/emulator.rs
-@@ -204,6 +204,10 @@ impl Emulator for KtfEmulator {
+@@ -211,6 +211,10 @@ impl Emulator for KtfEmulator {
          self.core.is_preparing()
      }
  
@@ -1669,7 +1669,7 @@ index fe5a647..1c50ec7 100644
          self.system.event_queue().push(event)
      }
 diff --git a/wie-ktf/src/runtime/wipi_c/method_table.rs b/wie-ktf/src/runtime/wipi_c/method_table.rs
-index 34c0f20..6d02cb0 100644
+index 51d2c51..9559da7 100644
 --- a/wie-ktf/src/runtime/wipi_c/method_table.rs
 +++ b/wie-ktf/src/runtime/wipi_c/method_table.rs
 @@ -299,21 +299,6 @@ pub fn get_media_method_table() -> Vec<WIPICMethodBody> {
@@ -1801,10 +1801,10 @@ index 34c0f20..6d02cb0 100644
              WIPICKernelMethodId::GetSystemState => Some(gen_stub(46, "OEMC_knlGetSystemState")),
              WIPICKernelMethodId::CreateSystemProgressBar => Some(gen_stub(47, "OEMC_knlCreateSystemProgressBar")),
 diff --git a/wie-lgt/src/emulator.rs b/wie-lgt/src/emulator.rs
-index 292ca5d..20ca605 100644
+index 545db2a..c6f2bdf 100644
 --- a/wie-lgt/src/emulator.rs
 +++ b/wie-lgt/src/emulator.rs
-@@ -206,6 +206,10 @@ impl Emulator for LgtEmulator {
+@@ -213,6 +213,10 @@ impl Emulator for LgtEmulator {
          self.core.is_preparing()
      }
  
@@ -1816,7 +1816,7 @@ index 292ca5d..20ca605 100644
          self.system.event_queue().push(event)
      }
 diff --git a/wie-lgt/src/runtime.rs b/wie-lgt/src/runtime.rs
-index f41ac68..80261d1 100644
+index 7c989c6..adbc007 100644
 --- a/wie-lgt/src/runtime.rs
 +++ b/wie-lgt/src/runtime.rs
 @@ -1,4 +1,5 @@
@@ -2371,20 +2371,20 @@ index 0000000..95cb241
 +    Ok(Return { value, next })
 +}
 diff --git a/wie-lgt/src/runtime/init.rs b/wie-lgt/src/runtime/init.rs
-index bb3d3ea..7125223 100644
+index a542ace..2233229 100644
 --- a/wie-lgt/src/runtime/init.rs
 +++ b/wie-lgt/src/runtime/init.rs
-@@ -77,6 +77,8 @@ pub async fn load_native(core: &mut ArmCore, system: &System, jvm: &Jvm, jar_pat
+@@ -76,6 +76,8 @@ pub async fn load_native(core: &mut ArmCore, system: &System, jvm: &Jvm, jar_pat
      tracing::debug!("ptr_init_param_1: {ptr_init_param_1:#x}");
      tracing::debug!("ptr_init_param_2: {ptr_init_param_2:#x}");
  
 +    super::game_rules::install(core, system, jvm)?;
 +
      tracing::debug!("Calling entrypoint {entrypoint:#x}");
-     let _: () = core
-         .run_function(entrypoint | 1, &[ptr_init_param_1, ptr_init_param_2, 0])
+     let _: () = core.run_function(entrypoint | 1, &[ptr_init_param_1, ptr_init_param_2, 0]).await?;
+ 
 diff --git a/wie-lgt/src/runtime/wipi_c.rs b/wie-lgt/src/runtime/wipi_c.rs
-index 9c0bfcf..b533cc8 100644
+index ffa7c5f..77c3454 100644
 --- a/wie-lgt/src/runtime/wipi_c.rs
 +++ b/wie-lgt/src/runtime/wipi_c.rs
 @@ -1,6 +1,6 @@
@@ -2504,7 +2504,7 @@ index 712a133..ed8a343 100644
 +        .await
 +}
 diff --git a/wie-midp/src/classes/javax/microedition/io/connector.rs b/wie-midp/src/classes/javax/microedition/io/connector.rs
-index 6a3328b..889e094 100644
+index 579adce..da9f02a 100644
 --- a/wie-midp/src/classes/javax/microedition/io/connector.rs
 +++ b/wie-midp/src/classes/javax/microedition/io/connector.rs
 @@ -16,7 +16,7 @@ pub struct Connector;
@@ -2613,7 +2613,7 @@ index 6a3328b..889e094 100644
          let connection: ClassInstanceRef<Connection> = jvm
              .invoke_static(
 diff --git a/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs b/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
-index 2b4b6f9..e1754e0 100644
+index 280e8c7..de96144 100644
 --- a/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
 +++ b/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
 @@ -521,7 +521,11 @@ impl Graphics {
@@ -3063,7 +3063,7 @@ index d613015..f97c22d 100644
      ]
  }
 diff --git a/wie-skt/src/emulator.rs b/wie-skt/src/emulator.rs
-index 6566628..6b3a69c 100644
+index 1c079b5..c6a0eb0 100644
 --- a/wie-skt/src/emulator.rs
 +++ b/wie-skt/src/emulator.rs
 @@ -23,6 +23,7 @@ use crate::archive::wmr_icon;
@@ -3106,7 +3106,7 @@ index 6566628..6b3a69c 100644
  
          let main_class_name = if let Some(x) = main_class_name {
              x.replace('.', "/")
-@@ -208,6 +211,10 @@ impl Emulator for SktEmulator {
+@@ -214,6 +217,10 @@ impl Emulator for SktEmulator {
          false
      }
  
@@ -3118,7 +3118,7 @@ index 6566628..6b3a69c 100644
          self.system.event_queue().push(event)
      }
 diff --git a/wie-skt/src/native/wipi_c/method_table.rs b/wie-skt/src/native/wipi_c/method_table.rs
-index 8e6f9db..817b620 100644
+index e00ed2d..1477bea 100644
 --- a/wie-skt/src/native/wipi_c/method_table.rs
 +++ b/wie-skt/src/native/wipi_c/method_table.rs
 @@ -350,8 +350,8 @@ pub fn get_net_method_table() -> [WIPICMethodBody; size_of::<NetApiLinkTable>()
@@ -3166,7 +3166,7 @@ index ffae921..5b7c080 100644
      }
  }
 diff --git a/wie-skvm/src/classes/com/skt/m/sms.rs b/wie-skvm/src/classes/com/skt/m/sms.rs
-index f97a594..da9e22a 100644
+index 547683a..9c9e422 100644
 --- a/wie-skvm/src/classes/com/skt/m/sms.rs
 +++ b/wie-skvm/src/classes/com/skt/m/sms.rs
 @@ -56,7 +56,7 @@ impl SMS {
@@ -3188,7 +3188,7 @@ index f97a594..da9e22a 100644
  
      #[method(name = "setSMSListener", public, static)]
 diff --git a/wie-wipi-c/src/api/graphics.rs b/wie-wipi-c/src/api/graphics.rs
-index 8b1b655..cc4ce53 100644
+index b2efdef..6122a5c 100644
 --- a/wie-wipi-c/src/api/graphics.rs
 +++ b/wie-wipi-c/src/api/graphics.rs
 @@ -727,6 +727,12 @@ pub async fn draw_string(
@@ -3215,6 +3215,47 @@ index 8b1b655..cc4ce53 100644
          })
          .await
  }
+diff --git a/wie-wipi-c/src/api/graphics/framebuffer.rs b/wie-wipi-c/src/api/graphics/framebuffer.rs
+index 6f171c0..e3ed123 100644
+--- a/wie-wipi-c/src/api/graphics/framebuffer.rs
++++ b/wie-wipi-c/src/api/graphics/framebuffer.rs
+@@ -125,6 +125,8 @@ impl FrameBuffer {
+                 self.0.height as _,
+                 self.data(context)?,
+             )),
++            // A zeroed record (failed or already destroyed surface): the handset draws nothing.
++            0 => Box::new(VecImageBuffer::<Rgb565Pixel>::from_raw(0, 0, Vec::new())),
+             _ => unimplemented!("Unsupported pixel format: {}", self.0.bpp),
+         })
+     }
+@@ -141,6 +143,7 @@ impl FrameBuffer {
+                 self.0.height as _,
+                 self.data(context)?,
+             ))),
++            0 => Box::new(ImageBufferCanvas::new(VecImageBuffer::<Rgb565Pixel>::from_raw(0, 0, Vec::new()))),
+             _ => unimplemented!("Unsupported pixel format: {}", self.0.bpp),
+         };
+ 
+@@ -158,6 +161,9 @@ impl FrameBuffer {
+         operation: impl Into<PixelOperation>,
+         draw: impl FnOnce(&mut dyn Rasterizer),
+     ) -> Result<()> {
++        if self.0.bpp == 0 {
++            return Ok(());
++        }
+         let operation = operation.into();
+         if matches!(operation, PixelOperation::Alpha(255)) {
+             let mut canvas = self.canvas(context)?;
+@@ -247,6 +253,9 @@ impl FrameBuffer {
+     }
+ 
+     pub fn write(&self, context: &mut dyn WIPICContext, data: &[u8]) -> Result<()> {
++        if self.0.bpp == 0 {
++            return Ok(());
++        }
+         context.write_bytes(context.data_ptr(self.0.buf)?, data)
+     }
+ 
 diff --git a/wie-wipi-c/src/api/media.rs b/wie-wipi-c/src/api/media.rs
 index d96ef3e..90638d4 100644
 --- a/wie-wipi-c/src/api/media.rs
@@ -3668,7 +3709,7 @@ index 967036c..ad53bea 100644
          Ok(())
      }
 diff --git a/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs b/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
-index de9100e..b937644 100644
+index 8ca8460..5078fcc 100644
 --- a/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
 +++ b/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
 @@ -78,7 +78,12 @@ impl Display {
