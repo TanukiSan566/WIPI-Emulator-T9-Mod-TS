@@ -1,5 +1,5 @@
 diff --git a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
-index 015f022..a805907 100644
+index 14b5cdf..4417627 100644
 --- a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
 +++ b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
 @@ -395,7 +395,10 @@ class MainActivity : ComponentActivity() {
@@ -154,11 +154,139 @@ index 6685eab..7dfc25f 100644
  /// 游戏福利离线化（虚拟联网 / 增值服务总开关）
  #[unsafe(no_mangle)]
  pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetVnetEnabled(_env: JNIEnv, _class: JClass, enabled: jboolean) {
+diff --git a/rust/wipi_core/src/aot_cache.rs b/rust/wipi_core/src/aot_cache.rs
+new file mode 100644
+index 0000000..372924d
+--- /dev/null
++++ b/rust/wipi_core/src/aot_cache.rs
+@@ -0,0 +1,114 @@
++//! ARM 预编译结果的磁盘缓存：同一游戏第二次启动直接读取，不再重新编译。
++use std::{
++    fs,
++    path::{Path, PathBuf},
++    sync::Mutex,
++    time::SystemTime,
++};
++
++/// 所有游戏的缓存总上限。单个游戏约 20~35 MB。
++const LIMIT: u64 = 300 * 1024 * 1024;
++
++/// 换了构建就换目录：补丁改了生成代码时，上游的缓存版本号不一定跟着变。
++fn build_id() -> &'static str {
++    option_env!("GITHUB_SHA").unwrap_or(env!("CARGO_PKG_VERSION"))
++}
++
++static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
++
++/// data_dir 是 `games/<id>/data`。
++pub fn set_dir(data_dir: &Path) {
++    let base = data_dir.join("aot");
++    // 删掉旧构建留下的缓存
++    for e in fs::read_dir(&base).into_iter().flatten().flatten() {
++        if e.file_name() != build_id() {
++            let _ = fs::remove_dir_all(e.path());
++        }
++    }
++    *DIR.lock().unwrap() = Some(base.join(build_id()));
++}
++
++/// 超过上限时从最久没用的删起，`keep` 不删。
++fn prune(games: &Path, keep: &Path, limit: u64) {
++    let list = |p: &Path| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
++    let mut files: Vec<(SystemTime, u64, PathBuf)> = list(games)
++        .iter()
++        .flat_map(|g| list(&g.join("data/aot")))
++        .flat_map(|build| list(&build))
++        .filter_map(|f| {
++            let m = f.metadata().ok()?;
++            Some((m.modified().ok()?, m.len(), f))
++        })
++        .collect();
++    let mut total: u64 = files.iter().map(|f| f.1).sum();
++    files.sort();
++    for (_, len, path) in files {
++        if total <= limit {
++            break;
++        }
++        if path != keep && fs::remove_file(&path).is_ok() {
++            total -= len;
++        }
++    }
++}
++
++pub struct FileCache(PathBuf);
++
++pub fn get() -> Option<Box<dyn wie_core_arm_native::NativeCache>> {
++    let dir = DIR.lock().unwrap().clone()?;
++    Some(Box::new(FileCache(dir)))
++}
++
++impl FileCache {
++    fn path(&self, key: &[u8; 32]) -> PathBuf {
++        self.0.join(key.iter().map(|b| format!("{b:02x}")).collect::<String>())
++    }
++}
++
++impl wie_core_arm_native::NativeCache for FileCache {
++    fn load(&mut self, key: &[u8; 32]) -> wie_util::Result<Option<Vec<u8>>> {
++        let path = self.path(key);
++        let bytes = fs::read(&path).ok();
++        // 记下最近使用时间，清理时先删久未游玩的
++        if bytes.is_some()
++            && let Ok(f) = fs::File::options().append(true).open(&path)
++        {
++            let _ = f.set_modified(SystemTime::now());
++        }
++        Ok(bytes)
++    }
++
++    // 写缓存失败不影响游戏：先写临时文件再改名，避免中途退出留下半个文件
++    fn store(&mut self, key: &[u8; 32], artifact: &[u8]) -> wie_util::Result<()> {
++        let path = self.path(key);
++        let tmp = path.with_extension("tmp");
++        if let Err(e) = fs::create_dir_all(&self.0).and_then(|_| fs::write(&tmp, artifact)).and_then(|_| fs::rename(&tmp, &path)) {
++            tracing::warn!("aot cache write failed: {e}");
++            let _ = fs::remove_file(&tmp);
++        } else if let Some(games) = self.0.ancestors().nth(4) {
++            // self.0 = games/<id>/data/aot/<build>
++            prune(games, &path, LIMIT);
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn prune_removes_oldest_and_keeps_new_one() {
++        let root = std::env::temp_dir().join(format!("aot-prune-{}", std::process::id()));
++        let files: Vec<PathBuf> = (0..3).map(|i| root.join(format!("g{i}/data/aot/b/k"))).collect();
++        for (i, f) in files.iter().enumerate() {
++            fs::create_dir_all(f.parent().unwrap()).unwrap();
++            fs::write(f, [0u8; 10]).unwrap();
++            let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100 + i as u64);
++            fs::File::options().append(true).open(f).unwrap().set_modified(t).unwrap();
++        }
++        prune(&root, &files[0], 20);
++        assert!(files[0].exists() && !files[1].exists() && files[2].exists());
++        fs::remove_dir_all(&root).unwrap();
++    }
++}
 diff --git a/rust/wipi_core/src/lib.rs b/rust/wipi_core/src/lib.rs
-index 3a76c7f..80eb0a5 100644
+index 3a76c7f..18d53cb 100644
 --- a/rust/wipi_core/src/lib.rs
 +++ b/rust/wipi_core/src/lib.rs
-@@ -8,7 +8,7 @@ pub mod session;
+@@ -1,6 +1,7 @@
+ //! Platform-agnostic mobile host for the wie emulator core.
+ //! Android(JNI)와 iOS(C ABI) 브리지가 공유하는 platform 구현과 세션 로직.
+ 
++pub mod aot_cache;
+ pub mod cheat;
+ pub mod platform;
+ pub mod session;
+@@ -8,7 +9,7 @@ pub mod session;
  use std::collections::BTreeMap;
  
  use wie_backend::{Emulator, Options, Platform, extract_zip};
@@ -167,7 +295,7 @@ index 3a76c7f..80eb0a5 100644
  use wie_j2me::J2MEEmulator;
  use wie_ktf::KtfEmulator;
  use wie_lgt::LgtEmulator;
-@@ -207,10 +207,10 @@ pub fn extract_metadata(buf: &[u8]) -> GameMetadata {
+@@ -207,10 +208,10 @@ pub fn extract_metadata(buf: &[u8]) -> GameMetadata {
      // ez-java(JAD+JAR) 패키지: 이름은 JAD의 MIDlet-Name(UTF-8), 아이콘은 JAR 안의 PNG.
      // 호스트는 이름을 EUC-KR로 디코딩하므로 여기서 맞춰 인코딩한다. 판별 순서는 create_emulator와 같다.
      let other_platform = KtfEmulator::loadable_archive(&files) || LgtEmulator::loadable_archive(&files) || SktEmulator::loadable_archive(&files);
@@ -181,7 +309,7 @@ index 3a76c7f..80eb0a5 100644
          };
      }
  
-@@ -271,7 +271,7 @@ fn normalize_layout(files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8
+@@ -271,7 +272,7 @@ fn normalize_layout(files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8
      let recognised = KtfEmulator::loadable_archive(&files)
          || LgtEmulator::loadable_archive(&files)
          || SktEmulator::loadable_archive(&files)
@@ -190,16 +318,16 @@ index 3a76c7f..80eb0a5 100644
      if recognised {
          return files;
      }
-@@ -465,7 +465,7 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8],
+@@ -465,7 +466,7 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8],
      let options = Options {
          aot: match std::env::var("WIE_AOT").as_deref() {
              Ok("off") => None,
 -            _ => Some(Box::new(PortableExecutor::new())),
-+            _ => Some(Box::new(NativeExecutor::new(None))),
++            _ => Some(Box::new(NativeExecutor::new(crate::aot_cache::get()))),
          },
          ..Options::default()
      };
-@@ -499,10 +499,10 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8],
+@@ -499,10 +500,10 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8],
                  platform
              };
              Ok(Box::new(SktEmulator::from_archive(platform, files, Vec::new(), options)?))
@@ -212,7 +340,7 @@ index 3a76c7f..80eb0a5 100644
          } else if let [(_, jar)] = files
              .iter()
              .filter(|(name, _)| name.to_ascii_lowercase().ends_with(".jar"))
-@@ -550,7 +550,7 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8],
+@@ -550,7 +551,7 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8],
                  options,
              )?))
          } else {
@@ -594,7 +722,7 @@ index d4641bd..91c7f0e 100644
          for c in image.colors() {
              pixels.extend_from_slice(&[c.r, c.g, c.b, c.a]);
 diff --git a/rust/wipi_core/src/session.rs b/rust/wipi_core/src/session.rs
-index b8bc4cf..c4a7f6b 100644
+index b8bc4cf..2197be3 100644
 --- a/rust/wipi_core/src/session.rs
 +++ b/rust/wipi_core/src/session.rs
 @@ -16,7 +16,7 @@ use std::{
@@ -646,7 +774,15 @@ index b8bc4cf..c4a7f6b 100644
              Ok(Err(e)) => {
                  *lock_error(&error) = Some(SessionError {
                      kind: ErrorKind::Runtime,
-@@ -789,6 +797,14 @@ pub fn set_speed(percent: u32) {
+@@ -734,6 +742,7 @@ pub fn start(
+         stale.platform.shutdown_audio();
+     }
+ 
++    crate::aot_cache::set_dir(&data_dir);
+     let platform = Arc::new(MobilePlatform::new(data_dir, crate::SCREEN_WIDTH, crate::SCREEN_HEIGHT, soundfont_path));
+     let (key_tx, key_rx) = channel();
+     let (cheat_tx, cheat_rx) = channel();
+@@ -789,6 +798,14 @@ pub fn set_speed(percent: u32) {
      }
  }
  
