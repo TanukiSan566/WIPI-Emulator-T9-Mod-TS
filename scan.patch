@@ -61,7 +61,7 @@ index 56daa54..0f936cd 100644
      fn renumber_drops_old_noise_and_keeps_translations() {
          let dir = std::env::temp_dir().join(format!("wipi_renum_{}", std::process::id()));
 diff --git a/rust/wipi_translate/src/scan.rs b/rust/wipi_translate/src/scan.rs
-index 0350b30..a1ed2da 100644
+index 0350b30..4fb633d 100644
 --- a/rust/wipi_translate/src/scan.rs
 +++ b/rust/wipi_translate/src/scan.rs
 @@ -118,9 +118,12 @@ fn structured_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
@@ -78,7 +78,7 @@ index 0350b30..a1ed2da 100644
              out.extend(parts);
          }
      }
-@@ -137,6 +140,27 @@ pub fn is_suspect_short(s: &str) -> bool {
+@@ -137,6 +140,55 @@ pub fn is_suspect_short(s: &str) -> bool {
      (1..=3).contains(&h.len()) && h.iter().any(|&c| !crate::common::COMMON.contains(c))
  }
  
@@ -96,6 +96,10 @@ index 0350b30..a1ed2da 100644
 +            return true;
 +        }
 +    }
++    // 带空格或 ! ? ~ 的多半是台词（`껄껄껄~`、`멍멍멍!`），不按这条判
++    if !cs.iter().any(|&c| matches!(c, ' ' | '!' | '?' | '~')) && mostly_tripled(&cs) {
++        return true;
++    }
 +    let hangul = cs.iter().filter(|&&c| is_hangul(c)).count();
 +    if cs.len() > 10 || !(1..=4).contains(&hangul) || cs.contains(&' ') || cs.contains(&'%') || !cs.iter().any(char::is_ascii_alphabetic) {
 +        return false;
@@ -103,10 +107,34 @@ index 0350b30..a1ed2da 100644
 +    cs.iter().any(|&c| is_hangul(c) && !crate::common::COMMON.contains(c)) || (hangul == 1 && cs[0].is_ascii_lowercase())
 +}
 +
++/// `곽곽곽`、`떰떰떰`、`독독독낫낫낫`：一半以上的韩文处在“同一字连续 3 次以上”里（拟声词除外）
++fn mostly_tripled(cs: &[char]) -> bool {
++    let (mut hangul, mut tripled, mut run) = (0, 0, 0);
++    let mut prev = None;
++    for &c in cs {
++        if !is_hangul(c) {
++            prev = None;
++            continue;
++        }
++        run = if prev == Some(c) { run + 1 } else { 1 };
++        prev = Some(c);
++        hangul += 1;
++        // 씨 是真会连写的字（`씨씨씨`）
++        if !ONOMATOPOEIA.contains(c) && !"씨응멍꽝껄쯧차".contains(c) {
++            tripled += match run {
++                3 => 3,
++                4.. => 1,
++                _ => 0,
++            };
++        }
++    }
++    tripled * 2 >= hangul && tripled > 0
++}
++
  /// 长片段里常用字太少：是把图片/音效数据解成了字
  fn mostly_rare(s: &str) -> bool {
      let (mut total, mut common) = (0, 0);
-@@ -208,9 +232,68 @@ fn exact_text(bytes: &[u8]) -> Option<String> {
+@@ -208,9 +260,68 @@ fn exact_text(bytes: &[u8]) -> Option<String> {
      ok.then(|| text.into_owned())
  }
  
@@ -177,7 +205,7 @@ index 0350b30..a1ed2da 100644
          let (mut at, mut parts) = (start, Vec::new());
          while at < run.len() {
              let len = run[at] as usize;
-@@ -226,6 +309,15 @@ fn length_chain(run: &[u8]) -> Option<Vec<String>> {
+@@ -226,6 +337,15 @@ fn length_chain(run: &[u8]) -> Option<Vec<String>> {
      })
  }
  
@@ -193,7 +221,7 @@ index 0350b30..a1ed2da 100644
  /// 文本表：u16 条数 n，接着 n+1 个递增的 u16 偏移（第一个紧跟在表后面），每两个偏移之间是一句
  fn offset_table(data: &[u8]) -> Option<Vec<String>> {
      let word = |at: usize| data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
-@@ -234,7 +326,7 @@ fn offset_table(data: &[u8]) -> Option<Vec<String>> {
+@@ -234,7 +354,7 @@ fn offset_table(data: &[u8]) -> Option<Vec<String>> {
      if offsets[0] != 4 + 2 * n || offsets.windows(2).any(|w| w[0] > w[1]) || offsets[n] > data.len() {
          return None;
      }
@@ -202,7 +230,7 @@ index 0350b30..a1ed2da 100644
      (parts.len() * 2 >= n).then_some(parts)
  }
  
-@@ -246,9 +338,14 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+@@ -246,9 +366,14 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      if to >= data.len() && !complete {
          return;
      }
@@ -218,7 +246,7 @@ index 0350b30..a1ed2da 100644
              out.extend(parts);
              return;
          }
-@@ -263,12 +360,16 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+@@ -263,12 +388,16 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      // 独立字符串的边界：前面是 NUL（或「长度字节 + 前一个字符串的 NUL」/ 数据开头），后面是控制字符/NUL/数据结尾。
      // 随机的二进制里偶然凑出 2~3 个常用字并不罕见（每 8MB 上千处），所以短的片段必须满足边界；够长（≥4 字）才不看边界。
      let left_ok = from == 0 || data[from - 1] == 0 || (data[from - 1] < 0x20 && (from < 2 || data[from - 2] == 0));
@@ -237,7 +265,7 @@ index 0350b30..a1ed2da 100644
          return;
      }
      let (text, _, bad) = EUC_KR.decode(&data[from..to]);
-@@ -278,6 +379,137 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
+@@ -278,6 +407,137 @@ fn flush_euckr(data: &[u8], from: usize, to: usize, common: usize, rare: usize,
      }
  }
  
@@ -375,7 +403,7 @@ index 0350b30..a1ed2da 100644
  /// UTF-8（含 Java `readUTF` 的修改版 UTF-8）里的韩文。只认「音节 + ASCII 可见字符」，随机数据几乎不会凑出来。
  pub fn scan_utf8(data: &[u8], out: &mut Vec<String>) {
      let n = data.len();
-@@ -398,6 +630,169 @@ fn mostly_unusual(s: &str) -> bool {
+@@ -398,6 +658,169 @@ fn mostly_unusual(s: &str) -> bool {
  
  const MAX_PREFIXED: usize = 2000;
  
@@ -545,7 +573,7 @@ index 0350b30..a1ed2da 100644
  /// 带长度前缀的字符串表：
  /// - `u16(小端) 字数 + UTF-16LE`：KTF/LGT 的 Java 写法游戏把字符串常量这样编进 `client.bin` / `binary.mod`；
  /// - `u16(大端) 字节数 + UTF-8`：`DataOutputStream.writeUTF` 写的语言资源。
-@@ -498,6 +893,7 @@ pub fn scan_memory(data: &[u8], out: &mut Vec<String>) {
+@@ -498,6 +921,7 @@ pub fn scan_memory(data: &[u8], out: &mut Vec<String>) {
          }
      }
      out.append(&mut loose);
@@ -553,7 +581,7 @@ index 0350b30..a1ed2da 100644
  }
  
  /// 不带条数的偏移表：开头就是一串递增的 u16 偏移，第一个偏移正好是表长
-@@ -509,7 +905,7 @@ fn bare_offset_table(data: &[u8]) -> Option<Vec<String>> {
+@@ -509,7 +933,7 @@ fn bare_offset_table(data: &[u8]) -> Option<Vec<String>> {
          return None;
      }
      offsets.push(data.len());
@@ -562,7 +590,7 @@ index 0350b30..a1ed2da 100644
      (parts.len() * 2 >= first / 2).then_some(parts)
  }
  
-@@ -568,10 +964,27 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+@@ -568,10 +992,27 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
      if scan_class(data, out) {
          return;
      }
@@ -590,7 +618,7 @@ index 0350b30..a1ed2da 100644
      if depth < 3 {
          for view in inflated_views(data) {
              scan_entry(&view, depth + 1, out);
-@@ -583,6 +996,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+@@ -583,6 +1024,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
  pub fn game_strings(game: &[u8]) -> Vec<String> {
      let mut out = Vec::new();
      scan_entry(game, 0, &mut out);
@@ -598,7 +626,7 @@ index 0350b30..a1ed2da 100644
      let mut seen = HashSet::new();
      out.retain(|s| seen.insert(s.clone()));
      out
-@@ -602,6 +1016,39 @@ mod tests {
+@@ -602,6 +1044,39 @@ mod tests {
          out
      }
  
@@ -638,7 +666,7 @@ index 0350b30..a1ed2da 100644
      #[test]
      fn short_standalone_words_are_found_in_game_files() {
          let mut data = vec![0u8, 1, 2, 0];
-@@ -724,6 +1171,62 @@ mod tests {
+@@ -724,6 +1199,62 @@ mod tests {
          assert!(out.iter().any(|s| s == "스킬 포인트가 부족합니다"), "{out:?}");
      }
  
@@ -701,7 +729,7 @@ index 0350b30..a1ed2da 100644
      #[test]
      fn offset_table_without_a_count() {
          let parts = ["세율이 너무 높습니다.", "공해와 건강", "시작", "종료"];
-@@ -789,6 +1292,145 @@ mod perf {
+@@ -789,6 +1320,145 @@ mod perf {
  
  #[cfg(test)]
  mod tail_tests {
@@ -847,7 +875,7 @@ index 0350b30..a1ed2da 100644
      use super::trim_stray_tail as t;
  
      #[test]
-@@ -802,3 +1444,18 @@ mod tail_tests {
+@@ -802,3 +1472,33 @@ mod tail_tests {
          assert_eq!(t("눈부신 빛"), "눈부신 빛");
      }
  }
@@ -862,6 +890,21 @@ index 0350b30..a1ed2da 100644
 +            assert!(is_noise(bad), "{bad}");
 +        }
 +        for good in ["크하하하하하하", "으아아아아아아!", "Lv업", "HP회복", "%s님과", "d각성제", "희귀한 디바인몬은 좋아", "씨씨씨"] {
++            assert!(!is_noise(good), "{good}");
++        }
++    }
++}
++
++#[cfg(test)]
++mod tripled_tests {
++    use super::is_noise;
++
++    #[test]
++    fn tripled_syllables_are_noise() {
++        for bad in ["곽곽곽", "뙤뙤뙤", "떰떰떰", "독독독낫낫낫", "곽곽곽곽1"] {
++            assert!(is_noise(bad), "{bad}");
++        }
++        for good in ["응응응", "꽝꽝꽝!", "x[강아지]s 멍멍멍!", "껄껄껄~ 네.", "하하하!", "크크크", "너무너무 좋아", "독 독 독", "빨리빨리", "돌돌돌 굴러가는 바위를 조심해"] {
 +            assert!(!is_noise(good), "{good}");
 +        }
 +    }
