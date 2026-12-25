@@ -1,0 +1,54 @@
+# 붉은보석（LGT，000298AD）文字替换规则。改完重新启动游戏生效。“#”后面是注释。
+format = 1
+match = 붉은보석, 红宝石, 000298AD
+
+# 指纹：画字函数开头 + 画面上的提示文字
+check = 0x65ac: f0 b5 85 b0 05 1c 04 91
+check = 0x41a5c: b0 d4 c0 d3
+
+# 屏幕缓冲区句柄与宽高所在的内存地址
+screen = 0x1504a00
+screen_width = 0x5c
+screen_height = 0x60
+screen_buffers = 0
+font_size = 11
+
+# 画字函数 draw(文字, x中心, y, 折行宽, 样式, R, G, B)
+[draw]
+function = 0x65ad
+scan = 0x1000-0x4dccc
+encoding = cp949
+text_param = 0
+x_param = 1
+y_param = 2
+width_param = 3
+color_params = 5, 6, 7
+line_height = 16
+align_param = 3
+align_center = 0xffffffff
+
+# 气泡对话 (文字, x中心, y, 折行宽, 速度, R, G, B)
+[draw]
+function = 0x6671
+scan = 0x1000-0x4dccc
+encoding = cp949
+text_param = 0
+x_param = 1
+y_param = 2
+width_param = 3
+color_params = 5, 6, 7
+line_height = 16
+align_param = 3
+align_center = 0xffffffff
+
+# 剧情、任务等底层画字 (文字, 起点, 终点, x左, y, 折行宽)。颜色由游戏事先写在全局变量里
+[draw]
+function = 0x6289
+scan = 0x1000-0x4dccc
+encoding = cp949
+text_param = 0
+x_param = 3
+y_param = 4
+width_param = 5
+color_globals = 0x1506dc4, 0x1506dd4, 0x1506dbc
+line_height = 16

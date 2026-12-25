@@ -1827,10 +1827,10 @@ index 7c989c6..adbc007 100644
  mod stdlib;
 diff --git a/wie-lgt/src/runtime/game_rules.rs b/wie-lgt/src/runtime/game_rules.rs
 new file mode 100644
-index 0000000..95cb241
+index 0000000..6bb8b0d
 --- /dev/null
 +++ b/wie-lgt/src/runtime/game_rules.rs
-@@ -0,0 +1,539 @@
+@@ -0,0 +1,568 @@
 +//! 游戏专属文字替换：规则来自 Game_translate_profile/<游戏>/<游戏>_Code.txt，这里不写死任何游戏。
 +//! 三种规则：[draw] 整句画字函数（改字面量池里的函数指针）、[dialog] 逐字打字的对话函数（整段接管）、
 +//! [line] Thumb 里“画一行”的调用点。所有 check 指纹都对得上才会改游戏内存。
@@ -2112,9 +2112,22 @@ index 0000000..95cb241
 +        Some(i) => core.read_param(i as usize)?,
 +        None => 0,
 +    };
-+    let rgb = match own.get("color_param") {
-+        Some(i) => core.read_param(i as usize)?,
-+        None => own.or("color", 0xffffff),
++    // color_params = R, G, B 三个参数的序号；color_param = 单个 0xRRGGBB 参数
++    let channels = <[u32; 3]>::try_from(own.list("color_params"));
++    let rgb = match (channels, own.get("color_param")) {
++        (Ok([r, g, b]), _) => {
++            let mut channel = |i: u32| core.read_param(i as usize).map(|v| v & 0xff);
++            (channel(r)? << 16) | (channel(g)? << 8) | channel(b)?
++        }
++        (_, Some(i)) => core.read_param(i as usize)?,
++        // color_globals = 游戏存当前颜色 R, G, B 的三个内存地址
++        _ => match <[u32; 3]>::try_from(own.list("color_globals")) {
++            Ok([r, g, b]) => {
++                let channel = |a: u32| read_generic::<u32, _>(core, a).map(|v| v & 0xff);
++                (channel(r)? << 16) | (channel(g)? << 8) | channel(b)?
++            }
++            Err(_) => own.or("color", 0xffffff),
++        },
 +    };
 +
 +    let mut size = rule.global.or("font_size", 11) as f32;
@@ -2122,10 +2135,22 @@ index 0000000..95cb241
 +    // 原文大约占的宽度（韩文 11、半角 6 像素）：译文超出时缩小字号；短句至少给 120 像素
 +    let original_width: u32 = original.chars().map(|c| if c.is_ascii() { 6 } else { 11 }).sum();
 +    let limit = (original_width.max(120) as f32).min(width as f32);
-+    if text_width > limit {
++    // width_param：原函数会按这个宽度折行，译文也照样折行而不是缩小字号
++    let wrap_width = match own.get("width_param") {
++        Some(i) => core.read_param(i as usize)? as i32,
++        None => 0,
++    };
++    let lines = if (24..=width).contains(&wrap_width) {
++        let lines = wrap(&font, &translated, wrap_width as f32, size);
++        text_width = lines.iter().map(|l| string_width(&font, l, size)).fold(0.0, f32::max);
++        lines
++    } else if text_width > limit {
 +        size = (size * limit / text_width).max(8.0);
 +        text_width = string_width(&font, &translated, size);
-+    }
++        alloc::vec![translated]
++    } else {
++        alloc::vec![translated]
++    };
 +    let text_width = text_width as i32;
 +    let has = |key: &str| flags & own.or(key, 0) != 0;
 +    let mut left = x;
@@ -2143,7 +2168,11 @@ index 0000000..95cb241
 +    }
 +
 +    let mut wipic = LgtWIPICContext::new(core.clone(), system.clone(), jvm.clone());
-+    draw_replacement_at(&mut wipic, WIPICIndirectPtr(buffer), font, translated, left, top, color(rgb), size).await?;
++    let line_height = own.or("line_height", size as u32 + 3) as i32;
++    for (i, line) in lines.into_iter().enumerate() {
++        let line_top = top + i as i32 * line_height;
++        draw_replacement_at(&mut wipic, WIPICIndirectPtr(buffer), font.clone(), line, left, line_top, color(rgb), size).await?;
++    }
 +
 +    Ok(Jump(lr))
 +}
