@@ -1,0 +1,13 @@
+# 어스토니시아 EP3（SKT，自带点阵字库）
+format = 1
+match = 어스토니시아ep3, 0053943778
+
+[java]
+graphics = f.T
+# 对话框：整段换成译文后再由游戏自己换行、翻页
+dialog = f.a(IIILjava/lang/String;IIIZZZILw;)Ljava/lang/String;
+# 所有文字最后都经过这里
+draw = f.b(Ljava/lang/String;II)V
+# 量宽度：汉字按韩文字宽算
+width = f.c(Ljava/lang/String;)I
+width = f.b(Ljava/lang/String;)I

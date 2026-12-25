@@ -1,0 +1,65 @@
+diff --git a/wie-skt/src/emulator.rs b/wie-skt/src/emulator.rs
+index c6a0eb0..b63cacd 100644
+--- a/wie-skt/src/emulator.rs
++++ b/wie-skt/src/emulator.rs
+@@ -155,6 +155,8 @@ impl SktEmulator {
+             ("m.MODEL", "0"), // Stub model identifier.
+             ("m.CARRIER", "SKT"),
+             ("m.SK_VM", "10"),
++            // Read and compared without a null check (드래곤아이즈 crashes on start without it).
++            ("m.EXT_SW", "off"),
+             ("com.xce.wipi.version", ""),
+             // SK-VM resolves a relative Class resource name from the JAR root, whatever the receiver class.
+             ("rustjava.class.resource.mode", "root"),
+diff --git a/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs b/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
+index 5078fcc..4c8be33 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
+@@ -6,6 +6,7 @@ use wie_backend::Event;
+ use wie_jvm_support::{JvmSupport, WieJvmContext};
+ 
+ use wie_midp::classes::{javax::microedition::lcdui::Display as MidpDisplay, net::wie::EventQueue as WieEventQueue};
++use wie_midp::classes::javax::microedition::lcdui::Graphics;
+ 
+ use crate::classes::{
+     net::wie::{CardCanvas, WIPIKeyCode},
+@@ -26,7 +27,7 @@ impl Display {
+     #[method(constructor)]
+     async fn init(
+         jvm: &Jvm,
+-        _context: &mut WieJvmContext,
++        context: &mut WieJvmContext,
+         this: ClassInstanceRef<Self>,
+         jlet: ClassInstanceRef<Jlet>,
+         display_proxy: ClassInstanceRef<DisplayProxy>,
+@@ -63,6 +64,30 @@ impl Display {
+         )
+         .await?;
+ 
++        // MIDP starts the screen image white. WIPI titles that draw only 296 or 300 rows of a 320-row screen
++        // never touch the rest, which then shows as a white strip below the game, so start from black.
++        let (width, height) = {
++            let platform = context.system().platform();
++            let screen = platform.screen();
++            (screen.width() as i32, screen.height() as i32)
++        };
++        let screen_graphics: ClassInstanceRef<Graphics> = jvm
++            .get_static_field(
++                "javax/microedition/lcdui/Display",
++                "screenGraphics",
++                "Ljavax/microedition/lcdui/Graphics;",
++            )
++            .await?;
++        let _: () = jvm
++            .invoke_virtual(&screen_graphics, "javax/microedition/lcdui/Graphics", "setColor", "(I)V", (0,))
++            .await?;
++        let _: () = jvm
++            .invoke_virtual(&screen_graphics, "javax/microedition/lcdui/Graphics", "fillRect", "(IIII)V", (0, 0, width, height))
++            .await?;
++        let _: () = jvm
++            .invoke_virtual(&screen_graphics, "javax/microedition/lcdui/Graphics", "reset", "()V", ())
++            .await?;
++
+         let _: () = jvm
+             .invoke_virtual(
+                 &midp_display,

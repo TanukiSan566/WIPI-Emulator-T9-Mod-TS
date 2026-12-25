@@ -19,3 +19,9 @@ line_height = 像素        换行后的行距
 color_params = R,G,B      颜色分三个参数传入时，填三个参数序号
 color_globals = 地址,地址,地址   颜色事先写在内存里时，填 R、G、B 的地址
 示例见 红宝石/红宝石_Code.txt
+
+[java] 段新增（需要包含 app036 的 APK）：
+dialog = 方法       同 text，用于逐字排版、把汉字当半角的对话框（每个汉字后补两个空格）
+draw = 方法         整串画字方法 (String, x, y)：译文含汉字时改用模拟器字体画
+color = 类.字段     可选，draw 用的颜色字段；不写就沿用游戏当前画笔颜色
+width 现在也可以写整串量宽度的方法 (String)I
