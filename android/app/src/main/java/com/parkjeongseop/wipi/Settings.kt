@@ -95,6 +95,18 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("showPerformance", false)
         set(value) = prefs.edit { putBoolean("showPerformance", value) }
 
+    /** 游戏列表（游戏库里显示的游戏名）用哪种语言；"auto" = 跟随系统语言 */
+    private val listLanguageState = mutableStateOf(prefs.getString("listLanguage", "auto") ?: "auto")
+    var listLanguage: String
+        get() = listLanguageState.value
+        set(value) {
+            listLanguageState.value = value
+            prefs.edit { putString("listLanguage", value) }
+        }
+
+    /** 把 "auto" 换算成实际语言代码 */
+    fun resolvedListLanguage(): String = listLanguage.let { if (it == "auto") defaultTargetLanguage() else it }
+
     /** 游戏原文保存到 SD 卡 txt/，并从那里读取用户译文 */
     var saveTxt: Boolean
         get() = prefs.getBoolean("saveTxt", true)
@@ -497,6 +509,28 @@ private fun SettingsPage(
                 leadingContent = { Icon(Icons.Filled.SportsEsports, null) },
                 trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) },
                 modifier = Modifier.clickable(onClick = onShowControls),
+            )
+
+            CategoryHeader(tr("游戏列表", "Game list"))
+            ChoiceItem(
+                title = tr("游戏名语言", "Game name language"),
+                description = tr(
+                    "“自动”跟随系统语言。译名来自共享文件夹里对应的 Game list 文件（简体 CN、繁体 TW、英文 EN、日文 JP）；没有填译名的游戏显示韩文原名。",
+                    "Auto follows the system language. Names come from the matching Game list file in the shared folder (CN, TW, EN, JP); games without a name there show the Korean original.",
+                ),
+                options = listOf("auto", "zh-CN", "zh-TW", "en", "ja", "ko"),
+                selected = settings.listLanguage,
+                label = {
+                    when (it) {
+                        "auto" -> tr("自动", "Auto")
+                        "zh-CN" -> "简中"
+                        "zh-TW" -> "繁中"
+                        "en" -> "EN"
+                        "ja" -> "日本語"
+                        else -> "한국어"
+                    }
+                },
+                onSelect = { settings.listLanguage = it },
             )
 
             CategoryHeader(tr("翻译", "Translation"))

@@ -141,7 +141,7 @@ object SharedFiles {
             tr(
                 "WIPI 模拟器 共享文件夹\n\n" +
                     "log/  每次玩游戏的日志和崩溃记录。出问题时，把里面最新的文件发给开发者。\n" +
-                    "Game list_KR.txt / Game list_CN.txt  游戏列表：前者是原名，后者是译名（CN 随翻译语言变），每行「编号=名字」，按编号对应，不看行号。在译名文件里填好后，游戏库优先显示译名；光标停留 3 秒后名字滚动并显示「译名 (原名)」。\n" +
+                    "Game list_KR.txt / Game list_CN.txt  游戏列表：前者是原名，后者是译名（CN 随设置里的“游戏名语言”变，默认跟随系统），每行「编号=名字」，按编号对应，不看行号。在译名文件里填好后，游戏库优先显示译名；光标停留 3 秒后名字滚动并显示「译名 (原名)」。\n" +
                     "txt/  游戏原文和译文：\n" +
                     "  游戏名.txt          （Game list 译名文件里填了译名就用译名，否则用原名）游戏运行中出现过的原文，每行一句（句内换行写成 \\n），程序自动追加。\n" +
                     "  游戏名.zh-CN.txt    译文，行号与原文一一对应，行数必须一致；空行表示还没有译文。\n" +
@@ -149,7 +149,7 @@ object SharedFiles {
                     "请不要在译文文件里增删行，否则译文会错位。\n",
                 "WIPI Emulator shared folder\n\n" +
                     "log/  A log for every play session, plus crash reports. If something goes wrong, send the newest file to the developer.\n" +
-                    "Game list_KR.txt / Game list_CN.txt  Your game library: original names and translated names (CN follows the translation language), one per line as \"number=name\"; the two files are matched by number, not by line. Fill in names in the translated file and the library shows them first; after 3 seconds on an item the name scrolls and shows \"translation (original)\".\n" +
+                    "Game list_KR.txt / Game list_CN.txt  Your game library: original names and translated names (CN follows Settings > Game name language, which defaults to the system language), one per line as \"number=name\"; the two files are matched by number, not by line. Fill in names in the translated file and the library shows them first; after 3 seconds on an item the name scrolls and shows \"translation (original)\".\n" +
                     "txt/  Game source text and translations:\n" +
                     "  GameName.txt          (named after the translated game name if you filled one in Game list, otherwise the original name) Source text seen while playing, one sentence per line (line breaks inside a sentence are written as \\n). Appended automatically.\n" +
                     "  GameName.zh-CN.txt    Your translation. Line N is the translation of line N of the source, so the line counts must match; an empty line means not translated yet.\n" +
@@ -166,7 +166,7 @@ object SharedFiles {
     }
 
     /**
-     * 游戏在 txt/ 里的文件名（不含扩展名）：当前翻译语言的 Game list_xx.txt 里填了译名就用译名，
+     * 游戏在 txt/ 里的文件名（不含扩展名）：当前游戏名语言的 Game list_xx.txt 里填了译名就用译名，
      * 没有译名就用原名；重名游戏加上 id 前四位区分。
      */
     fun fileKey(entry: GameEntry, all: List<GameEntry>, names: Map<String, String> = emptyMap()): String {

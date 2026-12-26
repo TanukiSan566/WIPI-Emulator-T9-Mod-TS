@@ -58,8 +58,13 @@ fun tr(zh: String, en: String): String {
     }
 }
 
-/** 默认目标语言：系统是繁体中文就用繁体，其余用简体 */
-fun defaultTargetLanguage(): String = if (isTraditionalChinese()) "zh-TW" else "zh-CN"
+/** 跟随系统的语言代码：中文分简繁；其他语言在支持列表里就用它，不在就用英文 */
+fun defaultTargetLanguage(locale: Locale = Locale.getDefault()): String {
+    if (locale.language == "zh") return if (isTraditionalChinese(locale)) "zh-TW" else "zh-CN"
+    // 部分系统上印尼语返回旧代码 in
+    val language = if (locale.language == "in") "id" else locale.language
+    return if (language in TARGET_LANGUAGES) language else "en"
+}
 
 val TARGET_LANGUAGES = listOf("zh-CN", "zh-TW", "en", "ja", "ko", "ru", "es", "fr", "de", "pt", "it", "vi", "th", "id", "ar", "tr")
 

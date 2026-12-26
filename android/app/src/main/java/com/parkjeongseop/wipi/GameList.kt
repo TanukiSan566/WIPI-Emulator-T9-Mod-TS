@@ -1,6 +1,6 @@
 // 游戏列表导出：<SD卡>/WIPI Emulator/ 里的两个文件
 //   Game list_KR.txt   原名，每行「编号=游戏名」，如 0.00001=아니마
-//   Game list_CN.txt   译名，同样的编号（CN 随翻译目标语言变：CN/TW/EN/JP…），如 0.00001=阿尼玛
+//   Game list_CN.txt   译名，同样的编号（CN 随游戏名语言变：CN/TW/EN/JP…，默认跟随系统语言），如 0.00001=阿尼玛
 // 对应关系只看编号，不看行号：排序、增删、改行顺序都不会错位。
 // 编号一旦分配就固定，只增不减（删掉的游戏条目保留，重新导入时译名还在）；译名由用户自己填，程序不做机器翻译。
 // 游戏库里某个游戏有译名时优先显示译名；光标停留 3 秒后名字滚动，并显示「译名 (原名)」。
@@ -14,7 +14,7 @@ object GameListExport {
     private const val BASE = "Game list"
     private val lock = Any()
 
-    /** 翻译目标语言 → 文件名后缀 */
+    /** 语言代码 → 文件名后缀 */
     fun suffix(target: String): String = when (target) {
         "zh-CN" -> "CN"
         "zh-TW" -> "TW"
@@ -53,7 +53,7 @@ object GameListExport {
         if (!SharedFiles.ensureDirs(context)) return
         synchronized(lock) {
             try {
-                write(settings.translation.target, games)
+                write(settings.resolvedListLanguage(), games)
             } catch (e: Exception) {
                 AppLog.e("game list: sync failed", e)
             }
@@ -80,6 +80,9 @@ object GameListExport {
         }
         val of = originalFile()
         if (!of.isFile || of.readText() != origText) of.writeText(origText)
+
+        // 韩语就是原名：Game list_KR.txt 本身，不另写译名文件
+        if (target == "ko") return
 
         // 译文文件：保留已有译名（包括用户手改的），为每个编号补一行；译文文件里多出的编号也原样保留
         val tf = translatedFile(target)
@@ -122,7 +125,7 @@ object GameListExport {
     fun displayNames(settings: Settings): Map<String, String> {
         return try {
             synchronized(lock) {
-                val translated = read(translatedFile(settings.translation.target)).toMap()
+                val translated = read(translatedFile(settings.resolvedListLanguage())).toMap()
                 val out = HashMap<String, String>()
                 for ((k, name) in read(originalFile())) {
                     val t = translated[k].orEmpty()
