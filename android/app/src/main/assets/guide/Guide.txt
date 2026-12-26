@@ -1,0 +1,13 @@
+One folder per game. File names start with the folder name:
+  <Game>/<Game>_Code.txt          Adaptation rules (needs format = 1, match, check)
+  <Game>/<Game>_Translation.txt   Your translation, lines like S0001@source=translation (optional; imported, never overwritten)
+The app also writes these into the same folder (overwritten every time; rename before editing by hand):
+  <Game>/<Game>_Source.txt          Numbered source text (on export and when a game ends)
+  <Game>/<Game>_Source.suspect.txt  Short strings that look garbled; not numbered
+  <Game>/<Game>_Exported.txt        Translations as 0.0001=text, same numbering
+  <Game>/<Game>_debug.txt           Troubleshooting dump
+To import an edited translation: back up _Translation.txt, then rename _Exported.txt to _Translation.txt.
+Importing _Translation.txt only works when the translation target is Simplified Chinese.
+Numbers such as 0.0001 are only valid on your own device; to share translations use @source=translation.
+match lists game name keywords; check is a memory fingerprint, and the rules stay off if it differs.
+Rule sections: [draw] (whole-line draw function), [dialog] (per-character dialog), [line] (line draw call sites) for LGT games; [java] for SKT games.

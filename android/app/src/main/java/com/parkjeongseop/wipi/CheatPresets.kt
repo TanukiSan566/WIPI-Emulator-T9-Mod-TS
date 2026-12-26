@@ -99,7 +99,7 @@ object CheatFileLocator {
     private const val PREFS_MAP = "cheat_preset_files"
     private const val README_NAME = "README_Cheat.txt"
 
-    private val README_TEXT = """
+    private val README_ZH = """
 WIPI 模拟器 - 外部金手指预设文件夹 (Cheat/)
 
 把游戏的作弊文件放到本目录即可，命名示例：
@@ -181,6 +181,90 @@ if w4 0x00123400 == 1 -> w4 0x00123456 = 9999
   参数占位：{key}（支持 + - * 运算）
 """.trimIndent() + "\n"
 
+    private val README_EN = """
+WIPI Emulator - external cheat presets (Cheat/)
+
+Put a game's cheat file in this folder. File name examples:
+  DemonHunter_Cheat.txt
+  010100D5_Cheat.txt   (matched by the AID in __adf__)
+
+Or add a header to the file:
+  # game=DemonHunter, Demon Hunter, 데몬헌터, 010100D5
+  # aid=010100D5
+  # pid=PD007673
+  # title=Demon Hunter Cheats
+  # author=your name
+  # desc=description
+
+Syntax examples (copy and replace with real addresses):
+
+# Optional dictionaries for drop-down item lists
+[dict:items]
+1=Small HP Potion
+2=Large HP Potion
+3=Small MP Potion
+
+[dict:equips]
+0x100=Iron Sword
+0x101=Magic Sword
+
+[Basic stats]
+
+[[Infinite HP (keep full)]]
+mode=toggle
+desc=Sets HP to MaxHP every frame
+copy4 [0x00100000]+0x10 = [0x00100000]+0x14
+
+[[Infinite MP (fixed value)]]
+mode=toggle
+desc=A byte pattern can locate the base address (scanned once when enabled)
+aob player = 12 34 ?? ?? 78 9A
+w2 ${'$'}player+0x18 = 999
+
+[[HP floor]]
+mode=toggle
+desc=Refills HP to 100 when below 100
+min4 0x00123456 = 100
+
+[Items and equipment]
+
+[[Get a chosen item]]
+mode=once
+desc=Pick item and quantity, then run
+input=slot:Slot (0-19):0:0..19
+select=item:Item:items:1
+input=qty:Quantity:99:1..999
+w2 0x00125000+{slot}*4 = {item}
+w2 0x00125000+{slot}*4+2 = {qty}
+
+[[Write a custom equipment block]]
+mode=once
+desc=Writes a raw hex structure
+hex 0x00126000 = 01 01 63 00 FF 00
+
+[[Gold +10000]]
+mode=once
+add4 0x00123480 = 10000
+
+[[Conditional example]]
+mode=toggle
+if w4 0x00123400 == 1 -> w4 0x00123456 = 9999
+
+Command reference:
+  w1 / w2 / w4 <addr> = <value>        write 1/2/4-byte integer (0x hex allowed)
+  hex <addr> = AA BB CC              write bytes
+  copy1 / copy2 / copy4 <dest> = <src>    copy value from src to dest
+  min1 / min2 / min4 <addr> = <value>    raise to value if lower
+  max1 / max2 / max4 <addr> = <value>    cap at value if higher
+  add1 / add2 / add4 <addr> = <delta>    add to current value (may be negative)
+  aob <name> = AA ?? BB [@index] [+offset]
+  if w4 <addr> <==|!=|<|<=|>|>=> <value> -> <command>
+  Pointer chains: [base]+off  or  [[base]+off1]+off2
+  Placeholders: {key} (+ - * supported)
+""".trimIndent() + "\n"
+
+    private fun readmeText(): String = if (LocalizedFiles.chinese()) README_ZH else README_EN
+
     fun candidateDirs(): List<File> {
         val root = SharedFiles.root()
         return listOf(
@@ -189,14 +273,15 @@ if w4 0x00123400 == 1 -> w4 0x00123456 = 9999
         )
     }
 
-    fun ensureCheatDir() {
+    fun ensureCheatDir(context: Context) {
         try {
             val dir = SharedFiles.cheatDir()
             if (!dir.exists()) dir.mkdirs()
             val readme = File(dir, README_NAME)
-            if (dir.isDirectory && (!readme.exists() || readme.readText() != README_TEXT)) {
-                readme.writeText(README_TEXT)
+            if (dir.isDirectory && (!readme.exists() || readme.readText() != readmeText())) {
+                readme.writeText(readmeText())
             }
+            LocalizedFiles.swapBundledCheats(context, dir)
         } catch (e: Exception) {
             AppLog.w("cheat: ensureCheatDir failed: $e")
         }
@@ -884,7 +969,7 @@ fun CheatPresetTab(state: CheatState) {
                     }
                     OutlinedButton(
                         onClick = {
-                            CheatFileLocator.ensureCheatDir()
+                            CheatFileLocator.ensureCheatDir(context)
                             state.reloadPresets(context)
                         },
                         modifier = Modifier.fillMaxWidth(),

@@ -87,7 +87,8 @@ object SharedFiles {
             val ok = (txt.isDirectory || txt.mkdirs()) && (log.isDirectory || log.mkdirs())
             if (ok) {
                 writeReadme()
-                CheatFileLocator.ensureCheatDir()
+                CheatFileLocator.ensureCheatDir(context)
+                GameProfiles.prepare(context)
             }
             ok
         } catch (e: Exception) {
@@ -269,7 +270,7 @@ fun renumberGame(entry: GameEntry, key: String, target: String, profile: File?):
         if (looksNumbered(f)) old.add(f to lang)
     }
     if (profile != null) {
-        val f = File(profile, "${profile.name}_译文.txt")
+        val f = LocalizedFiles.translationFile(profile)
         if (f.isFile && looksNumbered(f)) old.add(f to "zh-CN")
     }
     // 旧的先导入，同一句以新文件为准
@@ -425,6 +426,15 @@ object GameProfiles {
         }
     }
 
+    /** 应用启动时就把自带的专属配置建好（并按系统语言改名） */
+    fun prepare(context: Context) {
+        try {
+            copyBundled(context, File(SharedFiles.root(), DIR))
+        } catch (e: Exception) {
+            AppLog.w("profile: prepare failed: $e")
+        }
+    }
+
     /** 按 _Code.txt 的 match 找游戏的专属配置：返回（文件夹，规则内容） */
     private fun find(root: File, settings: Settings, entry: GameEntry): Pair<File, String>? {
         val ids = listOf(entry.name, entry.filename, GameListExport.displayNames(settings)[entry.name].orEmpty()).joinToString("\n")
@@ -446,13 +456,13 @@ object GameProfiles {
      */
     fun copyExport(dir: File, kind: String, from: File) {
         try {
-            val out = File(dir, "${dir.name}_$kind.txt")
+            val out = File(dir, "${dir.name}_${LocalizedFiles.kind(kind)}.txt")
             from.copyTo(out, overwrite = true)
             AppLog.i("profile: copied ${out.name}")
             // 原文旁边的“可疑短串”文件跟着走；这次没有就删掉上次的
             if (kind == "导出原文") {
                 val suspect = File(from.parentFile, "${from.nameWithoutExtension}.可疑.txt")
-                val copy = File(dir, "${out.nameWithoutExtension}.可疑.txt")
+                val copy = File(dir, "${dir.name}_${LocalizedFiles.kind("导出原文.可疑")}.txt")
                 if (suspect.isFile) suspect.copyTo(copy, overwrite = true) else copy.delete()
             }
         } catch (e: Exception) {
@@ -464,13 +474,20 @@ object GameProfiles {
     fun exportInto(dir: File, entry: GameEntry, target: String) {
         try {
             val data = entry.dataDir.absolutePath
-            val source = File(dir, "${dir.name}_导出原文.txt")
+            val source = File(dir, "${dir.name}_${LocalizedFiles.kind("导出原文")}.txt")
             val s = WipiNative.nativeExportNumbered(data, entry.gameFile.absolutePath, source.absolutePath)
             if (!s.startsWith("ok:")) {
                 AppLog.i("profile: export ${source.name} -> $s")
                 return
             }
-            val translated = File(dir, "${dir.name}_导出译文.txt")
+            // 模拟器内核写出的“可疑”文件固定叫 *.可疑.txt，这里改成当前语言的名字
+            val suspect = File(dir, "${source.nameWithoutExtension}.可疑.txt")
+            val suspectName = File(dir, "${dir.name}_${LocalizedFiles.kind("导出原文.可疑")}.txt")
+            if (suspect.isFile && suspect != suspectName) {
+                suspectName.delete()
+                suspect.renameTo(suspectName)
+            }
+            val translated = File(dir, "${dir.name}_${LocalizedFiles.kind("导出译文")}.txt")
             val n = WipiNative.nativeExportTranslations(data, target, translated.absolutePath)
             AppLog.i("profile: export ${source.name} -> $s, ${translated.name} -> $n")
         } catch (e: Exception) {
@@ -495,7 +512,7 @@ object GameProfiles {
             AppLog.i("profile: ${dir.name} rules loaded")
             // 译文导入失败不能影响本局结束时的导出
             try {
-                importTranslation(entry, settings.translation.target, File(dir, "${dir.name}_译文.txt"), sharedDir)
+                importTranslation(entry, settings.translation.target, LocalizedFiles.translationFile(dir), sharedDir)
             } catch (e: Exception) {
                 AppLog.e("profile: translation import failed", e)
             }
@@ -524,13 +541,21 @@ object GameProfiles {
 
     private fun copyBundled(context: Context, root: File) {
         root.mkdirs()
+        LocalizedFiles.renameProfiles(root)
+        // 说明文件按语言二选一
+        File(root, if (LocalizedFiles.chinese()) "Guide.txt" else "说明.txt").delete()
         for (name in context.assets.list(DIR).orEmpty()) {
             val children = context.assets.list("$DIR/$name").orEmpty()
             if (children.isEmpty()) {
-                copy(context, "$DIR/$name", File(root, name))
+                val asset = if (LocalizedFiles.chinese()) "$DIR/$name" else "guide/Guide.txt"
+                copy(context, asset, File(root, LocalizedFiles.guideName()))
             } else {
-                val dir = File(root, name).apply { mkdirs() }
-                for (child in children) copy(context, "$DIR/$name/$child", File(dir, child))
+                val dir = File(root, LocalizedFiles.profileName(name)).apply { mkdirs() }
+                for (child in children) {
+                    val rest = child.removePrefix("${name}_").removeSuffix(".txt")
+                    val file = if (child.startsWith("${name}_")) "${dir.name}_${LocalizedFiles.kind(rest)}.txt" else child
+                    copy(context, "$DIR/$name/$child", File(dir, file))
+                }
             }
         }
     }

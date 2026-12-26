@@ -1,0 +1,808 @@
+# game=DemonHunter, Demon Hunter, 恶魔猎手, 恶魔猎人, 데몬헌터, 010100D5
+# aid=010100D5
+# pid=PD007673
+# title=Demon Hunter Deluxe Cheats
+# author=WIPI Emulator
+# desc=All items are listed as English (Korean). Tick only ONE shop purchase at a time!
+
+[dict:shop_hot]
+0x1607=Weapon Upgrade Stone x50 (카빌라 스톤 X 50)
+0x160A=Armor Upgrade Stone x50 (아르메 스톤 X 50)
+0x1604=Cubic x200 (큐빅 X 200)
+0x160D=Goddess Blessing (revive) x40 (여신의축복 X 40)
+0x1000=Solo Bag +10 Slots (싱글인벤10증가)
+0x1002=Skill Reset Book (스킬 망각의서)
+0x1003=Stat Reset Book (스탯 망각의서)
+0x100A=Extra Large HP Potion (초대형체력포션)
+0x100B=Extra Large MP Potion (초대형마력포션)
+0x1034=Warp Stone (공간이동석)
+0x103F=Ancient Elixir (고대의환약)
+0x1605=Weapon Upgrade Stone x1 (카빌라 스톤)
+0x1608=Armor Upgrade Stone x1 (아르메 스톤)
+0x160B=Goddess Blessing (revive) x1 (여신의축복)
+0x1600=Cubic x1 (큐빅)
+0x1004=Small HP Potion (restore original)
+
+# T5.T Consumables and potions (64 items, prefix=0x10)
+[dict:consumables]
+0x1000=Solo Bag +10 Slots (싱글인벤10증가)
+0x1001=Net Bag +10 Slots (넷인벤10증가)
+0x1002=Skill Reset Book (스킬 망각의서)
+0x1003=Stat Reset Book (스탯 망각의서)
+0x1004=Small HP Potion (restore original) (소형체력포션)
+0x1005=Small MP Potion (소형마력포션)
+0x1006=Medium HP Potion (중형체력포션)
+0x1007=Medium MP Potion (중형마력포션)
+0x1008=Large HP Potion (대형체력포션)
+0x1009=Large MP Potion (대형마력포션)
+0x100A=Extra Large HP Potion (초대형체력포션)
+0x100B=Extra Large MP Potion (초대형마력포션)
+0x100C=Small Vigor Potion (소형원기포션)
+0x100D=Tasty Meat (맛있는고기)
+0x100E=Large Vigor Potion (대형원기포션)
+0x100F=Blood Potion (핏빛포션)
+0x1010=Moonlight Potion (달빛포션)
+0x1011=Concentrated Slime Potion (농축점액포션)
+0x1012=Antidote (해독포션)
+0x1013=Burn Potion (화상포션)
+0x1014=Activation Potion (활성포션)
+0x1015=Tonic Potion (강장포션)
+0x1016=Recovery Potion (회복포션)
+0x1017=Focus Potion (집중포션)
+0x1018=Annihilation Elixir D (섬멸의비약D)
+0x1019=Annihilation Elixir C (섬멸의비약C)
+0x101A=Annihilation Elixir B (섬멸의비약B)
+0x101B=Annihilation Elixir A (섬멸의비약A)
+0x101C=Sniper Elixir D (저격의비약D)
+0x101D=Sniper Elixir C (저격의비약C)
+0x101E=Sniper Elixir B (저격의비약B)
+0x101F=Sniper Elixir A (저격의비약A)
+0x1020=Destruction Elixir D (파괴의비약D)
+0x1021=Destruction Elixir C (파괴의비약C)
+0x1022=Destruction Elixir B (파괴의비약B)
+0x1023=Destruction Elixir A (파괴의비약A)
+0x1024=Ruin Elixir D (파멸의비약D)
+0x1025=Ruin Elixir C (파멸의비약C)
+0x1026=Ruin Elixir B (파멸의비약B)
+0x1027=Ruin Elixir A (파멸의비약A)
+0x1028=Critical Elixir D (회심의비약D)
+0x1029=Critical Elixir C (회심의비약C)
+0x102A=Critical Elixir B (회심의비약B)
+0x102B=Critical Elixir A (회심의비약A)
+0x102C=Evasion Elixir D (회피의비약D)
+0x102D=Evasion Elixir C (회피의비약C)
+0x102E=Evasion Elixir B (회피의비약B)
+0x102F=Evasion Elixir A (회피의비약A)
+0x1030=Self-Mastery Elixir D (극기의비약D)
+0x1031=Self-Mastery Elixir C (극기의비약C)
+0x1032=Self-Mastery Elixir B (극기의비약B)
+0x1033=Self-Mastery Elixir A (극기의비약A)
+0x1034=Warp Stone (공간이동석)
+0x1035=Totu Cut (hairstyle) (토투컷 스타일)
+0x1036=Muton Wave (hairstyle) (뮤톤웨이브 스타일)
+0x1037=Oro Cut (hairstyle) (오로컷 스타일)
+0x1038=Waqum Perm (hairstyle) (와쿰펌 스타일)
+0x1039=Ur Cut (hairstyle) (우르컷 스타일)
+0x103A=Laktasha Cut (hairstyle) (락타샤컷 스타일)
+0x103B=Hair Dye - Original (머리염색약-원본)
+0x103C=Hair Dye - Blue (머리염색약-파랑)
+0x103D=Hair Dye - Red (머리염색약-빨강)
+0x103E=Insecticide (살충제)
+0x103F=Ancient Elixir (고대의환약)
+
+# T7.T Upgrade stones and materials (204 items, prefix=0x16)
+[dict:materials]
+0x1600=Cubic x1 (큐빅)
+0x1601=Cubic X 10 (큐빅 X 10)
+0x1602=Cubic X 50 (큐빅 X 50)
+0x1603=Cubic X 130 (큐빅 X 130)
+0x1604=Cubic x200 (큐빅 X 200)
+0x1605=Weapon Upgrade Stone x1 (카빌라 스톤)
+0x1606=Weapon Upgrade Stone X 10 (카빌라 스톤 X 10)
+0x1607=Weapon Upgrade Stone x50 (카빌라 스톤 X 50)
+0x1608=Armor Upgrade Stone x1 (아르메 스톤)
+0x1609=Armor Upgrade Stone X 10 (아르메 스톤 X 10)
+0x160A=Armor Upgrade Stone x50 (아르메 스톤 X 50)
+0x160B=Goddess Blessing (revive) x1 (여신의축복)
+0x160C=Goddess Blessing X 12 (여신의축복 X 12)
+0x160D=Goddess Blessing (revive) x40 (여신의축복 X 40)
+0x160E=Mask Fragment (가면조각)
+0x160F=Ammo Belt (탄띠)
+0x1610=Kuro Fang (쿠로이빨)
+0x1611=Slime (점액질)
+0x1612=Blackback Shell (검은등껍질)
+0x1613=Magic Powder (마법가루)
+0x1614=Water Dragon Scale (수룡비늘)
+0x1615=Water Dragon Shell (수룡갑각)
+0x1616=Water Dragon Essence (수룡의 엑기스)
+0x1618=Broken Blade (부러진 칼날)
+0x1619=Gunpowder (화약가루)
+0x161A=Wick (심지)
+0x161B=Wyvern Hide (괴룡의가죽)
+0x161C=Lion Claw (사자의발톱)
+0x161D=Flame Powder (불의가루)
+0x161E=Flame Hair (불의머리카락)
+0x161F=Flame Spirit (불의정기)
+0x1621=Leaf (나뭇잎)
+0x1622=Bug Shell (벌레껍질)
+0x1623=Uru Fang (우르의이빨)
+0x1624=Underground Beast Claw (지저괴물손톱)
+0x1625=Twilight Honey (황혼의꿀)
+0x1626=Spider Shell (거미갑각)
+0x1627=Steel Web (강철거미줄)
+0x1629=Dwarf Idol (소인족의우상)
+0x162A=Sleeve Ornament (소매장식)
+0x162B=Black Rock (흑암석)
+0x162C=Kuro Hide (쿠로의가죽)
+0x162D=Zealot Collar (광신도의옷깃)
+0x162F=Rotten Meat (썩은고기)
+0x1630=Core of Will (의지의핵)
+0x1631=Kara Tentacle (카라의촉수)
+0x1632=Proof of Strength (힘의증표)
+0x1633=Sand Uru Pelt (샌드우르의털)
+0x1634=Talarus Egg (타라루스의알)
+0x1635=Suspicious Bone (의문의뼈)
+0x1636=Sticky Liquid (끈적한액체)
+0x1637=Refined Gunpowder (정제된화약)
+0x1638=Sand Crystal (모래의결정)
+0x1639=Iron Fist Will (철권의의지)
+0x163A=Detonator (뇌관)
+0x163C=Ice Fang (얼음이빨)
+0x163D=Blaze Sac (폭염주머니)
+0x163E=Mane of Rage (분노의갈기)
+0x163F=Muton Belly Hide (뮤톤의뱃가죽)
+0x1640=Gunpowder Lump (화약덩어리)
+0x1641=Chaos Core (혼돈의핵)
+0x1642=Ice Sac (얼음주머니)
+0x1643=White Soul Orb (백혼옥)
+0x1644=Thick Slime (끈적한점액질)
+0x1645=Berserker Mark (광전사의징표)
+0x1646=Kuro Blood (쿠로의피)
+0x1647=Mark of Might (괴력의증표)
+0x1648=Blade of Terror (공포의칼날)
+0x1649=Glass Shard (유리조각)
+0x164A=Sands of Time (시간의모래)
+0x164B=Guardian Mark (수호자의징표)
+0x164D=Thick Leaf (두꺼운나뭇잎)
+0x164E=Hard Shell (단단한껍질)
+0x164F=Tough Leather (질긴가죽)
+0x1650=Madness Pollen (광기의꽃가루)
+0x1651=Cursed Book (저주의책)
+0x1653=Ice Claw (얼음손톱)
+0x1654=Dark Core (어둠의핵)
+0x1655=Reaper Blade (사신의칼날)
+0x1656=Hundred Demons Orb (백귀옥)
+0x1657=Ice Powder (얼음가루)
+0x1658=Ancient Water (만년수)
+0x1659=Ice Dragon Egg (얼음용의알)
+0x165B=Rupa Secretion (루파분비물)
+0x165C=Old Tree Root (오래된뿌리)
+0x165D=Royal Jelly (임페리얼젤)
+0x165E=Red Horn Powder (홍각분)
+0x165F=Book of Blood (피의책)
+0x1660=Tourniquet (피탈방지끈)
+0x1661=Explosive Pack (폭약쌈지)
+0x1662=Bloodstone (혈석)
+0x1663=Tail Stinger (꼬리가시)
+0x1664=Egg of Fate (운명의알)
+0x1665=Rod Bone (봉모양뼈)
+0x1666=Cursed Blood (저주받은피)
+0x1667=Tainted Mushroom (오염된버섯)
+0x1668=Assassin Mark (암살자의징표)
+0x1669=Traitor Blood (배신자의피)
+0x166B=Soul of the Dead (망자의혼)
+0x166C=Cursed Leather (저주받은가죽)
+0x166D=Powder of Doom (멸망의가루)
+0x166E=Explosive Rock (폭약암)
+0x166F=Purgatory Seal (연옥의인장)
+0x1670=Spirit Thread (정신의줄)
+0x1671=Demon Blood (악마의피)
+0x1672=Forgotten Crest (잊혀진문장)
+0x1673=Cursed Yarn (저주의털실)
+0x1674=Claw of the Dead (망자의손톱)
+0x1675=Dream Powder (몽환의가루)
+0x1676=Dream Tear (몽환의눈물)
+0x1678=Evil Spirit Claw (악령의손톱)
+0x1679=Intact Wick (온전한심지)
+0x167A=Book of Ruin (파멸의책)
+0x167B=Steel Wire (강철실)
+0x167C=Rotten Leather (부패한가죽)
+0x167D=Sharp Claw (날카로운손톱)
+0x167E=Eye of Pain (고통의눈)
+0x167F=Soul Sac (영혼주머니)
+0x1680=Blaze Powder (폭염가루)
+0x1681=Soul Shard (영혼의파편)
+0x1682=Sturdy Leather (튼튼한가죽)
+0x1683=Fallen Feather (타락한깃털)
+0x1684=Fallen Claw (타락한손톱)
+0x1686=Herb (약초)
+0x1687=Fruit of Strength (힘의열매)
+0x1688=Fruit of Toughness (인내의열매)
+0x1689=Steel Leaf (강철풀잎)
+0x168A=Poison Mushroom (맹독버섯)
+0x168B=Demon Root (귀신뿌리)
+0x168C=Rubaka Mint (루바카민트)
+0x168D=Evil Spirit Leaf (악령풀잎)
+0x168E=Koku Fruit (코쿠열매)
+0x168F=Wakuro Flower (와쿠로꽃)
+0x1691=Pebble (돌맹이)
+0x1692=Iron Ore (철광석)
+0x1693=Green Ore (녹광석)
+0x1694=Moonstone (문스톤)
+0x1695=Palladium (팔라듐)
+0x1696=Bakura Metal (바쿠라이움)
+0x1697=Bakura Powder (바쿠라가루)
+0x1698=Flame Stone (화염석)
+0x1699=Ice Iron Stone (빙철석)
+0x169B=Empty Bottle (for potions) (물약 등을 담을 수 있는 빈 병)
+0x169C=Empty Bottle (빈 병)
+0x169D=Divine Feather (신의깃털)
+0x169E=Light of Fate (운명의빛)
+0x169F=Empty Bottle (빈병)
+0x16A0=Soul Stone (소울석)
+0x16A1=Gold Coin (골드)
+0x16A2=Oil Bottle (기름병)
+0x16A3=Mystic Water (신비로운 물)
+0x16A4=Strong Gunpowder (강력한 폭약가루)
+0x16A5=Concentrated Jelly (고농축젤리)
+0x16A6=Unknown Document (알수없는문서)
+0x16A7=War Bear Hide (전투곰가죽)
+0x16A8=Chaos Core (혼돈의핵)
+0x16A9=Storm Wing (폭풍날개)
+0x16AA=Dark Pollen (암흑꽃가루)
+0x16AB=Quest Item (퀘스트템)
+0x16AC=Clear Slime (맑은점액질)
+0x16AD=Intact Wick (온전한 심지)
+0x16AE=Cracked Blade (금 간 칼날)
+0x16AF=Purgatory Honey (연옥의꿀)
+0x16B0=Cracked Blade (금 간 칼날)
+0x16B1=Book of Madness (광기의책)
+0x16B2=Rock Crystal (암석의결정)
+0x16B3=Mana Core (마력의핵)
+0x16B4=Muton Back Hide (뮤톤의등가죽)
+0x16B5=Clear Fang (투명한송곳니)
+0x16B6=Heat Essence (열화의정수)
+0x16B7=Will Fragment (의지의조각)
+0x16B8=Sharp Ice Fang (예리한얼음이빨)
+0x16B9=Chaos Inferno (혼돈의염옥)
+0x16BA=Chaos Frost (혼돈의빙옥)
+0x16BB=Feverish Blood (고열의피)
+0x16BC=Mysterious Stone (불가사의한돌)
+0x16BD=Imp Byproduct (소악마의부산물)
+0x16BE=Demon Bullet (악마의탄환)
+0x16BF=Toxic Pollen (맹독꽃가루)
+0x16C0=Reaper Grudge (사신의원한)
+0x16C1=Boiling Blood (뜨거운혈액)
+0x16C2=Bat Fluid (박쥐체액)
+0x16C3=Bloodstone Shard (혈석조각)
+0x16C4=Quest Item (퀘스트템)
+0x16C5=Hell Bone (지옥의뼈)
+0x16C6=Hell Ash (지옥의재)
+0x16C7=Hell Blood (지옥의피)
+0x16C8=Hell Thread (지옥의줄)
+0x16C9=Hell Book (지옥의책)
+0x16CA=Hell Eye (지옥의눈)
+0x16CB=Hell Sac (지옥의주머니)
+0x16CC=Hell Claw (지옥의손톱)
+0x16CD=Hell Shard (지옥의조각)
+0x16CE=Hell Seal (지옥의인장)
+0x16CF=Twilight Grass (황혼의풀)
+0x16D0=Ghost Fruit (유령의과일)
+0x16D1=Hell Grass (지옥풀)
+0x16D2=Sulfur Mushroom (유황버섯)
+0x16D3=Undead Fruit (망령과)
+0x16D4=Soul Return Stone (귀혼석)
+0x16D5=Demon God Eye (마신의눈)
+0x16D6=Vampire Stone (흡혈석)
+0x16D7=Red-Black Stone (홍흑석)
+0x16D8=Azure Magic Stone (마청석)
+
+# T1.T Melee swords (68 items, prefix=0x05)
+[dict:swords]
+0x0543=Hand of Hordus (호르두스의손)
+0x0542=Hell Blade (헬블레이드)
+0x0541=Koku Fruit Knife (코쿠과도)
+0x0540=Senior Hunter Sword M (고급용헌터소드M)
+0x053F=Intermediate Hunter Sword M (중급용헌터소드M)
+0x053E=Novice Hunter Sword M (초급용헌터소드M)
+0x053D=Arena Sword M (콜로시엄소드M)
+0x053C=Daola Sword M (다오라소드M)
+0x053B=Grin Sword M (그림소드M)
+0x053A=Howling Sword M (하울소드M)
+0x0539=Denir Sword M (데니르소드M)
+0x0538=Minas Sword M (미나스소드M)
+0x0537=Luna Sword M (루나소드M)
+0x0536=Fossen Sword M (포젠소드M)
+0x0535=Baluga Sword M (바루가소드M)
+0x0534=Blob Sword M (브로브소드M)
+0x0533=Womesh Sword M (워메쉬소드M)
+0x0532=Manatorun Sword M (마나토렌소드M)
+0x0531=Leo Sword M (레이온소드M)
+0x0530=Sieg Sword M (지크소드M)
+0x052F=Shalan Sword M (샤란소드M)
+0x052E=Tibae Sword M (티바에소드M)
+0x052D=Corona Sword M (코로나소드M)
+0x052C=Jack Sword M (쟈크소드M)
+0x052B=Cactus Sword M (카투스소드M)
+0x052A=Deka Sword M (다이카드소드M)
+0x0529=Senior Hunter Sword (고급용헌터소드)
+0x0528=Intermediate Hunter Sword (중급용헌터소드)
+0x0527=Novice Hunter Sword (초급용헌터소드)
+0x0526=Kabila Sword (카빌라소드)
+0x0525=Baron's Requiem (남작의진혼곡)
+0x0524=Frost Blood Blade (빙혈도)
+0x0523=Bakura Sword (바쿠라소드)
+0x0522=Crimson Sword (진홍검)
+0x0521=Palladium Sword (팔라듐소드)
+0x0520=Moonlight Sword (월광검)
+0x051F=Emerald Sword (에메랄드소드)
+0x051E=Polished Iron Sword (연마된철검)
+0x051D=Comb-Grain Sword (빗살무늬검)
+0x051C=Blacksmith Sword (대장장이검)
+0x051B=Ballista Sword (바리스타소드)
+0x051A=Slaughter Blade (살육도)
+0x0519=Quest Sword (퀘검)
+0x0518=Shapetus (샤페투스)
+0x0517=Rockbreaker Sword (암석절단검)
+0x0516=Berian Sword (베리언소드)
+0x0515=Arena Sword (콜로시엄소드)
+0x0514=Daola Sword (다오라소드)
+0x0513=Grin Sword (그림소드)
+0x0512=Howling Sword (하울소드)
+0x0511=Denir Sword (데니르소드)
+0x0510=Minas Sword (미나스소드)
+0x050F=Luna Sword (루나소드)
+0x050E=Fossen Sword (포젠소드)
+0x050D=Baluga Sword (바루가소드)
+0x050C=Blob Sword (브로브소드)
+0x050B=Womesh Sword (워메쉬소드)
+0x050A=Manatorun Sword (마나토렌소드)
+0x0509=Leo Sword (레이온소드)
+0x0508=Sieg Sword (지크소드)
+0x0507=Shalan Sword (샤란소드)
+0x0506=Tibae Sword (티바에소드)
+0x0505=Corona Sword (코로나소드)
+0x0504=Jack Sword (쟈크소드)
+0x0503=Cactus Sword (카투스소드)
+0x0502=Deka Sword (다이카드소드)
+0x0501=Damaged Sword (망가진검)
+0x0500=Rusty Sword (녹슨검)
+
+# T3.T Guns (64 items, prefix=0x09)
+[dict:guns]
+0x093F=Breath of Hordus (호르두스의입김)
+0x093E=Hellfire (헬파이어)
+0x093D=Senior Hunter Pistol M (고급용헌터권총M)
+0x093C=Intermediate Hunter Pistol M (중급용헌터권총M)
+0x093B=Novice Hunter Pistol M (초급용헌터권총M)
+0x093A=M-22 Brel (M-22 브렐)
+0x0939=Bakuwaku Fire (바쿠와쿠파이어)
+0x0938=KF-001.M
+0x0937=M-16SG Sabata (M-16SG 사바타)
+0x0936=M-13A Totorun (M-13A 토토룬)
+0x0935=SG-2K.M
+0x0934=SG-2.M
+0x0933=G-9M.M
+0x0932=G-9.M
+0x0931=G-7.M
+0x0930=G-8.M
+0x092F=Eye of Totoino M (토토이노 가이즈M)
+0x092E=Dimencha Launcher M (디멘차 런쳐M)
+0x092D=Demesis Gun M (데메시스 건M)
+0x092C=Dragan Launcher M (드라간 런쳐M)
+0x092B=Roboino Machine Gun M (로보이노 발칸M)
+0x092A=Rakamen Gun M (라카멘 건M)
+0x0929=Dis Avenger M (디스 카운더M)
+0x0928=Lukan Pistol M (루칸 피스톨M)
+0x0927=Gromes M (그로메스M)
+0x0926=Senior Hunter Pistol (고급용헌터권총)
+0x0925=Intermediate Hunter Pistol (중급용헌터권총)
+0x0924=Novice Hunter Pistol (초급용헌터권총)
+0x0923=K-2 Slayer (K-2 학살자)
+0x0922=Light of Judgment (심판의빛)
+0x0921=Dragon Soul Stone (드래곤소울)
+0x0920=K-60G
+0x091F=K-50 Star Spirit (K-50 별빛의요정)
+0x091E=K-37 Shadow (K-37 쉐도우)
+0x091D=Moonstone Gun (문스톤건)
+0x091C=K-22 Shotgun (K-22 샷건)
+0x091B=Steel Pistol (아이언피스톨)
+0x091A=Handmade Pistol (수제권총)
+0x0919=Bone Crusher (해골파쇄기)
+0x0918=Flame of Agony (고통의불꽃)
+0x0917=Laktasha (락타샤)
+0x0916=Teren (테론)
+0x0915=Brom-9 (브롬-9)
+0x0914=G-22 Brel (G-22 브렐)
+0x0913=Bakuwaku Rifle (바쿠와쿠라이플)
+0x0912=KF-001
+0x0911=DK-16SG Sabata (DK-16SG 사바타)
+0x0910=DK-13A Totorun (DK-13A 토토룬)
+0x090F=SG-2K
+0x090E=SG-2
+0x090D=G-9M
+0x090C=G-9
+0x090B=G-7
+0x090A=G-8
+0x0909=Eye of Totoino (토토이노 가이즈)
+0x0908=Dimencha Launcher (디멘차 런쳐)
+0x0907=Demesis Gun (데메시스 건)
+0x0906=Dragan Launcher (드라간 런쳐)
+0x0905=Roboino Machine Gun (로보이노 발칸)
+0x0904=Rakamen Gun (라카멘 건)
+0x0903=Dis Avenger (디스 카운더)
+0x0902=Lukan Pistol (루칸 피스톨)
+0x0901=Gromes (그로메스)
+0x0900=Damaged Gun (망가진총)
+
+# T2.T Tops and armor (43 items, prefix=0x07)
+[dict:suits]
+0x072A=Heart of Hordus (호르두스의심장)
+0x0729=Hell Gate Suit (헬게이트슈트)
+0x0728=Elite Hunter Suit (특급헌터슈트)
+0x0727=First-Class Hunter Suit (일급헌터슈트)
+0x0726=Senior Hunter Suit (고급헌터슈트)
+0x0725=Ame Long Coat (아르메코트)
+0x0724=Nightmare Suit (몽마의슈트)
+0x0723=Bone Long Coat (뼈장식코트)
+0x0722=Count's Tailcoat (백작의상의)
+0x0721=Madness Suit (정신나간슈트)
+0x0720=Soul Stone Suit (소울슈트)
+0x071F=Handmade Trench Coat (수제롱코트)
+0x071E=Green Premium Suit (녹색고급슈트)
+0x071D=Iron-Trim Jacket (철제장식외투)
+0x071C=Dorodalin Long Coat (돌로다린코트)
+0x071B=Elite Soldier Jacket (정예병외투)
+0x071A=Panlo Long Coat (판로코트)
+0x0719=Belis (벨리스)
+0x0718=Wind Dragon Majesty (풍룡의 위엄)
+0x0717=Assassin Agent Top (암살요원 상의)
+0x0716=Guardian Suit (가디언슈트)
+0x0715=Dragos Suit (드라고스슈트)
+0x0714=Gesta Suit (게스타슈트)
+0x0713=Gaberos Suit (가베로스슈트)
+0x0712=Garuda Suit (카루다슈트)
+0x0711=Paine Suit (파이네슈트)
+0x0710=Sartre Suit (샤테론슈트)
+0x070F=Edor Suit (에도르슈트)
+0x070E=Bros Suit (브로스슈트)
+0x070D=Merrick Suit (멜릭슈트)
+0x070C=Holm Suit (홀렘슈트)
+0x070B=Zeus Suit (제우스슈트)
+0x070A=Jayala Suit (쟈아라슈트)
+0x0709=Runeword Suit (룬워드슈트)
+0x0708=Rudra Suit (루드라슈트)
+0x0707=Demon Suit (데모닉슈트)
+0x0706=Holy Suit (디바인슈트)
+0x0705=Garuga Suit (가루가슈트)
+0x0704=Katasha Suit (카타샤슈트)
+0x0703=Amiren Suit (아미론슈트)
+0x0702=Karas Suit (카라스슈트)
+0x0701=Ragged Clothes (찢어진 옷)
+0x0700=School Uniform Jacket (교복 외투)
+
+# T0.T Pants (36 items, prefix=0x01)
+[dict:pants]
+0x0123=Feet of Hordus (호르두스의발)
+0x0122=Hell Gate Pants (헬게이트팬츠)
+0x0121=Ame Pants (아르메팬츠)
+0x0120=Pants of the Dead (망자의팬츠)
+0x011F=Bone Pants (뼈장식팬츠)
+0x011E=Count's White Pants (백작의흰팬츠)
+0x011D=Spirit Pants (정신의팬츠)
+0x011C=Soul Pants (영혼의팬츠)
+0x011B=Handmade Leather Pants (수제가죽팬츠)
+0x011A=Moonlight Blue Pants (달빛청팬츠)
+0x0119=Iron-Trim Pants (철제장식팬츠)
+0x0118=Dorodalin Pants (돌로다린팬츠)
+0x0117=Water Dragon Majesty (수룡의위엄)
+0x0116=Assassin Agent Pants (암살요원바지)
+0x0115=Dragos Pants (드라고스팬츠)
+0x0114=Gesta Pants (게스타팬츠)
+0x0113=Gaberos Pants (가베로스팬츠)
+0x0112=Garuda Pants (카루다팬츠)
+0x0111=Paine Pants (파이네팬츠)
+0x0110=Sartre Pants (샤테론팬츠)
+0x010F=Edor Pants (에도르팬츠)
+0x010E=Bros Pants (브로스팬츠)
+0x010D=Merrick Pants (멜릭팬츠)
+0x010C=Holm Pants (홀렘팬츠)
+0x010B=Zeus Pants (제우스팬츠)
+0x010A=Jayala Pants (쟈아라팬츠)
+0x0109=Runeword Pants (룬워드팬츠)
+0x0108=Rudra Pants (루드라팬츠)
+0x0107=Demon Pants (데모닉팬츠)
+0x0106=Holy Pants (디바인팬츠)
+0x0105=Garuga Pants (가루가팬츠)
+0x0104=Katasha Pants (카타샤팬츠)
+0x0103=Amiren Pants (아미론팬츠)
+0x0102=Karas Pants (카라스팬츠)
+0x0101=Ragged Pants (찢어진 바지)
+0x0100=School Uniform Pants (교복바지)
+
+# T4.T Shoes (34 items, prefix=0x0B)
+[dict:shoes]
+0x0B21=Underground Beast Shoes (지저괴물슈즈)
+0x0B20=Ame Boots (아르메부츠)
+0x0B1F=Dragon Shoes (용장식슈즈)
+0x0B1E=Frost Boots (아이스부츠)
+0x0B1D=Light Shoes (라이트슈즈)
+0x0B1C=Chaos Shoes (혼돈의신발)
+0x0B1B=Zealot Shoes (광신도의신발)
+0x0B1A=Sand Shoes (샌드슈즈)
+0x0B19=Leaf Shoes (나뭇잎슈즈)
+0x0B18=Monster Shoes (몬스터슈즈)
+0x0B17=Sticky Shoes (끈적한신발)
+0x0B16=Earth Dragon Majesty (토룡의 위엄)
+0x0B15=Dragos Shoes (드라고스슈즈)
+0x0B14=Gesta Shoes (게스타슈즈)
+0x0B13=Gaberos Shoes (가베로스슈즈)
+0x0B12=Garuda Shoes (카루다슈즈)
+0x0B11=Paine Shoes (파이네슈즈)
+0x0B10=Sartre Shoes (샤테론슈즈)
+0x0B0F=Edor Shoes (에도르슈즈)
+0x0B0E=Bros Shoes (브로스슈즈)
+0x0B0D=Merrick Shoes (멜릭슈즈)
+0x0B0C=Holm Shoes (홀렘슈즈)
+0x0B0B=Zeus Shoes (제우스슈즈)
+0x0B0A=Jayala Shoes (쟈아라슈즈)
+0x0B09=Runeword Shoes (룬워드슈즈)
+0x0B08=Rudra Shoes (루드라슈즈)
+0x0B07=Demon Shoes (데모닉슈즈)
+0x0B06=Holy Shoes (디바인슈즈)
+0x0B05=Garuga Shoes (가루가슈즈)
+0x0B04=Katasha Shoes (카타샤슈즈)
+0x0B03=Amiren Shoes (아미론슈즈)
+0x0B02=Karas Shoes (카라스슈즈)
+0x0B01=Damaged Boots (망가진부츠)
+0x0B00=Sneakers (운동화)
+
+[Survival & Combat]
+
+[[Infinite HP (locked)]]
+mode=toggle
+desc=Keeps HP locked
+input=hp:HP value:11504:1..999999
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt+0x10 = {hp}
+
+[[HP floor (no sudden death)]]
+mode=toggle
+desc=Refills HP when it drops below the set value
+input=min_hp:Minimum HP:5000:1..999999
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+min4 $pt+0x10 = {min_hp}
+
+[[Instant heal (once)]]
+mode=once
+input=hp:HP value:11504:1..999999
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt+0x10 = {hp}
+
+[[Infinite SP (locked)]]
+mode=toggle
+desc=Keeps SP locked
+input=sp:SP value:1520:1..999999
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt+0x18 = {sp}
+
+[[SP floor]]
+mode=toggle
+desc=Refills SP when it drops below the set value
+input=min_sp:Minimum SP:800:1..999999
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+min4 $pt+0x18 = {min_sp}
+
+[[Instant SP refill (once)]]
+mode=once
+input=sp:SP value:1520:1..999999
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt+0x18 = {sp}
+
+[Gold / Points / Level / Bag]
+
+[[Set GOLD]]
+mode=once
+input=g:Gold:99999999:0..99999999
+aob gold = ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? 50 C7 17 00 ?? ?? ?? ?? D0 CC 17 00 +0x10
+w4 $gold = {g}
+
+[[Set unspent stat points]]
+mode=once
+input=pt_v:Stat points:999:0..9999
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt = {pt_v}
+
+[[Lock unspent stat points]]
+mode=toggle
+input=pt_v:Stat points:999:0..9999
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt = {pt_v}
+
+[[Unspent stat points +100]]
+mode=once
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+add4 $pt = 100
+
+[[Set unspent skill points]]
+mode=once
+input=sk_v:Skill points:99:0..9999
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt+0x08 = {sk_v}
+
+[[Lock unspent skill points]]
+mode=toggle
+input=sk_v:Skill points:99:0..9999
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt+0x08 = {sk_v}
+
+[[Unspent skill points +50]]
+mode=once
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+add4 $pt+0x08 = 50
+
+[[Set level (LV)]]
+mode=once
+input=lv:Level:10:1..255
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt-0x30 = {lv}
+
+[[Set experience (EXP)]]
+mode=once
+input=exp:EXP:999:0..999999
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt+0x20 = {exp}
+
+[[Raise bag capacity]]
+mode=once
+input=inv:Bag limit:400:10..500
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt+0x70 = {inv}
+
+[Shop - Popular items]
+
+[[Featured items (pick and buy)]]
+mode=toggle
+desc=Pick an item, tick it, then buy slot 1 from Gina (one shop cheat at a time)
+select=item:Item:shop_hot:0x1607
+aob shop13 = 0A 10 00 00 ?? ?? ?? ?? 0B 10 00 00 ?? ?? ?? ?? 0C 10 00 00 ?? ?? ?? ?? 0E 10 00 00 ?? ?? ?? ?? 9F 16 00 00 ?? ?? ?? ?? -0x30
+w4 $shop13 = {item}
+
+[[Restore shop slot 1 (small HP potion)]]
+mode=once
+aob shop13 = 0A 10 00 00 ?? ?? ?? ?? 0B 10 00 00 ?? ?? ?? ?? 0C 10 00 00 ?? ?? ?? ?? 0E 10 00 00 ?? ?? ?? ?? 9F 16 00 00 ?? ?? ?? ?? -0x30
+w4 $shop13 = 0x1004
+
+[Shop - All items by category]
+
+[[Consumables and potions (64, verified)]]
+mode=toggle
+desc=Pick an item, tick it, then buy slot 1 from Gina (only one at a time)
+select=item:Consumable:consumables:0x100A
+aob shop13 = 0A 10 00 00 ?? ?? ?? ?? 0B 10 00 00 ?? ?? ?? ?? 0C 10 00 00 ?? ?? ?? ?? 0E 10 00 00 ?? ?? ?? ?? 9F 16 00 00 ?? ?? ?? ?? -0x30
+w4 $shop13 = {item}
+
+[[Upgrade stones and materials (204, verified)]]
+mode=toggle
+desc=Pick an item, tick it, then buy slot 1 from Gina (only one at a time)
+select=item:Material:materials:0x1607
+aob shop13 = 0A 10 00 00 ?? ?? ?? ?? 0B 10 00 00 ?? ?? ?? ?? 0C 10 00 00 ?? ?? ?? ?? 0E 10 00 00 ?? ?? ?? ?? 9F 16 00 00 ?? ?? ?? ?? -0x30
+w4 $shop13 = {item}
+
+[[Melee swords (68, tested)]]
+mode=toggle
+desc=Pick an item, tick it, then buy slot 1 from Gina (only one at a time)
+select=item:Sword:swords:0x0543
+aob shop13 = 0A 10 00 00 ?? ?? ?? ?? 0B 10 00 00 ?? ?? ?? ?? 0C 10 00 00 ?? ?? ?? ?? 0E 10 00 00 ?? ?? ?? ?? 9F 16 00 00 ?? ?? ?? ?? -0x30
+w4 $shop13 = {item}
+
+[[Guns (64, tested)]]
+mode=toggle
+desc=Pick an item, tick it, then buy slot 1 from Gina (only one at a time)
+select=item:Gun:guns:0x093F
+aob shop13 = 0A 10 00 00 ?? ?? ?? ?? 0B 10 00 00 ?? ?? ?? ?? 0C 10 00 00 ?? ?? ?? ?? 0E 10 00 00 ?? ?? ?? ?? 9F 16 00 00 ?? ?? ?? ?? -0x30
+w4 $shop13 = {item}
+
+[[Tops and armor (43, tested)]]
+mode=toggle
+desc=Pick an item, tick it, then buy slot 1 from Gina (only one at a time)
+select=item:Top:suits:0x072A
+aob shop13 = 0A 10 00 00 ?? ?? ?? ?? 0B 10 00 00 ?? ?? ?? ?? 0C 10 00 00 ?? ?? ?? ?? 0E 10 00 00 ?? ?? ?? ?? 9F 16 00 00 ?? ?? ?? ?? -0x30
+w4 $shop13 = {item}
+
+[[Pants (36, tested)]]
+mode=toggle
+desc=Pick an item, tick it, then buy slot 1 from Gina (only one at a time)
+select=item:Pants:pants:0x0123
+aob shop13 = 0A 10 00 00 ?? ?? ?? ?? 0B 10 00 00 ?? ?? ?? ?? 0C 10 00 00 ?? ?? ?? ?? 0E 10 00 00 ?? ?? ?? ?? 9F 16 00 00 ?? ?? ?? ?? -0x30
+w4 $shop13 = {item}
+
+[[Shoes (34, tested)]]
+mode=toggle
+desc=Pick an item, tick it, then buy slot 1 from Gina (only one at a time)
+select=item:Shoes:shoes:0x0B21
+aob shop13 = 0A 10 00 00 ?? ?? ?? ?? 0B 10 00 00 ?? ?? ?? ?? 0C 10 00 00 ?? ?? ?? ?? 0E 10 00 00 ?? ?? ?? ?? 9F 16 00 00 ?? ?? ?? ?? -0x30
+w4 $shop13 = {item}
+
+[[Custom code (testing, 0xCCII)]]
+mode=toggle
+desc=Only for testing unlisted categories
+input=id:Item code (0xCCII):0x1607
+aob shop13 = 0A 10 00 00 ?? ?? ?? ?? 0B 10 00 00 ?? ?? ?? ?? 0C 10 00 00 ?? ?? ?? ?? 0E 10 00 00 ?? ?? ?? ?? 9F 16 00 00 ?? ?? ?? ?? -0x30
+w4 $shop13 = {id}
+
+
+
+[Safe maximums]
+
+[[Max survival (lock HP 99999 + SP 9999)]]
+mode=toggle
+desc=Locks HP=99999 and SP=9999 (no overflow)
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt+0x10 = 99999
+w4 $pt+0x18 = 9999
+
+[[Max resources (gold/stat/skill/bag)]]
+mode=once
+desc=Gold 99999999 / stat points 9999 / skill points 999 / bag 400 (all safe)
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+aob gold = ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? 50 C7 17 00 ?? ?? ?? ?? D0 CC 17 00 +0x10
+w4 $gold = 99999999
+w4 $pt = 9999
+w4 $pt+0x08 = 999
+w4 $pt+0x70 = 400
+
+[[Lower level to LV 50 (weaker scaled monsters)]]
+mode=once
+desc=If monsters got too tanky at Lv.130, drop to Lv.50 (re-enter the map to apply)
+aob pt = ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 C6 17 00 ?? ?? ?? ?? D0 CD 17 00 ?? ?? ?? ?? D0 CC 17 00 ?? ?? ?? ?? D0 CD 17 00
+w4 $pt-0x30 = 50
+
+
+[God mode - one-hit kill and max stats]
+
+[[One-hit kill (all attack 30000 + 100% crit)]]
+mode=toggle
+desc=Sword/gun/magic attack 30000, crit 100%, smash 100% (safe 2-byte cap)
+aob stat = 18 00 01 00 80 00 01 00 B0 00 01 00 B8 00 01 00 C0 00 01 00 C8 00 01 00 D0 00 01 00 D8 00 01 00 98 01 02 00 A8 01 02 00 B0 01 02 00 C0 01 02 00 +0x3C
+w2 $stat+0x0A = 30000
+w2 $stat+0x0C = 30000
+w2 $stat+0x0E = 30000
+w2 $stat+0x14 = 100
+w2 $stat+0x18 = 100
+
+[[Absolute defense (30000 DEF + 100% dodge)]]
+mode=toggle
+desc=Physical/magic DEF 30000, dodge 100%
+aob stat = 18 00 01 00 80 00 01 00 B0 00 01 00 B8 00 01 00 C0 00 01 00 C8 00 01 00 D0 00 01 00 D8 00 01 00 98 01 02 00 A8 01 02 00 B0 01 02 00 C0 01 02 00 +0x3C
+w2 $stat+0x10 = 30000
+w2 $stat+0x12 = 30000
+w2 $stat+0x16 = 100
+
+[[True max stats (base and total, saveable)]]
+mode=once
+desc=Writes base and total stats (3000-5000 recommended; raises MaxHP/MaxSP)
+input=v:Stat value:5000:1..15000
+aob stat = 18 00 01 00 80 00 01 00 B0 00 01 00 B8 00 01 00 C0 00 01 00 C8 00 01 00 D0 00 01 00 D8 00 01 00 98 01 02 00 A8 01 02 00 B0 01 02 00 C0 01 02 00 +0x3C
+w2 $stat-0x0A = {v}
+w2 $stat-0x08 = {v}
+w2 $stat-0x06 = {v}
+w2 $stat-0x04 = {v}
+w2 $stat-0x02 = {v}
+w2 $stat+0x00 = {v}
+w2 $stat+0x02 = {v}
+w2 $stat+0x04 = {v}
+w2 $stat+0x06 = {v}
+w2 $stat+0x08 = {v}
+
+[[Custom attack and crit (locked)]]
+mode=toggle
+desc=Fine-tune attack and crit (max 30000)
+input=atk:Attack (all three):9999:1..30000
+input=cri:Crit %:100:1..100
+aob stat = 18 00 01 00 80 00 01 00 B0 00 01 00 B8 00 01 00 C0 00 01 00 C8 00 01 00 D0 00 01 00 D8 00 01 00 98 01 02 00 A8 01 02 00 B0 01 02 00 C0 01 02 00 +0x3C
+w2 $stat+0x0A = {atk}
+w2 $stat+0x0C = {atk}
+w2 $stat+0x0E = {atk}
+w2 $stat+0x14 = {cri}
+
