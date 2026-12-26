@@ -65,6 +65,7 @@ jobs:
             awk '/^\[/{f=/^\[patch/} f' ../../wie/Cargo.toml >> Cargo.toml
             (cd .. && if git apply --reverse --ignore-whitespace --check app035.patch 2>/dev/null; then echo "app035 already applied"; else git apply --ignore-whitespace app035.patch; fi)
             (cd .. && if git apply --reverse --ignore-whitespace --check app040.patch 2>/dev/null; then echo "app040 already applied"; else git apply --verbose --ignore-whitespace app040.patch; fi)
+            (cd .. && if git apply --reverse --ignore-whitespace --check app041.patch 2>/dev/null; then echo "app041 already applied"; else git apply --verbose --ignore-whitespace app041.patch; fi)
             # jvm 库加两个堆遍历接口（Java 游戏的金手指要用）
             (cd ../.. && curl -sSfL https://static.crates.io/crates/jvm/jvm-0.8.4.crate | tar xz && mv jvm-0.8.4 jvm && git apply --verbose wipi-translate/jvm-full.patch && grep -q set_call_hook jvm/src/lib.rs)
             printf '\n[patch.crates-io]\njvm = { path = "../../jvm" }\n' >> Cargo.toml
@@ -129,6 +130,7 @@ jobs:
         run: |
           set -o pipefail
           echo "sdk.dir=$ANDROID_HOME" > local.properties
+          export WIPI_BUILD_ID="run$GITHUB_RUN_NUMBER ${GITHUB_SHA::7} app041 wie040"
           gradle assembleDebug --stacktrace 2>&1 | tee "$LOGDIR/05-gradle.log"
 
       # 成功或失败都会执行：把日志整理成 build.log（前面错误，后面构建信息），打包成 build-logs.zip

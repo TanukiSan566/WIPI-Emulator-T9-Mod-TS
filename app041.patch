@@ -1,0 +1,225 @@
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+index 38f3fdb..c6dbc78 100644
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -26,6 +26,8 @@ android {
+         targetSdk = 36
+         versionCode = 16  // 매 업로드 증가 필요
+         versionName = "0.4.3"
++        // 日志头里的构建编号（CI 传入），用来分辨测试包带了哪些补丁
++        buildConfigField("String", "BUILD_ID", "\"${System.getenv("WIPI_BUILD_ID") ?: "local"}\"")
+         // AAB는 ABI별로 자동 분할되므로 실기기(arm64-v8a) 슬라이스만 배포됨.
+         // x86_64는 에뮬레이터용이라 Play 배포 AAB엔 불필요하지만, 둘 다 넣어도 무방(APK로 뽑을 때 편함).
+         ndk {
+diff --git a/android/app/src/main/java/com/parkjeongseop/wipi/AppLog.kt b/android/app/src/main/java/com/parkjeongseop/wipi/AppLog.kt
+index 99ef004..60f0a45 100644
+--- a/android/app/src/main/java/com/parkjeongseop/wipi/AppLog.kt
++++ b/android/app/src/main/java/com/parkjeongseop/wipi/AppLog.kt
+@@ -90,6 +90,7 @@ object AppLog {
+         (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(memory)
+         return buildString {
+             append("App: ${context.packageName} ${BuildConfig.VERSION_NAME}\n")
++            append("Build: ${BuildConfig.BUILD_ID}\n")
+             append("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n")
+             append("Device: ${Build.MANUFACTURER} ${Build.MODEL}, ABI ${Build.SUPPORTED_ABIS.joinToString()}\n")
+             append("Memory: total ${memory.totalMem / 1048576} MB, available ${memory.availMem / 1048576} MB, app heap limit ${Runtime.getRuntime().maxMemory() / 1048576} MB\n")
+diff --git a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
+index a475451..68871b0 100644
+--- a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
++++ b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
+@@ -498,6 +498,7 @@ class MainActivity : ComponentActivity() {
+         val dataDir = entry.dataDir
+ 
+         AppLog.startSession(entry.name, sessionDetails(entry))
++        noticeGameId = "${entry.id}"
+         // 用户在 SD 卡 txt/ 里放的译文，要在翻译库被打开之前导入（失败也不影响游戏）
+         share = SharedFiles.begin(this, settings, entry, all)
+         // 游戏专属文字替换规则：必须在启动模拟器之前设好
+@@ -646,6 +647,42 @@ class MainActivity : ComponentActivity() {
+ 
+     // ── 에뮬레이터 화면 (iOS EmulatorScreenView가 명세) ──
+ 
++    private var noticeGameId = ""
++
++    /** 在线翻译连不上：每个游戏只提醒一次（记在本机，以后不再提醒） */
++    private fun remindEngineTrouble() {
++        val prefs = getSharedPreferences("engine_notice", android.content.Context.MODE_PRIVATE)
++        if (prefs.getBoolean(noticeGameId, false)) return
++        prefs.edit().putBoolean(noticeGameId, true).apply()
++        Toast.makeText(
++            this,
++            tr("在线翻译连不上，请到翻译设置换个引擎（本游戏只提醒一次）", "Online translation is failing. Switch engines in Translation settings (shown once per game)."),
++            Toast.LENGTH_LONG,
++        ).show()
++    }
++
++    /** 还没有画面时的提示：首次启动要编译游戏代码，黑屏久了容易被当成打不开 */
++    @Composable
++    private fun LoadingHint() {
++        var seconds by remember { mutableStateOf(0) }
++        LaunchedEffect(Unit) {
++            while (true) {
++                kotlinx.coroutines.delay(1000)
++                seconds++
++            }
++        }
++        androidx.compose.foundation.layout.Column(horizontalAlignment = Alignment.CenterHorizontally) {
++            Text(stringResource(R.string.emulator_loading), color = Color.White)
++            if (seconds >= 3) {
++                Text(
++                    tr("首次启动要编译游戏代码，可能需要几十秒，请稍等（已 $seconds 秒）", "First launch compiles the game and can take a while ($seconds s)"),
++                    color = Color.White,
++                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
++                )
++            }
++        }
++    }
++
+     @Composable
+     private fun EmulatorScreen(onError: (String) -> Unit, onExit: () -> Unit, onSettings: () -> Unit, onCheats: () -> Unit) {
+         val bitmap = remember { Bitmap.createBitmap(SCREEN_WIDTH, SCREEN_HEIGHT, Bitmap.Config.ARGB_8888) }
+@@ -726,6 +763,7 @@ class MainActivity : ComponentActivity() {
+                 if (textRequest == null) {
+                     WipiNative.nativePollTextInput()?.let { textRequest = it }
+                 }
++                WipiNative.nativePollEngineTrouble()?.let { remindEngineTrouble() }
+                 if (WipiNative.nativePollExit()) {
+                     onExit()
+                     break
+@@ -761,7 +799,7 @@ class MainActivity : ComponentActivity() {
+                             filterQuality = FilterQuality.None,
+                             modifier = with(density) { Modifier.size((SCREEN_WIDTH * pixel).toDp(), (SCREEN_HEIGHT * pixel).toDp()) },
+                         )
+-                    } ?: Text(stringResource(R.string.emulator_loading), color = Color.White)
++                    } ?: LoadingHint()
+                 }
+             }
+ 
+diff --git a/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt b/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt
+index 3a66219..662f18f 100644
+--- a/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt
++++ b/android/app/src/main/java/com/parkjeongseop/wipi/WipiNative.kt
+@@ -127,6 +127,8 @@ object WipiNative {
+     /** 번역 저장소 → translated.<언어>.txt (원문과 줄 번호 동일). "ok:번역/전체" | "error:..." */
+     external fun nativeTranslateExport(dataDir: String, target: String): String
+     /** 翻译诊断报告：译文库条目数 + 游戏画出的文字是否命中（游戏结束后仍可取到最后一局的） */
++    external fun nativePollEngineTrouble(): String?
++
+     external fun nativeTranslateDiag(): String
+ 
+     /** 音频诊断报告（最后一局的）：输出流配置、流错误、游戏放过的序列、渲染速度和电平 */
+diff --git a/rust/wipi_android/src/jni_bridge.rs b/rust/wipi_android/src/jni_bridge.rs
+index 8661bb1..7a97d30 100644
+--- a/rust/wipi_android/src/jni_bridge.rs
++++ b/rust/wipi_android/src/jni_bridge.rs
+@@ -558,6 +558,15 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateSta
+     arr.into_raw()
+ }
+ 
++/// 在线翻译连续失败时返回引擎名（取走一次就清掉），否则 null
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativePollEngineTrouble(env: JNIEnv, _class: JClass) -> jni::sys::jstring {
++    match wipi_translate::trouble::take().and_then(|e| env.new_string(e).ok()) {
++        Some(s) => s.into_raw(),
++        None => std::ptr::null_mut(),
++    }
++}
++
+ /// 번역 저장소를 `translated.<언어>.txt`로 내보낸다. 반환 "ok:<번역된 줄>/<전체 줄>" | "error:..."
+ #[unsafe(no_mangle)]
+ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateExport<'a>(
+diff --git a/rust/wipi_translate/src/lib.rs b/rust/wipi_translate/src/lib.rs
+index 89f4838..8c9e98f 100644
+--- a/rust/wipi_translate/src/lib.rs
++++ b/rust/wipi_translate/src/lib.rs
+@@ -24,6 +24,7 @@ pub mod run;
+ pub mod scan;
+ pub mod service;
+ pub mod tidy;
++pub mod trouble;
+ 
+ use std::{
+     path::Path,
+@@ -62,6 +63,7 @@ pub fn diag_report() -> String {
+ /// - `record_source`가 켜져 있으면 원문도 계속 기록한다.
+ /// - 번역 꺼짐 + 기록 꺼짐 + 저장된 번역 없음이면 훅을 달지 않는다.
+ pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
++    trouble::succeeded(); // 上一个游戏的失败记录不带过来
+     stop();
+     let cfg = Config::from_json(cfg_json)?;
+     wie_backend::canvas::GAME_TEXT_ENABLED.store(cfg.game_text, std::sync::atomic::Ordering::Relaxed);
+diff --git a/rust/wipi_translate/src/service.rs b/rust/wipi_translate/src/service.rs
+index c961fd4..388fd22 100644
+--- a/rust/wipi_translate/src/service.rs
++++ b/rust/wipi_translate/src/service.rs
+@@ -226,16 +226,25 @@ impl Service {
+                 Ok(out) if out.len() == part.len() && out.iter().zip(part).any(|(t, o)| crate::cache::is_junk(o, t)) => {
+                     tracing::warn!("translate engine {} returned an error page/notice instead of a translation", engine.name());
+                     self.mark_down(engine.name(), &anyhow::anyhow!("junk result"));
++                    if engine.online() {
++                        crate::trouble::failed(engine.name());
++                    }
+                     last_err = Some(anyhow::anyhow!("{}: junk result", engine.name()));
+                 }
+                 Ok(out) if out.len() == part.len() => {
+                     self.mark_up(engine.name());
++                    if engine.online() {
++                        crate::trouble::succeeded();
++                    }
+                     return Ok(out.into_iter().zip(part).map(|(t, original)| if t.trim().is_empty() { original.clone() } else { t }).collect());
+                 }
+                 Ok(_) => last_err = Some(anyhow::anyhow!("{}: result count mismatch", engine.name())),
+                 Err(e) => {
+                     tracing::warn!("translate engine {} failed: {e}", engine.name());
+                     self.mark_down(engine.name(), &e);
++                    if engine.online() {
++                        crate::trouble::failed(engine.name());
++                    }
+                     last_err = Some(e);
+                 }
+             }
+diff --git a/rust/wipi_translate/src/trouble.rs b/rust/wipi_translate/src/trouble.rs
+new file mode 100644
+index 0000000..feb6d25
+--- /dev/null
++++ b/rust/wipi_translate/src/trouble.rs
+@@ -0,0 +1,39 @@
++//! 在线翻译连续失败时记一笔，界面取走后提醒玩家换引擎。
++
++use std::sync::Mutex;
++
++/// 连续失败几次才算「连不上」（偶尔一次超时不提醒）
++const LIMIT: u32 = 2;
++
++static STATE: Mutex<(u32, Option<&'static str>)> = Mutex::new((0, None));
++
++pub fn failed(engine: &'static str) {
++    let mut s = STATE.lock().unwrap();
++    s.0 = s.0.saturating_add(1);
++    if s.0 >= LIMIT {
++        s.1 = Some(engine);
++    }
++}
++
++pub fn succeeded() {
++    *STATE.lock().unwrap() = (0, None);
++}
++
++/// 取走待提醒的引擎名；换游戏时也调用它并重置计数
++pub fn take() -> Option<&'static str> {
++    STATE.lock().unwrap().1.take()
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn reports_only_after_repeated_failures() {
++        super::succeeded();
++        super::failed("google");
++        assert_eq!(super::take(), None);
++        super::failed("google");
++        assert_eq!(super::take(), Some("google"));
++        assert_eq!(super::take(), None);
++        super::succeeded();
++    }
++}
