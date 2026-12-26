@@ -1046,7 +1046,9 @@ class MainActivity : ComponentActivity() {
                         game.dataDir.mkdirs()
                         val dir = game.dataDir.absolutePath
                         val s = WipiNative.nativeExportNumbered(dir, game.gameFile.absolutePath, source.absolutePath)
-                        val n = WipiNative.nativeExportTranslations(dir, target, numbered.absolutePath)
+                        // 现有编号文件里可能有还没导入的手改译文：先导入再覆盖写出。导入失败就不覆盖
+                        val kept = if (numbered.isFile) WipiNative.nativeImportNumbered(dir, target, numbered.absolutePath) else "ok:"
+                        val n = if (kept.startsWith("error:")) kept else WipiNative.nativeExportTranslations(dir, target, numbered.absolutePath)
                         val d = WipiNative.nativeExportDebug(dir, target, out.absolutePath)
                         GameProfiles.dirFor(this@MainActivity, settings, game)?.let {
                             if (s.startsWith("ok:")) GameProfiles.copyExport(it, "导出原文", source)

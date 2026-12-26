@@ -374,7 +374,11 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeInit(mut env
     // TRACE 전체를 logcat으로 보내면 에뮬레이션이 수십 배 느려짐 — INFO 이상만
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("info"))
-        .with(paranoid_android::layer("wie"));
+        .with({
+            use tracing_subscriber::Layer;
+            let throttle = crate::log_throttle::Throttle::default();
+            paranoid_android::layer("wie").with_filter(tracing_subscriber::filter::dynamic_filter_fn(move |meta, _| throttle.allow(meta)))
+        });
     let _ = tracing::subscriber::set_global_default(subscriber);
 
     std::panic::set_hook(Box::new(|info| {
