@@ -79,6 +79,20 @@ pub fn trim_stray_tail(s: &str) -> &str {
             return body;
         }
     }
+    // 韩文 + 句末标点 + 汉字（`…있었던 걸까?荏`、`…철문이다.鋌2`）：汉字是下一条记录编号的字节
+    let is_hanja = |c: char| matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}');
+    let mut body = s.chars();
+    let mut last = body.next_back();
+    if last.is_some_and(|c| c.is_ascii_graphic()) {
+        last = body.next_back();
+    }
+    let body = body.as_str();
+    if last.is_some_and(is_hanja)
+        && body.ends_with(['.', '?', '!'])
+        && body.trim_end_matches(['.', '?', '!']).chars().next_back().is_some_and(is_hangul)
+    {
+        return body;
+    }
     let mut tail = s.chars().rev();
     if let (Some(last), Some('.' | '?' | '!')) = (tail.next(), tail.next())
         && is_hangul(last)
@@ -117,6 +131,7 @@ fn structured_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
     if scan_class(data, out) {
         return;
     }
+    id_records(data, out);
     scan_prefixed(data, out);
     // “1 字节长度 + 文字”的串：按 NUL 切开逐段认
     for run in data.split(|&b| b < 4) {
@@ -224,6 +239,49 @@ fn length_chain(run: &[u8]) -> Option<Vec<String>> {
         let solid = parts.len() >= 2 || parts.first().is_some_and(|p| p.chars().filter(|&c| is_hangul(c)).count() >= 4);
         (solid && parts.iter().all(|p| prefixed_ok(p) && looks_like_text(p))).then_some(parts)
     })
+}
+
+/// `[u16 编号][u16 字节数][CP949 文字]` 首尾相接、编号逐条加一或减一（白岛的 `.pak`）。
+/// 不按字节数切的话，下一条的编号会被读成句尾的汉字。至少连续 3 条才认。
+/// 返回认出来的区间，里面带韩文的句子放进 `out`。
+fn id_records(data: &[u8], out: &mut Vec<String>) -> Vec<(usize, usize)> {
+    let word = |at: usize| data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let record = |at: usize| -> Option<(u16, usize, std::borrow::Cow<'_, str>)> {
+        let (id, len) = (word(at)?, word(at + 2)? as usize);
+        if !(1..=MAX_PREFIXED).contains(&len) {
+            return None;
+        }
+        let (text, _, bad) = EUC_KR.decode(data.get(at + 4..at + 4 + len)?);
+        let ok = !bad && !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r'));
+        ok.then_some((id, at + 4 + len, text))
+    };
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i + 4 <= data.len() {
+        let Some((mut id, mut end, text)) = record(i) else {
+            i += 1;
+            continue;
+        };
+        let mut texts = vec![text];
+        let mut step = None;
+        while let Some((next, next_end, next_text)) = record(end) {
+            let diff = next.wrapping_sub(id);
+            if !(diff == 1 || diff == u16::MAX) || step.is_some_and(|s| s != diff) {
+                break;
+            }
+            (step, id, end) = (Some(diff), next, next_end);
+            texts.push(next_text);
+        }
+        let korean = texts.iter().filter(|t| t.chars().any(is_hangul)).count();
+        if texts.len() >= 3 && korean >= 2 {
+            out.extend(texts.iter().filter(|t| t.chars().any(is_hangul)).map(|t| t.trim().to_string()));
+            spans.push((i, end));
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    spans
 }
 
 /// 文本表：u16 条数 n，接着 n+1 个递增的 u16 偏移（第一个紧跟在表后面），每两个偏移之间是一句
@@ -568,8 +626,10 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
     if scan_class(data, out) {
         return;
     }
-    let spans = scan_prefixed(data, out);
-    let rest = masked(data, &spans);
+    let records = id_records(data, out);
+    let unrecorded = masked(data, &records);
+    let spans = scan_prefixed(&unrecorded, out);
+    let rest = masked(&unrecorded, &spans);
     scan_euckr(&rest, Mode::Static, true, out);
     scan_utf8(&rest, out);
     if depth < 3 {
@@ -725,6 +785,21 @@ mod tests {
     }
 
     #[test]
+    fn id_length_records_are_split_exactly() {
+        let mut data = vec![0u8; 3];
+        for (i, text) in ["문은 열리지 않는다.", "네?", "이상한 문이다."].iter().enumerate() {
+            let bytes = euc(text);
+            data.extend((0xfbfd - i as u16).to_le_bytes());
+            data.extend((bytes.len() as u16).to_le_bytes());
+            data.extend(bytes);
+        }
+        data.extend(0xfbfau16.to_le_bytes());
+        let mut got = Vec::new();
+        scan_entry(&data, 0, &mut got);
+        assert_eq!(got, ["문은 열리지 않는다.", "네?", "이상한 문이다."]);
+    }
+
+    #[test]
     fn offset_table_without_a_count() {
         let parts = ["세율이 너무 높습니다.", "공해와 건강", "시작", "종료"];
         let mut at = parts.len() * 2;
@@ -800,5 +875,9 @@ mod tail_tests {
         assert_eq!(t("3.x"), "3.x");
         assert_eq!(t("파일.cd"), "파일.cd");
         assert_eq!(t("눈부신 빛"), "눈부신 빛");
+        assert_eq!(t("무슨 일이 있었던 걸까?荏"), "무슨 일이 있었던 걸까?");
+        assert_eq!(t("어울리지 않는 철문이다.鋌2"), "어울리지 않는 철문이다.");
+        assert_eq!(t("필살기 天"), "필살기 天");
+        assert_eq!(t("No.中"), "No.中");
     }
 }
