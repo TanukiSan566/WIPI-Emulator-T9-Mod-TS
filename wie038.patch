@@ -1,0 +1,87 @@
+diff --git a/wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs b/wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs
+new file mode 100644
+index 0000000..a4a2680
+--- /dev/null
++++ b/wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs
+@@ -0,0 +1,42 @@
++use jvm::{ClassInstanceRef, Jvm, Result as JvmResult};
++use jvm_class_proto::{java_class, java_methods};
++
++use wie_jvm_support::WieJvmContext;
++
++// class com.ktf.kfc.GProgressBar
++#[java_class(name = "com/ktf/kfc/GProgressBar", extends = "org/kwis/msp/lwc/ProgressComponent", public)]
++pub struct GProgressBar {
++    #[field(public, static, final)]
++    SIZE_SMALL: i32,
++}
++
++#[java_methods]
++impl GProgressBar {
++    #[method(constructor, public)]
++    async fn init(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<()> {
++        tracing::debug!("com.ktf.kfc.GProgressBar::<init>({this:?})");
++        jvm.invoke_special(&this, "org/kwis/msp/lwc/ProgressComponent", "<init>", "(ZI)V", (false, 100))
++            .await
++    }
++
++    #[method(public)]
++    async fn set_maximum(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>, max: i32) -> JvmResult<bool> {
++        tracing::debug!("com.ktf.kfc.GProgressBar::setMaximum({this:?}, {max})");
++        if max <= 0 {
++            return Ok(false);
++        }
++        let _: () = jvm
++            .invoke_virtual(&this, "org/kwis/msp/lwc/ProgressComponent", "setMaxValue", "(I)V", (max,))
++            .await?;
++        Ok(true)
++    }
++
++    #[method(public, name = "setValue")]
++    async fn set_value_bool(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>, value: i32) -> JvmResult<bool> {
++        tracing::debug!("com.ktf.kfc.GProgressBar::setValue({this:?}, {value})");
++        let _: i32 = jvm
++            .invoke_virtual(&this, "org/kwis/msp/lwc/ProgressComponent", "setValue", "(I)I", (value,))
++            .await?;
++        Ok(true)
++    }
++}
+diff --git a/wie-wipi-java/src/classes/com/ktf/kfc.rs b/wie-wipi-java/src/classes/com/ktf/kfc.rs
+index c7ee441..e2c72e2 100644
+--- a/wie-wipi-java/src/classes/com/ktf/kfc.rs
++++ b/wie-wipi-java/src/classes/com/ktf/kfc.rs
+@@ -4,11 +4,12 @@ mod g_form_base;
+ mod g_form_component;
+ mod g_menu_bar;
+ mod g_menubar_form;
++mod g_progress_bar;
+ mod g_text_field;
+ mod g_text_listener;
+ mod g_text_mode_listener;
+ 
+ pub use self::{
+     choice_text::ChoiceText, g_form::GForm, g_form_base::GFormBase, g_form_component::GFormComponent, g_menu_bar::GMenuBar,
+-    g_menubar_form::GMenubarForm, g_text_field::GTextField, g_text_listener::GTextListener, g_text_mode_listener::GTextModeListener,
++    g_menubar_form::GMenubarForm, g_progress_bar::GProgressBar, g_text_field::GTextField, g_text_listener::GTextListener, g_text_mode_listener::GTextModeListener,
+ };
+diff --git a/wie-wipi-java/src/lib.rs b/wie-wipi-java/src/lib.rs
+index 00e626c..38369ee 100644
+--- a/wie-wipi-java/src/lib.rs
++++ b/wie-wipi-java/src/lib.rs
+@@ -9,7 +9,7 @@ pub use context::CletContext;
+ 
+ use wie_jvm_support::WieJavaClassProto;
+ 
+-pub fn get_protos() -> [WieJavaClassProto; 75] {
++pub fn get_protos() -> [WieJavaClassProto; 76] {
+     [
+         crate::classes::com::ktf::kfc::ChoiceText::as_proto(),
+         crate::classes::com::ktf::kfc::GForm::as_proto(),
+@@ -17,6 +17,7 @@ pub fn get_protos() -> [WieJavaClassProto; 75] {
+         crate::classes::com::ktf::kfc::GFormComponent::as_proto(),
+         crate::classes::com::ktf::kfc::GMenuBar::as_proto(),
+         crate::classes::com::ktf::kfc::GMenubarForm::as_proto(),
++        crate::classes::com::ktf::kfc::GProgressBar::as_proto(),
+         crate::classes::com::ktf::kfc::GTextField::as_proto(),
+         crate::classes::com::ktf::kfc::GTextListener::as_proto(),
+         crate::classes::com::ktf::kfc::GTextModeListener::as_proto(),
