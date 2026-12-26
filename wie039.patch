@@ -1,0 +1,73 @@
+diff --git a/wie-backend/src/canvas/raster.rs b/wie-backend/src/canvas/raster.rs
+index 056938a..cc8d950 100644
+--- a/wie-backend/src/canvas/raster.rs
++++ b/wie-backend/src/canvas/raster.rs
+@@ -252,6 +252,8 @@ pub trait Rasterizer {
+         let bypass = super::TEXT_HOOK_BYPASS.load(core::sync::atomic::Ordering::Relaxed);
+         let hook = if bypass { None } else { TEXT_HOOK.lock().clone() };
+         let mut replaced: Option<(String, Font, f32, f32, i32)> = None;
++        // widest a one-row replacement may get (only set for sentence-length originals, see below)
++        let mut max_width = f32::MAX;
+         let tail = TEXT_TAIL.lock().clone();
+         let run = match (hook.as_ref(), tail.as_deref()) {
+             (Some(hook), Some(tail)) if tail.len() >= string.len() && tail.starts_with(string) => hook.translate_run(string, tail),
+@@ -279,6 +281,11 @@ pub trait Rasterizer {
+             let use_font = alt.as_ref().unwrap_or(font);
+             let original_width = string_width(font, basis.as_deref().unwrap_or(string), size);
+             let new_width = string_width(use_font, &translated, size);
++            // a long original fills its box, so its translation may not run much past it; a short label (a menu word) has room
++            // around it and is left whole
++            if original_width >= size * 6.0 {
++                max_width = original_width * 1.1;
++            }
+             // keep the replacement inside the space the original text occupied: squeeze the glyphs horizontally
+             // first (down to 70%, height unchanged so they stay readable), then shrink evenly (down to 75%)
+             let (new_size, x_scale) = if original_width > 0.0 && new_width > original_width {
+@@ -351,6 +358,17 @@ pub trait Rasterizer {
+         let rows: alloc::vec::Vec<&str> = if pitch > 0 { string.split('\n').collect() } else { alloc::vec![string] };
+         for (row, string) in rows.into_iter().enumerate() {
+             let y = y + row as i32 * pitch;
++            // a translation too wide for its space would spill out of the box or be cut off: shorten it and say so with an ellipsis
++            let shortened = if was_replaced && clip.width > 0 {
++                let mut box_width = (right.min(self.width() as i64) - i64::from(clip.x.max(0))) as f32;
++                if pitch == 0 {
++                    box_width = box_width.min(max_width);
++                }
++                ellipsize(string, box_width, |c| font.h_advance(font.scaled_glyph(c).id))
++            } else {
++                None
++            };
++            let string = shortened.as_deref().unwrap_or(string);
+             let total_width = string.chars().map(|c| font.h_advance(font.scaled_glyph(c).id)).sum::<f32>();
+             let x = match text_alignment {
+                 TextAlignment::Left => x,
+@@ -560,3 +578,29 @@ pub fn draw_arc(target: &mut (impl Rasterizer + ?Sized), x: i32, y: i32, w: u32,
+ 
+     target.stroke_arc(cx, cy, a, b, start_angle as f32, arc_angle as f32, color, &clip);
+ }
++
++/// `text` cut to fit `width` with a trailing `…`, or `None` when it already fits (or nothing useful would be left).
++/// Latin text is cut between words when that keeps most of what fits.
++fn ellipsize(text: &str, width: f32, advance: impl Fn(char) -> f32) -> Option<alloc::string::String> {
++    if text.chars().map(&advance).sum::<f32>() <= width {
++        return None;
++    }
++    let mut used = advance('…');
++    let mut end = 0;
++    for (i, c) in text.char_indices() {
++        used += advance(c);
++        if used > width {
++            break;
++        }
++        end = i + c.len_utf8();
++    }
++    let mut head = &text[..end];
++    if head.is_empty() {
++        return None;
++    }
++    let mid_word = head.ends_with(|c: char| c.is_ascii_alphanumeric()) && text[end..].starts_with(|c: char| c.is_ascii_alphanumeric());
++    if mid_word && let Some(space) = head.rfind(' ') && space * 3 >= head.len() * 2 {
++        head = &head[..space];
++    }
++    Some(alloc::format!("{}…", head.trim_end()))
++}
