@@ -49,6 +49,12 @@ fn is_glyph_noise(s: &str) -> bool {
     matches!((cs.next(), cs.next()), (Some(c), None) if is_hangul(c))
 }
 
+/// 内存里的填充字节硬解出来的“韩文”（同一两个字重复几万次）：不是文案
+fn is_filler(s: &str) -> bool {
+    let hangul = s.chars().filter(|&c| is_hangul(c));
+    hangul.clone().count() >= 30 && hangul.collect::<HashSet<char>>().len() <= 2
+}
+
 /// 写出 `0.NNNN=原文` 文件。返回总条数。
 pub fn export_numbered(data_dir: &Path, game: &[u8], out_path: &Path) -> Result<usize> {
     export_numbered_stats(data_dir, game, out_path).map(|s| s.total)
@@ -79,7 +85,7 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
 
     let mut stats = ExportStats::default();
     for s in &recorded {
-        if s.chars().any(is_hangul) && !(is_glyph_noise(s) && !scanned.contains(s.as_str())) && seen.insert(s.clone()) {
+        if s.chars().any(is_hangul) && !is_filler(s) && !(is_glyph_noise(s) && !scanned.contains(s.as_str())) && seen.insert(s.clone()) {
             index.push(s.clone());
             stats.recorded += 1;
         }
@@ -92,10 +98,10 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
     let mut suspects: Vec<String> = Vec::new();
     for (list, is_memory) in [(&from_game, false), (&from_memory, true)] {
         for (orig, key) in list {
-            if !key.chars().any(is_hangul) || seen.contains(orig) || (is_memory && is_proper_prefix(key)) {
+            if !key.chars().any(is_hangul) || is_filler(key) || seen.contains(orig) || (is_memory && is_proper_prefix(key)) {
                 continue;
             }
-            if scan::is_suspect_short(key) && !trusted.contains(key) && !trusted.contains(orig) {
+            if (scan::is_suspect_short(key) && !trusted.contains(key) && !trusted.contains(orig)) || (scan::is_noise(key) && !recorded.contains(key)) {
                 suspects.push(key.clone());
                 continue;
             }
@@ -115,7 +121,7 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
     fs::create_dir_all(cache_dir(data_dir))?;
     let lines: Vec<String> = index.iter().map(|s| escape(s)).collect();
     fs::write(index_path(data_dir), lines.join("\n") + "\n")?;
-    let numbered: String = lines.iter().enumerate().map(|(i, s)| format!("0.{:04}={s}\n", i + 1)).collect();
+    let numbered: String = lines.iter().enumerate().filter(|(_, s)| !is_filler(s)).map(|(i, s)| format!("0.{:04}={s}\n", i + 1)).collect();
     fs::write(out_path, numbered)?;
     write_suspects(out_path, suspects)?;
     stats.total = index.len();
@@ -571,6 +577,13 @@ mod tests {
         fs::write(&out, "@1캣=猫\n@K쭌킁=\n").unwrap();
         assert_eq!(import_numbered(&dir, "zh-CN", &out).unwrap(), (1, 1));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filler_runs_are_not_exported() {
+        assert!(is_filler(&"뻣".repeat(5000)));
+        assert!(!is_filler("하하하하하하! 정말 재미있구나."));
+        assert!(!is_filler("새하얀 안개로 뒤덮여 신비한 분위기를 자아내는 섬 백도. 험한 해로로 외지인의 발길이 끊긴 뒤"));
     }
 
     #[test]

@@ -38,11 +38,6 @@ jobs:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
 
-      - name: Apply scan patch
-        working-directory: wipi-translate
-        run: |
-          if git apply --reverse --check scan.patch 2>/dev/null; then echo "already applied"; else git apply --verbose scan.patch; fi
-
       - name: Clone wie v0.3.5 and apply patches
         run: |
           set -eo pipefail
@@ -161,12 +156,3 @@ jobs:
             --title "APK wie-0.3.5 (run ${{ github.run_number }}, ${{ job.status }})" \
             --notes "构建结果: ${{ job.status }}。wipi-translate-035.apk 是安装包，build.log 是日志（错误在前）。" \
             --target "${{ github.sha }}"
-
-      # 附带上传一份日志到 Artifacts；配额满时会失败，但不影响整体结果
-      - uses: actions/upload-artifact@v4
-        if: always()
-        continue-on-error: true
-        with:
-          name: build-logs
-          path: logs/
-          retention-days: 7
