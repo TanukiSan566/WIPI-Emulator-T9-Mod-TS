@@ -49,6 +49,7 @@ jobs:
             git apply --verbose ../wipi-translate/wie037.patch
             git apply --verbose ../wipi-translate/wie038.patch
             git apply --verbose ../wipi-translate/wie039.patch
+            git apply --verbose ../wipi-translate/wie040.patch
           } 2>&1 | tee "$LOGDIR/01-wie.log"
 
       # 只在 CI 里临时改写 App，仓库源码不变，旧的 build-apk 仍可用

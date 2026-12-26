@@ -1,0 +1,43 @@
+diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
+index fd07f52..32e810b 100644
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -1019,6 +1019,10 @@ fn no_line_end(c: char) -> bool {
+     matches!(c, '（' | '《' | '「' | '『' | '【' | '“' | '‘' | '(' | '[' | '{')
+ }
+ 
++fn in_word(c: char) -> bool {
++    (c.is_alphanumeric() && u32::from(c) < 0x250) || matches!(c, '\'' | '’' | '-' | '%')
++}
++
+ /// Breaks `text` into rows no wider than `avail`. Closing punctuation may hang past the edge (two glyphs at most) instead of
+ /// starting a row.
+ fn break_rows(text: &str, avail: f32, advance: impl Fn(char) -> f32) -> Vec<String> {
+@@ -1034,7 +1038,11 @@ fn break_rows(text: &str, avail: f32, advance: impl Fn(char) -> f32) -> Vec<Stri
+                     hanging += 1;
+                 } else {
+                     let mut carry = String::new();
+-                    if row.chars().last().is_some_and(no_line_end) {
++                    // Latin words and numbers move down whole; only a word longer than the row is cut
++                    let space = if in_word(c) && row.chars().last().is_some_and(in_word) { row.rfind(' ') } else { None };
++                    if let Some(at) = space {
++                        carry = row.split_off(at + 1);
++                    } else if row.chars().last().is_some_and(no_line_end) {
+                         carry.push(row.pop().unwrap());
+                     }
+                     rows.push(row.trim_end().to_string());
+@@ -1136,6 +1144,14 @@ pub fn string_width(font: &Font, string: &str, pt_size: f32) -> f32 {
+ #[cfg(test)]
+ mod tests {
+ 
++    #[test]
++    fn keeps_latin_words_whole_when_wrapping() {
++        let rows = |text: &str, avail: f32| super::break_rows(text, avail, |_| 1.0);
++        assert_eq!(rows("attack power rises", 10.0), ["attack", "power", "rises"]);
++        // a word longer than the row still has to be cut
++        assert_eq!(rows("abcdefgh", 4.0), ["abcd", "efgh"]);
++    }
++
+     #[test]
+     fn learns_row_geometry_from_a_sentence_the_game_wrapped() {
+         let clip = Clip { x: 0, y: 0, width: 240, height: 320 };
