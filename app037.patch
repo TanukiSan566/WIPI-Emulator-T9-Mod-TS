@@ -1,0 +1,116 @@
+diff --git a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
+index 14b5cdf..78ca715 100644
+--- a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
++++ b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
+@@ -1046,7 +1046,9 @@ class MainActivity : ComponentActivity() {
+                         game.dataDir.mkdirs()
+                         val dir = game.dataDir.absolutePath
+                         val s = WipiNative.nativeExportNumbered(dir, game.gameFile.absolutePath, source.absolutePath)
+-                        val n = WipiNative.nativeExportTranslations(dir, target, numbered.absolutePath)
++                        // 现有编号文件里可能有还没导入的手改译文：先导入再覆盖写出。导入失败就不覆盖
++                        val kept = if (numbered.isFile) WipiNative.nativeImportNumbered(dir, target, numbered.absolutePath) else "ok:"
++                        val n = if (kept.startsWith("error:")) kept else WipiNative.nativeExportTranslations(dir, target, numbered.absolutePath)
+                         val d = WipiNative.nativeExportDebug(dir, target, out.absolutePath)
+                         GameProfiles.dirFor(this@MainActivity, settings, game)?.let {
+                             if (s.startsWith("ok:")) GameProfiles.copyExport(it, "导出原文", source)
+diff --git a/rust/wipi_android/src/jni_bridge.rs b/rust/wipi_android/src/jni_bridge.rs
+index 6685eab..6e765eb 100644
+--- a/rust/wipi_android/src/jni_bridge.rs
++++ b/rust/wipi_android/src/jni_bridge.rs
+@@ -374,7 +374,11 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeInit(mut env
+     // TRACE 전체를 logcat으로 보내면 에뮬레이션이 수십 배 느려짐 — INFO 이상만
+     let subscriber = tracing_subscriber::registry()
+         .with(tracing_subscriber::EnvFilter::new("info"))
+-        .with(paranoid_android::layer("wie"));
++        .with({
++            use tracing_subscriber::Layer;
++            let throttle = crate::log_throttle::Throttle::default();
++            paranoid_android::layer("wie").with_filter(tracing_subscriber::filter::dynamic_filter_fn(move |meta, _| throttle.allow(meta)))
++        });
+     let _ = tracing::subscriber::set_global_default(subscriber);
+ 
+     std::panic::set_hook(Box::new(|info| {
+diff --git a/rust/wipi_android/src/lib.rs b/rust/wipi_android/src/lib.rs
+index 9dd51b0..98e51ec 100644
+--- a/rust/wipi_android/src/lib.rs
++++ b/rust/wipi_android/src/lib.rs
+@@ -1,5 +1,6 @@
+ //! Android host for the wie emulator core — JNI bridge over wipi_core.
+ 
++pub mod log_throttle;
+ pub mod memdiag;
+ 
+ #[cfg(target_os = "android")]
+diff --git a/rust/wipi_android/src/log_throttle.rs b/rust/wipi_android/src/log_throttle.rs
+new file mode 100644
+index 0000000..754a3b2
+--- /dev/null
++++ b/rust/wipi_android/src/log_throttle.rs
+@@ -0,0 +1,67 @@
++//! 重复警告限流：个别游戏每帧都调用未实现的接口，同一条 `stub` 警告能占日志的九成以上。
++//! 每处 WARN 调用点保留前 20 次，之后每 1000 次记一次；ERROR 和 INFO 不受影响。
++
++use std::{collections::HashMap, sync::Mutex};
++
++use tracing::{Level, Metadata, callsite::Identifier};
++
++const KEEP_FIRST: u64 = 20;
++const EVERY: u64 = 1000;
++
++fn keep(count: u64) -> bool {
++    count <= KEEP_FIRST || count % EVERY == 0
++}
++
++#[derive(Default)]
++pub struct Throttle(Mutex<HashMap<Identifier, u64>>);
++
++impl Throttle {
++    pub fn allow(&self, meta: &Metadata<'_>) -> bool {
++        if !meta.is_event() || *meta.level() != Level::WARN {
++            return true;
++        }
++        let Ok(mut counts) = self.0.lock() else { return true };
++        let count = counts.entry(meta.callsite()).or_insert(0);
++        *count += 1;
++        keep(*count)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++    };
++
++    use tracing_subscriber::{Layer, layer::SubscriberExt};
++
++    use super::{Throttle, keep};
++
++    struct Count(Arc<AtomicUsize>);
++
++    impl<S: tracing::Subscriber> Layer<S> for Count {
++        fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
++            self.0.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
++    #[test]
++    fn throttles_warnings_only() {
++        let seen = Arc::new(AtomicUsize::new(0));
++        let throttle = Throttle::default();
++        let layer = Count(seen.clone()).with_filter(tracing_subscriber::filter::dynamic_filter_fn(move |meta, _| throttle.allow(meta)));
++        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
++            for _ in 0..100 {
++                tracing::warn!("stub");
++                tracing::error!("real");
++            }
++        });
++        assert_eq!(seen.load(Ordering::Relaxed), 20 + 100);
++    }
++
++    #[test]
++    fn keeps_first_then_samples() {
++        assert_eq!((1..=3000).filter(|&n| keep(n)).count(), 23);
++    }
++}
