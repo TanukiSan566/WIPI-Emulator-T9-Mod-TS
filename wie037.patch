@@ -1,0 +1,163 @@
+diff --git a/wie-midp/src/classes/javax/microedition/io.rs b/wie-midp/src/classes/javax/microedition/io.rs
+index d567a92..320dbd8 100644
+--- a/wie-midp/src/classes/javax/microedition/io.rs
++++ b/wie-midp/src/classes/javax/microedition/io.rs
+@@ -1,3 +1,8 @@
++mod content_connection;
++mod http_connection;
++mod output_connection;
++mod socket_connection;
++mod stream_connection;
+ mod connection;
+ mod connection_not_found_exception;
+ mod connector;
+@@ -8,3 +13,5 @@ pub use self::{
+     connection::Connection, connection_not_found_exception::ConnectionNotFoundException, connector::Connector, input_connection::InputConnection,
+     push_registry::PushRegistry,
+ };
++
++pub use self::{content_connection::ContentConnection, http_connection::HttpConnection, output_connection::OutputConnection, socket_connection::SocketConnection, stream_connection::StreamConnection};
+diff --git a/wie-midp/src/classes/javax/microedition/io/connector.rs b/wie-midp/src/classes/javax/microedition/io/connector.rs
+index da9f02a..59d9e8b 100644
+--- a/wie-midp/src/classes/javax/microedition/io/connector.rs
++++ b/wie-midp/src/classes/javax/microedition/io/connector.rs
+@@ -135,6 +135,31 @@ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn opens_virtual_socket_connection() -> wie_util::Result<()> {
++        run_jvm_test_with_system(Box::new([]), Box::new(TestPlatform::new()), |_jvm, system| async move {
++            let jvm = JvmSupport::new_jvm(&system, None, Box::new([crate::get_protos().into()]), &[], RustJavaJvmImplementation)
++                .await
++                .unwrap();
++            system.virtual_net().set_enabled(true);
++
++            let name = JavaLangString::from_rust_string(&jvm, "socket://127.0.0.1:1").await?;
++            let connection: ClassInstanceRef<Connection> = jvm
++                .invoke_static(
++                    "javax/microedition/io/Connector",
++                    "open",
++                    "(Ljava/lang/String;)Ljavax/microedition/io/Connection;",
++                    (name,),
++                )
++                .await?;
++            for interface in ["HttpConnection", "SocketConnection", "StreamConnection", "OutputConnection"] {
++                assert!(jvm.is_instance(&**connection, &alloc::format!("javax/microedition/io/{interface}")));
++            }
++            let _: () = jvm.invoke_virtual(&connection, "javax/microedition/io/Connection", "close", "()V", ()).await?;
++            Ok(())
++        })
++    }
++
+     #[test]
+     fn opens_jar_resource_streams() -> wie_util::Result<()> {
+         run_jvm_test_with_system(Box::new([]), Box::new(TestPlatform::new()), |_jvm, system| async move {
+diff --git a/wie-midp/src/classes/javax/microedition/io/content_connection.rs b/wie-midp/src/classes/javax/microedition/io/content_connection.rs
+new file mode 100644
+index 0000000..4e6cda2
+--- /dev/null
++++ b/wie-midp/src/classes/javax/microedition/io/content_connection.rs
+@@ -0,0 +1,8 @@
++use jvm_class_proto::{java_class, java_methods};
++
++// interface javax.microedition.io.ContentConnection
++#[java_class(name = "javax/microedition/io/ContentConnection", implements("javax/microedition/io/StreamConnection"), public, interface, abstract)]
++pub struct ContentConnection;
++
++#[java_methods]
++impl ContentConnection {}
+diff --git a/wie-midp/src/classes/javax/microedition/io/http_connection.rs b/wie-midp/src/classes/javax/microedition/io/http_connection.rs
+new file mode 100644
+index 0000000..2e9f964
+--- /dev/null
++++ b/wie-midp/src/classes/javax/microedition/io/http_connection.rs
+@@ -0,0 +1,8 @@
++use jvm_class_proto::{java_class, java_methods};
++
++// interface javax.microedition.io.HttpConnection
++#[java_class(name = "javax/microedition/io/HttpConnection", implements("javax/microedition/io/ContentConnection"), public, interface, abstract)]
++pub struct HttpConnection;
++
++#[java_methods]
++impl HttpConnection {}
+diff --git a/wie-midp/src/classes/javax/microedition/io/output_connection.rs b/wie-midp/src/classes/javax/microedition/io/output_connection.rs
+new file mode 100644
+index 0000000..4311e8b
+--- /dev/null
++++ b/wie-midp/src/classes/javax/microedition/io/output_connection.rs
+@@ -0,0 +1,8 @@
++use jvm_class_proto::{java_class, java_methods};
++
++// interface javax.microedition.io.OutputConnection
++#[java_class(name = "javax/microedition/io/OutputConnection", implements("javax/microedition/io/Connection"), public, interface, abstract)]
++pub struct OutputConnection;
++
++#[java_methods]
++impl OutputConnection {}
+diff --git a/wie-midp/src/classes/javax/microedition/io/socket_connection.rs b/wie-midp/src/classes/javax/microedition/io/socket_connection.rs
+new file mode 100644
+index 0000000..4ceaab7
+--- /dev/null
++++ b/wie-midp/src/classes/javax/microedition/io/socket_connection.rs
+@@ -0,0 +1,8 @@
++use jvm_class_proto::{java_class, java_methods};
++
++// interface javax.microedition.io.SocketConnection
++#[java_class(name = "javax/microedition/io/SocketConnection", implements("javax/microedition/io/StreamConnection"), public, interface, abstract)]
++pub struct SocketConnection;
++
++#[java_methods]
++impl SocketConnection {}
+diff --git a/wie-midp/src/classes/javax/microedition/io/stream_connection.rs b/wie-midp/src/classes/javax/microedition/io/stream_connection.rs
+new file mode 100644
+index 0000000..c9040f5
+--- /dev/null
++++ b/wie-midp/src/classes/javax/microedition/io/stream_connection.rs
+@@ -0,0 +1,8 @@
++use jvm_class_proto::{java_class, java_methods};
++
++// interface javax.microedition.io.StreamConnection
++#[java_class(name = "javax/microedition/io/StreamConnection", implements("javax/microedition/io/InputConnection", "javax/microedition/io/OutputConnection"), public, interface, abstract)]
++pub struct StreamConnection;
++
++#[java_methods]
++impl StreamConnection {}
+diff --git a/wie-midp/src/classes/net/wie/virtual_http.rs b/wie-midp/src/classes/net/wie/virtual_http.rs
+index 1ad3fb9..bc15be9 100644
+--- a/wie-midp/src/classes/net/wie/virtual_http.rs
++++ b/wie-midp/src/classes/net/wie/virtual_http.rs
+@@ -145,7 +145,7 @@ impl MidpVirtualOutputStream {
+     }
+ }
+ 
+-#[java_class(name = "net/wie/MidpVirtualHttpConnection", implements("javax/microedition/io/HttpConnection"), public)]
++#[java_class(name = "net/wie/MidpVirtualHttpConnection", implements("javax/microedition/io/HttpConnection", "javax/microedition/io/SocketConnection"), public)]
+ pub struct MidpVirtualHttpConnection {
+     #[field(private)]
+     url: ClassInstanceRef<String>,
+diff --git a/wie-midp/src/lib.rs b/wie-midp/src/lib.rs
+index f97c22d..55b2d7a 100644
+--- a/wie-midp/src/lib.rs
++++ b/wie-midp/src/lib.rs
+@@ -5,7 +5,7 @@ pub mod classes;
+ 
+ use wie_jvm_support::WieJavaClassProto;
+ 
+-pub fn get_protos() -> [WieJavaClassProto; 73] {
++pub fn get_protos() -> [WieJavaClassProto; 78] {
+     [
+         classes::javax::bluetooth::BluetoothStateException::as_proto(),
+         classes::javax::bluetooth::DataElement::as_proto(),
+@@ -16,6 +16,11 @@ pub fn get_protos() -> [WieJavaClassProto; 73] {
+         classes::javax::microedition::io::ConnectionNotFoundException::as_proto(),
+         classes::javax::microedition::io::Connector::as_proto(),
+         classes::javax::microedition::io::InputConnection::as_proto(),
++        classes::javax::microedition::io::ContentConnection::as_proto(),
++        classes::javax::microedition::io::HttpConnection::as_proto(),
++        classes::javax::microedition::io::OutputConnection::as_proto(),
++        classes::javax::microedition::io::SocketConnection::as_proto(),
++        classes::javax::microedition::io::StreamConnection::as_proto(),
+         classes::javax::microedition::io::PushRegistry::as_proto(),
+         classes::javax::microedition::lcdui::Alert::as_proto(),
+         classes::javax::microedition::lcdui::AlertType::as_proto(),
