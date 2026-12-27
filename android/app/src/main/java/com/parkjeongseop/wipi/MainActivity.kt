@@ -1027,7 +1027,11 @@ class MainActivity : ComponentActivity() {
             }
             busy = game.name
             scope.launch {
-                val out = File(SharedFiles.txtDir(), SharedFiles.fileKey(game, games, names) + ".export.txt")
+                val own = withContext(Dispatchers.IO) { GameProfiles.exclusiveDir(this@MainActivity, settings, game) }
+                // 专用游戏：先写到缓存，再按专用文件名放进它的文件夹
+                val out = if (own != null) File(cacheDir, "profile_source.txt")
+                    else File(SharedFiles.txtDir(), SharedFiles.fileKey(game, games, names) + ".export.txt")
+                val shown = own?.let { GameProfiles.fileIn(it, "导出原文") } ?: out
                 val r = withContext(Dispatchers.IO) {
                     SharedFiles.migrateTxtNames(game, games, names)
                     game.dataDir.mkdirs()
@@ -1038,9 +1042,9 @@ class MainActivity : ComponentActivity() {
                     result
                 }
                 busy = null
-                AppLog.i("txt: numbered export ${out.name} -> $r")
+                AppLog.i("txt: numbered export ${shown.name} -> $r")
                 toast(
-                    if (r.startsWith("ok:")) tr("已导出 ${r.removePrefix("ok:")} 条：${out.absolutePath}", "Exported ${r.removePrefix("ok:")} lines: ${out.absolutePath}")
+                    if (r.startsWith("ok:")) tr("已导出 ${r.removePrefix("ok:")} 条：${shown.absolutePath}", "Exported ${r.removePrefix("ok:")} lines: ${shown.absolutePath}")
                     else tr("导出失败：${r.removePrefix("error:")}", "Export failed: ${r.removePrefix("error:")}"),
                 )
             }
@@ -1059,9 +1063,14 @@ class MainActivity : ComponentActivity() {
             scope.launch {
                 val target = settings.translation.target
                 val key = SharedFiles.fileKey(game, games, names)
-                val out = File(SharedFiles.txtDir(), "$key.debug.txt")
-                val numbered = File(SharedFiles.txtDir(), "$key.$target.numbered.txt")
-                val source = File(SharedFiles.txtDir(), "$key.export.txt")
+                val own = withContext(Dispatchers.IO) { GameProfiles.exclusiveDir(this@MainActivity, settings, game) }
+                // 专用游戏：三个文件先写到缓存，再按专用文件名放进它的文件夹，txt/ 里不留
+                val work = if (own != null) File(cacheDir, "profile_export").apply { deleteRecursively(); mkdirs() } else SharedFiles.txtDir()
+                val out = File(work, "$key.debug.txt")
+                val numbered = File(work, "$key.$target.numbered.txt")
+                val source = File(work, "$key.export.txt")
+                val shownNumbered = own?.let { GameProfiles.fileIn(it, "导出译文") } ?: numbered
+                val shownDebug = own?.let { GameProfiles.fileIn(it, "debug") } ?: out
                 val results = withContext(Dispatchers.IO) {
                     try {
                         game.dataDir.mkdirs()
@@ -1082,11 +1091,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 busy = null
-                AppLog.i("txt: translation export ${numbered.name} -> ${results.second}; debug ${out.name} -> ${results.third}; source ${source.name} -> ${results.first}")
+                AppLog.i("txt: translation export ${shownNumbered.name} -> ${results.second}; debug ${shownDebug.name} -> ${results.third}; source ${source.name} -> ${results.first}")
                 val (_, n, d) = results
                 toast(
                     if (n.startsWith("ok:") && d.startsWith("ok:"))
-                        tr("已导出：\n译文 ${n.removePrefix("ok:")} 行有译文：${numbered.absolutePath}\n对照排错：${out.absolutePath}", "Exported:\nTranslations (${n.removePrefix("ok:")} lines translated): ${numbered.absolutePath}\nDebug: ${out.absolutePath}")
+                        tr("已导出：\n译文 ${n.removePrefix("ok:")} 行有译文：${shownNumbered.absolutePath}\n对照排错：${shownDebug.absolutePath}", "Exported:\nTranslations (${n.removePrefix("ok:")} lines translated): ${shownNumbered.absolutePath}\nDebug: ${shownDebug.absolutePath}")
                     else tr("导出失败：${(if (n.startsWith("error:")) n else d).removePrefix("error:")}", "Export failed: ${(if (n.startsWith("error:")) n else d).removePrefix("error:")}"),
                 )
             }

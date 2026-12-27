@@ -146,6 +146,7 @@ object SharedFiles {
                     "txt/  游戏原文和译文：\n" +
                     "  游戏名.txt          （Game list 译名文件里填了译名就用译名，否则用原名）游戏运行中出现过的原文，每行一句（句内换行写成 \\n），程序自动追加。\n" +
                     "  游戏名.zh-CN.txt    译文，行号与原文一一对应，行数必须一致；空行表示还没有译文。\n" +
+                    "Game_translate_profile/ 里有专用文件夹的游戏（简体中文）只用自己的文件夹，不放进 txt/；要改译文请改里面的 游戏名_译文.txt。\n" +
                     "编辑译文文件后，下次启动该游戏时会自动导入，并优先于机器翻译。\n" +
                     "请不要在译文文件里增删行，否则译文会错位。\n",
                 "WIPI Emulator shared folder\n\n" +
@@ -154,6 +155,7 @@ object SharedFiles {
                     "txt/  Game source text and translations:\n" +
                     "  GameName.txt          (named after the translated game name if you filled one in Game list, otherwise the original name) Source text seen while playing, one sentence per line (line breaks inside a sentence are written as \\n). Appended automatically.\n" +
                     "  GameName.zh-CN.txt    Your translation. Line N is the translation of line N of the source, so the line counts must match; an empty line means not translated yet.\n" +
+                    "Games with their own folder in Game_translate_profile/ (Simplified Chinese) use only that folder, not txt/; edit the _Translation.txt file there.\n" +
                     "After you edit a translation file it is imported the next time you start that game and takes priority over machine translation.\n" +
                     "Do not add or remove lines in the translation file, or the translations will shift out of place.\n",
             )
@@ -236,6 +238,10 @@ object SharedFiles {
             migrateTxtNames(entry, all, names)
             val session = ShareSession(entry, fileKey(entry, all, names), settings.translation.target, System.currentTimeMillis())
             session.importUserTranslation()
+            GameProfiles.exclusiveDir(context, settings, entry)?.let {
+                session.profileDir = it
+                GameProfiles.retireTxt(it, fileKey(entry, all, names))
+            }
             session
         } catch (e: Exception) {
             AppLog.e("txt: begin failed", e)
@@ -284,7 +290,11 @@ fun renumberGame(entry: GameEntry, key: String, target: String, profile: File?):
     } else if (old.isNotEmpty()) {
         return "error:没有旧编号清单，无法导入 ${old.first().first.name}"
     }
-    val result = WipiNative.nativeRenumber(data, entry.gameFile.absolutePath, File(txt, "$key.export.txt").absolutePath)
+    val own = profile != null && target == "zh-CN"
+    // 专用游戏的编号原文由后面的 exportInto 生成，这里只写到应用私有目录
+    val export = if (own) File(entry.dataDir, "translate/renumber.tmp.txt") else File(txt, "$key.export.txt")
+    val result = WipiNative.nativeRenumber(data, entry.gameFile.absolutePath, export.absolutePath)
+    if (own) export.delete()
     if (!result.startsWith("ok:")) return result
     val stamp = System.currentTimeMillis()
     for ((f, lang) in old) {
@@ -292,6 +302,7 @@ fun renumberGame(entry: GameEntry, key: String, target: String, profile: File?):
         AppLog.i("renumber: retired ${f.name} ($lang)")
     }
     for (lang in (old.map { it.second } + target).distinct()) {
+        if (own && lang == "zh-CN") continue
         val out = File(txt, "$key.$lang.numbered.txt")
         AppLog.i("renumber: ${out.name} -> ${WipiNative.nativeExportTranslations(data, lang, out.absolutePath)}")
     }
@@ -407,6 +418,7 @@ class ShareSession internal constructor(
 
     /** 把原文同步到 txt/游戏名.txt（应用切到后台时也调用，防止被系统杀掉后丢失） */
     fun syncSource() {
+        if (ownsFiles()) return
         try {
             if (privateSource.exists()) copyIfChanged(privateSource, sharedSource)
         } catch (e: Exception) {
@@ -416,11 +428,14 @@ class ShareSession internal constructor(
 
     /** 游戏结束后：同步原文，并把当前译文（含用户译文和机器翻译，行号与原文一致）导出到 txt/ */
     fun exportAll() {
-        exportShared()
+        if (!ownsFiles()) exportShared()
         // 专属配置文件夹里放编号格式（和「导出原文」一致）。不放在 exportShared 里：
         // 自带字库的游戏可能没有 source.txt，但游戏包和内存里扫到的原文仍然要导出
         profileDir?.let { GameProfiles.exportInto(it, entry, target) }
     }
+
+    /** 有专用文件夹的游戏（简体中文目标）只读写专用文件夹，不再往 txt/ 放一份 */
+    private fun ownsFiles(): Boolean = profileDir != null && target == "zh-CN"
 
     private fun exportShared() {
         try {
@@ -461,6 +476,31 @@ object GameProfiles {
         } catch (e: Exception) {
             AppLog.e("profile: lookup failed", e)
             null
+        }
+    }
+
+    /** 这个游戏的导入导出是否只走专用文件夹：是就返回该文件夹。专用译文只支持简体中文目标 */
+    fun exclusiveDir(context: Context, settings: Settings, entry: GameEntry): File? =
+        if (settings.translation.target == "zh-CN") dirFor(context, settings, entry) else null
+
+    /** 专用文件夹里某类文件的完整路径，kind 同 [copyExport] */
+    fun fileIn(dir: File, kind: String): File = File(dir, "${dir.name}_${LocalizedFiles.kind(kind)}.txt")
+
+    /** 以前放在 txt/ 里的这个游戏的文件移到 专用文件夹/旧版txt备份/，不删除；重名时加时间后缀 */
+    fun retireTxt(dir: File, key: String) {
+        try {
+            val pattern = Regex("^" + Regex.escape(key) + "(\\.(export(\\.可疑)?|debug|[A-Za-z]{2,6}(-[A-Za-z0-9]{2,8})?(\\.numbered)?))?\\.txt$")
+            val old = SharedFiles.txtDir().listFiles().orEmpty().filter { it.isFile && pattern.matches(it.name) }
+            if (old.isEmpty()) return
+            val backup = File(dir, if (LocalizedFiles.chinese()) "旧版txt备份" else "old-txt").apply { mkdirs() }
+            for (f in old) {
+                var dest = File(backup, f.name)
+                if (dest.exists()) dest = File(backup, "${f.nameWithoutExtension}.${System.currentTimeMillis()}.txt")
+                if (f.renameTo(dest)) AppLog.i("profile: moved txt/${f.name} into ${dir.name}")
+                else AppLog.w("profile: could not move txt/${f.name}")
+            }
+        } catch (e: Exception) {
+            AppLog.w("profile: retire txt failed: $e")
         }
     }
 
