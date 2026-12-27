@@ -177,9 +177,12 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         WipiNative.nativeStop()
         LocalMtBridge.release()
-        share?.exportAll()
+        val session = share
         share = null
-        AppLog.endSession("activity destroyed")
+        ExportQueue.run({
+            session?.exportAll()
+            AppLog.endSession("activity destroyed")
+        })
     }
 
     @Composable
@@ -211,21 +214,30 @@ class MainActivity : ComponentActivity() {
         fun closeGame() {
             WipiNative.nativeStop()
             LocalMtBridge.releaseAsync()
-            share?.exportAll()
+            val session = share
             share = null
-            AppLog.endSession("game closed")
             cheats?.close()
             cheats = null
             showCheats = false
             screen = Screen.Library
-            // 每关一个游戏约有几十 MB 释放不掉，累积到约 1GB 会闪退：
-            // 占用偏高时重启进程，内存整个还给系统（有错误提示时不重启，免得提示丢失）
-            val pssKb = android.os.Debug.getPss()
-            if (errorMessage == null && pssKb > 550 * 1024) {
-                android.util.Log.i("WIPI", "restart to free memory, pss=${pssKb}KB")
-                startActivity(android.content.Intent.makeRestartActivityTask(componentName))
-                Runtime.getRuntime().exit(0)
-            }
+            // 译文导出在后台做，界面立刻回到游戏库
+            ExportQueue.run(
+                work = {
+                    session?.exportAll()
+                    AppLog.endSession("game closed")
+                },
+                idle = {
+                    // 每关一个游戏约有几十 MB 释放不掉，累积到约 1GB 会闪退：
+                    // 占用偏高时重启进程，内存整个还给系统（有错误提示时不重启，免得提示丢失）
+                    // 要等导出做完再重启，否则文件只写了一半
+                    val pssKb = android.os.Debug.getPss()
+                    if (screen == Screen.Library && errorMessage == null && pssKb > 550 * 1024) {
+                        android.util.Log.i("WIPI", "restart to free memory, pss=${pssKb}KB")
+                        startActivity(android.content.Intent.makeRestartActivityTask(componentName))
+                        Runtime.getRuntime().exit(0)
+                    }
+                },
+            )
         }
 
         // ── 开始游戏前的“预翻译”询问：先把已记录的原文翻一部分，避免进游戏后实时翻译卡顿 ──
@@ -239,6 +251,15 @@ class MainActivity : ComponentActivity() {
         val pretrScope = rememberCoroutineScope()
 
         fun launchGame(entry: GameEntry) {
+            // 上一局的译文还在后台保存：等它写完再启动，避免同时读写同一批文件
+            if (ExportQueue.whenIdle { launchGame(entry) }) {
+                android.widget.Toast.makeText(
+                    this@MainActivity,
+                    if (java.util.Locale.getDefault().language == "zh") "正在保存上一局译文，稍后自动开始…" else "Saving translations, starting shortly…",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+                return
+            }
             entry.dataDir.mkdirs()
             if (start(entry, games)) {
                 errorMessage = null

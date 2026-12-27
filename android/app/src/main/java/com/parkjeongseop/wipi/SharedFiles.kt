@@ -299,6 +299,44 @@ fun renumberGame(entry: GameEntry, key: String, target: String, profile: File?):
     return result
 }
 
+/**
+ * 退出游戏后的译文导出放到后台单线程做：游戏大、译文多时要好几秒，放在主线程会“无响应”（ANR）被系统关掉。
+ * [run] 和 [whenIdle] 只能在主线程调用。
+ */
+object ExportQueue {
+    private val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private var pending = 0
+    private var waiting: (() -> Unit)? = null
+
+    /** 后台执行 work；全部做完后回到主线程：有排队的启动请求就执行它，否则执行 idle */
+    fun run(work: () -> Unit, idle: () -> Unit = {}) {
+        pending++
+        executor.execute {
+            try {
+                work()
+            } catch (e: Throwable) {
+                AppLog.e("export: background task failed", e)
+            }
+            main.post {
+                pending--
+                if (pending == 0) {
+                    val next = waiting
+                    waiting = null
+                    if (next != null) next() else idle()
+                }
+            }
+        }
+    }
+
+    /** 没有正在进行的导出就返回 false（调用方照常继续）；否则记下 block，导出完再执行，返回 true */
+    fun whenIdle(block: () -> Unit): Boolean {
+        if (pending == 0) return false
+        waiting = block
+        return true
+    }
+}
+
 /** 一局游戏里原文/译文和 SD 卡共享文件夹的同步 */
 class ShareSession internal constructor(
     private val entry: GameEntry,
