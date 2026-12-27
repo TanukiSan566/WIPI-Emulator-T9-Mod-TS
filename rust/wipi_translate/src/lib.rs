@@ -19,6 +19,7 @@ pub mod lang;
 pub mod lines;
 pub mod memscan;
 pub mod offline;
+pub mod script;
 pub mod pieces;
 pub mod record;
 pub mod review;

@@ -84,6 +84,13 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
     };
 
     let mut stats = ExportStats::default();
+    // 剧本台词按结构读出来，不用猜是不是乱码，排在新条目最前面
+    for s in crate::script::script_strings(game) {
+        if seen.insert(s.clone()) {
+            index.push(s);
+            stats.game += 1;
+        }
+    }
     for s in &recorded {
         if s.chars().any(is_hangul) && !is_filler(s) && !(is_glyph_noise(s) && !scanned.contains(s.as_str())) && seen.insert(s.clone()) {
             index.push(s.clone());
@@ -188,7 +195,8 @@ pub fn export_translations(data_dir: &Path, target: &str, out_path: &Path) -> Re
         }
         // 游戏画出来的字不带“长度字节”，键也不带（导入时会把带长度字节的那条一起改）
         let key = strip_len_prefix(original).unwrap_or(original);
-        let found = cache.get(original).or_else(|| cache.get(key));
+        // 带控制码的剧本行：以前按去掉控制码的写法翻过的，沿用那条
+        let found = cache.get(original).or_else(|| cache.get(key)).or_else(|| cache.get(&crate::scripted::plain(key)));
         let value = match found {
             Some(t) if t.is_empty() => "<空>".to_string(),
             Some(t) if t != *original && t != key => {
