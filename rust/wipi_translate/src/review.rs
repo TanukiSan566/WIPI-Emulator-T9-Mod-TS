@@ -52,6 +52,8 @@ fn lost_digit(original: &str, translated: &str) -> bool {
                 || u32::from(c).checked_sub(u32::from('０')) == Some(d)
                 || HAN[d as usize].contains(c)
                 || (d == 0 && "十百千万".contains(c))
+                || (d == 1 && c == '十') // 10 → 十
+                || (translated.contains('折') && (d == 0 || HAN[10 - d as usize].contains(c))) // 30% 할인 → 七折
         })
     })
 }
@@ -83,9 +85,17 @@ fn is_command(s: &str) -> bool {
     s.starts_with('#') || (b.len() > 3 && b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase() && b[2] == b'_')
 }
 
-/// 值得让译者看的字串：至少两个韩文字，且不是扫描出来的乱码
+/// 至少两个韩文字，且不是音效/动画的资源配置串
+fn wordy(s: &str) -> bool {
+    s.chars().filter(|&c| is_hangul(c)).count() >= 2 && looks_like_text(s) && !s.contains(",ST:") && !s.contains(",CD:")
+}
+
+/// 只在游戏包/内存里扫到的字串要更严：必须是带空格的句子。
+/// 不带空格的绝大多数是乱码；里面的真单词等游戏画出来时会进第一组
 fn readable(s: &str) -> bool {
-    s.chars().filter(|&c| is_hangul(c)).count() >= 2 && looks_like_text(s) && !is_noise(s) && !is_suspect_short(s)
+    // 带欧洲字母、单个韩文字母的是二进制硬解出来的
+    let garbled = s.chars().any(|c| ('\u{80}'..='\u{24f}').contains(&c) || ('\u{3130}'..='\u{318f}').contains(&c));
+    wordy(s) && s.chars().filter(|&c| is_hangul(c)).count() >= 4 && s.trim().contains(' ') && !garbled && !is_noise(s) && !is_suspect_short(s)
 }
 
 /// 能机械判断出的问题
@@ -127,7 +137,7 @@ pub(crate) fn write(cache: &Cache, drawn: &[String], index: &[String], out_path:
             let stripped = crate::export::strip_len_prefix(raw).unwrap_or(raw);
             for key in spoken(stripped) {
                 // 画出来过的不用猜是不是乱码；只扫到没见过的要过滤
-                let wanted = if group == 0 { key.chars().count() > 1 && key.chars().any(is_hangul) && looks_like_text(&key) } else { readable(&key) };
+                let wanted = if group == 0 { wordy(&key) } else { readable(&key) };
                 if wanted && !covered(raw, &key) && seen.insert(key.clone()) {
                     todo[group].push(key);
                 }
@@ -135,12 +145,9 @@ pub(crate) fn write(cache: &Cache, drawn: &[String], index: &[String], out_path:
         }
     }
     let todo_count = todo[0].len() + todo[1].len();
-    // 扫到的那组：带空格的是句子；不带空格的多半是乱码，单独放最后
-    let (sentences, words): (Vec<String>, Vec<String>) = std::mem::take(&mut todo[1]).into_iter().partition(|k| k.contains(' '));
-    let todo = [std::mem::take(&mut todo[0]), sentences, words];
     let todo = todo.map(|list| list.iter().map(|k| line(k, "")).collect::<String>());
     let mut body = String::new();
-    for (title, part) in ["# ── 游戏里画出来过（优先）──\n", "# ── 扫到的句子，可能还没演到 ──\n", "# ── 扫到的短词，很多是乱码，看得懂的才填 ──\n"].into_iter().zip(&todo) {
+    for (title, part) in ["# ── 游戏里画出来过（优先）──\n", "# ── 扫到的句子，可能还没演到 ──\n"].into_iter().zip(&todo) {
         if !part.is_empty() {
             body.push_str(title);
             body.push_str(part);
@@ -164,7 +171,8 @@ pub(crate) fn write(cache: &Cache, drawn: &[String], index: &[String], out_path:
             continue;
         }
         let key = keys.remove(0);
-        if readable(&key) && listed.insert(key.clone()) {
+        let key = key.trim().to_string();
+        if wordy(&key) && listed.insert(key.clone()) {
             body.push_str(&format!("# {}\n", problem(o, t).unwrap_or_default()));
             body.push_str(&line(&key, &escape(&scripted::plain(t))));
             check_count += 1;
@@ -197,7 +205,11 @@ mod tests {
         assert_eq!(spoken("TA_용병단원2_1_0_교대시간은 아직"), ["교대시간은 아직"]);
         assert!(spoken("CR_용병단원_45_26_LEFT").is_empty());
         assert_eq!(spoken("#CN_59\r\nTA_용병_1_0_배고프다구..\r\nCE\r\n"), ["배고프다구.."]);
-        assert!(!readable("다."));
+        assert!(!wordy("다."));
+        assert!(!wordy(",ST:예 - 사격음,CD:20110221"));
+        assert!(!readable("혓혓갈갈"));
+        assert!(problem("30% 할인까지", "最多打七折").is_none());
+        assert!(problem("10송이면 돼", "十朵就行").is_none());
     }
 
     #[test]

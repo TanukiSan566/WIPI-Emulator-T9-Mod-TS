@@ -330,7 +330,8 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
         }
         matched += 1;
         // 编号清单里带“长度字节”的同一句也一起改，否则导出的编号行还是旧译文，再导入又盖回去
-        let prefixed = index.iter().filter(|o| strip_len_prefix(o) == Some(key.as_str()));
+        // 游戏切行常在句尾留空格，而上面的解析会裁掉两端空格：按编号清单补回原样的键
+        let prefixed = index.iter().filter(|o| **o != key && strip_len_prefix(o).unwrap_or(o).trim() == key.trim());
         let mut wrote = false;
         for k in std::iter::once(key.as_str()).chain(prefixed.map(String::as_str)) {
             if cache.get(k).as_deref() != Some(value) {
@@ -440,6 +441,19 @@ mod tests {
         assert_eq!(v, "(100元 = 1 KOIN)||KOIN不足。");
         let (k, v) = parse_glossary("@건=姜").unwrap();
         assert_eq!((k.as_str(), v), ("건", "姜"));
+    }
+
+    #[test]
+    fn glossary_key_keeps_working_when_the_original_ends_with_a_space() {
+        let dir = std::env::temp_dir().join(format!("wipi_trail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(cache_dir(&dir)).unwrap();
+        fs::write(index_path(&dir), "동쪽에 찾아와 있는 신기한 \n").unwrap();
+        let file = dir.join("in.txt");
+        fs::write(&file, "@동쪽에 찾아와 있는 신기한 =来到东边的神奇\n").unwrap();
+        import_numbered(&dir, "zh-CN", &file).unwrap();
+        assert_eq!(Cache::open(&dir, "zh-CN").get("동쪽에 찾아와 있는 신기한 ").as_deref(), Some("来到东边的神奇"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
