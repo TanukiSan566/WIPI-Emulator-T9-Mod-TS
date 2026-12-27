@@ -177,22 +177,27 @@ pub fn export_translations(data_dir: &Path, target: &str, out_path: &Path) -> Re
     let mut entries = cache.entries();
     entries.sort();
     let mut s = String::new();
-    s.push_str(&format!("# 译文（{target}）。0.NNNN=译文 与「导出原文」的编号一一对应，留空 = 还没翻译；@原文=译文 是补充词条；<空> = 这句不显示。\n"));
-    s.push_str("# 可直接用「导入翻译」导回；只翻一部分、改顺序都可以，不要改编号和 = 左边的内容。\n");
+    s.push_str(&format!("# 译文（{target}）。格式 @原文=译文，按韩文原文匹配，和编号无关；= 右边空着 = 还没翻译；<空> = 这句不显示。\n"));
+    s.push_str("# 可直接用「导入翻译」导回；只翻一部分、改顺序、删行都可以，不要改 = 左边的内容。\n");
     let mut listed: HashSet<&str> = HashSet::new();
     let mut done = 0;
-    for (i, original) in index.iter().enumerate() {
+    for original in &index {
         listed.insert(original.as_str());
-        let found = cache.get(original).or_else(|| strip_len_prefix(original).and_then(|r| cache.get(r)));
+        if is_filler(original) {
+            continue;
+        }
+        // 游戏画出来的字不带“长度字节”，键也不带（导入时会把带长度字节的那条一起改）
+        let key = strip_len_prefix(original).unwrap_or(original);
+        let found = cache.get(original).or_else(|| cache.get(key));
         let value = match found {
             Some(t) if t.is_empty() => "<空>".to_string(),
-            Some(t) if t != *original => {
+            Some(t) if t != *original && t != key => {
                 done += 1;
                 escape(&t)
             }
             _ => String::new(),
         };
-        s.push_str(&format!("0.{:04}={value}\n", i + 1));
+        s.push_str(&format!("@{}={value}\n", escape(key).replace('=', "\\=")));
     }
     for (o, t) in &entries {
         if listed.contains(o.as_str()) || strip_len_prefix(o).is_some_and(|r| listed.contains(r)) {
@@ -276,6 +281,36 @@ pub(crate) fn strip_len_prefix(s: &str) -> Option<&str> {
     (first as usize == bytes.len() + 1).then_some(rest)
 }
 
+/// 编号行贴错行时，原文里的数字、`%d` 在译文里会大面积对不上。超过阈值就整份拒绝，一个字也不写进译文库。
+/// 只能查出成片的错位：带数字的行少于 [`MIN_BAD`] 的小文件、不带数字的错行查不出来。
+fn check_alignment(index: &[String], text: &str) -> Result<()> {
+    const MIN_BAD: usize = 10;
+    let (mut checked, mut bad) = (0, 0);
+    for (id, value) in text.lines().filter_map(parse_line) {
+        let Some(original) = id.checked_sub(1).and_then(|i| index.get(i)) else { continue };
+        let original = strip_len_prefix(original).unwrap_or(original);
+        let t = unescape(value);
+        let t = t.trim();
+        if t.is_empty() || t == original.trim() || is_hide_marker(t) {
+            continue;
+        }
+        let plain = crate::scripted::plain(original);
+        if !plain.chars().any(|c| c.is_ascii_digit() || c == '%') {
+            continue;
+        }
+        checked += 1;
+        if crate::review::problem(original, t).is_some() {
+            bad += 1;
+        }
+    }
+    if bad >= MIN_BAD && bad * 100 >= checked * MAX_BAD_PERCENT {
+        bail!("译文和原文错位（带数字的 {checked} 行里有 {bad} 行对不上），整份没有导入。请改用 @原文=译文 格式");
+    }
+    Ok(())
+}
+
+const MAX_BAD_PERCENT: usize = 20;
+
 /// 导入带编号的译文（可以只含一部分、顺序可打乱）。返回 (写入条数, 认出的条数)。
 pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(usize, usize)> {
     let index: Vec<String> = fs::read_to_string(index_path(data_dir)).map(|t| t.lines().map(unescape).collect()).unwrap_or_default();
@@ -283,6 +318,7 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
         bail!("export the source text of this game first");
     }
     let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+    check_alignment(&index, &text)?;
     let cache = Cache::open(data_dir, target);
     let (mut changed, mut matched) = (0, 0);
     for (id, value) in text.lines().filter_map(parse_line) {
@@ -322,6 +358,7 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
     for (key, value) in text.lines().filter_map(parse_glossary) {
         let t = unescape(&value.replace("＼n", "\\n").replace("\\ n", "\\n"));
         let t = t.trim_end_matches('\r');
+        let t = if crate::scripted::body(&key).len() < key.len() { crate::scripted::body(t) } else { t };
         let tidy = crate::tidy::tidy_mixed(t);
         let t: &str = &tidy;
         let value = if is_hide_marker(t) { "" } else { t };
@@ -577,7 +614,8 @@ mod tests {
         let tx = dir.join("tx.txt");
         assert_eq!(export_translations(&dir, "zh-CN", &tx).unwrap(), (2, 3));
         let text = fs::read_to_string(&tx).unwrap();
-        assert!(text.contains("0.0001=结束\\n确认\n0.0002=开始游戏\n0.0003=\n"), "{text}");
+        assert!(text.contains("@종료\\n확인=结束\\n确认\n@게임 시작=开始游戏\n@아직 안 번역=\n"), "{text}");
+        assert!(!text.contains("0.0001="));
         assert!(text.contains("@건=姜\n") && text.contains("@요.=<空>\n"));
         assert!(text.contains("@(100원 \\= 1 KOIN)||KOIN이 부족합니다.=(100元 = 1 KOIN)||KOIN不足。\n"));
         // 导回另一个空白的游戏数据目录：同样的译文库
@@ -593,6 +631,23 @@ mod tests {
         assert_eq!(c.get("아직 안 번역"), None);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn misaligned_numbered_file_is_rejected_without_writing() {
+        let dir = std::env::temp_dir().join(format!("wipi_shift_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(cache_dir(&dir)).unwrap();
+        let originals: Vec<String> = (1..=30).map(|i| format!("공격력 {i} 증가")).collect();
+        fs::write(index_path(&dir), originals.join("\n")).unwrap();
+        let file = dir.join("in.txt");
+        let numbered = |shift: usize| (1..=30).map(|i| format!("0.{i:04}=攻击力提高{}\n", i + shift)).collect::<String>();
+        fs::write(&file, numbered(40) + "@게임=游戏\n").unwrap();
+        assert!(import_numbered(&dir, "zh-CN", &file).is_err());
+        assert!(Cache::open(&dir, "zh-CN").is_empty());
+        fs::write(&file, numbered(0)).unwrap();
+        assert_eq!(import_numbered(&dir, "zh-CN", &file).unwrap(), (30, 30));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -647,7 +702,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&out).unwrap(), "0.0001=게임 시작\n");
         let tx = dir.join("tx.txt");
         assert_eq!(export_translations(&dir, "zh-CN", &tx).unwrap(), (1, 1));
-        assert!(fs::read_to_string(&tx).unwrap().contains("0.0001=开始游戏"));
+        assert!(fs::read_to_string(&tx).unwrap().contains("@게임 시작=开始游戏"));
         assert!(index_path(&dir).with_extension("bak").exists());
         // 导不出任何东西时旧清单要还在
         let empty = std::env::temp_dir().join(format!("wipi_renum2_{}", std::process::id()));
