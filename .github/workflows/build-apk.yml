@@ -38,11 +38,11 @@ jobs:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
 
-      - name: Clone wie v0.3.5 and apply patches
+      - name: Clone wie v0.3.7 and apply patches
         run: |
           set -eo pipefail
           {
-            git clone --depth 1 --branch v0.3.6 https://github.com/dlunch/wie.git wie
+            git clone --depth 1 --branch v0.3.7 https://github.com/dlunch/wie.git wie
             cd wie
             git apply --verbose ../wipi-translate/wie-full.patch
             git apply --verbose ../wipi-translate/wie036.patch
@@ -53,7 +53,7 @@ jobs:
           } 2>&1 | tee "$LOGDIR/01-wie.log"
 
       # 只在 CI 里临时改写 App，仓库源码不变，旧的 build-apk 仍可用
-      - name: Adapt app to wie v0.3.5
+      - name: Adapt app to wie v0.3.7
         working-directory: wipi-translate/rust
         run: |
           set -eo pipefail
@@ -130,7 +130,7 @@ jobs:
         run: |
           set -o pipefail
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          export WIPI_BUILD_ID="run$GITHUB_RUN_NUMBER ${GITHUB_SHA::7} app041 wie040"
+          export WIPI_BUILD_ID="run$GITHUB_RUN_NUMBER ${GITHUB_SHA::7} app041 wie040 core037"
           gradle assembleDebug --stacktrace 2>&1 | tee "$LOGDIR/05-gradle.log"
 
       # 成功或失败都会执行：把日志整理成 build.log（前面错误，后面构建信息），打包成 build-logs.zip
@@ -159,6 +159,6 @@ jobs:
           if [ -f "$APK" ]; then cp "$APK" "$GITHUB_WORKSPACE/wipi-translate-035.apk"; files+=("$GITHUB_WORKSPACE/wipi-translate-035.apk"); fi
           gh release delete apk-035 --yes --cleanup-tag -R "${{ github.repository }}" 2>/dev/null || true
           gh release create apk-035 "${files[@]}" -R "${{ github.repository }}" --prerelease \
-            --title "APK wie-0.3.5 (run ${{ github.run_number }}, ${{ job.status }})" \
+            --title "APK wie-0.3.7 (run ${{ github.run_number }}, ${{ job.status }})" \
             --notes "构建结果: ${{ job.status }}。wipi-translate-035.apk 是安装包，build.log 是日志（错误在前）。" \
             --target "${{ github.sha }}"
