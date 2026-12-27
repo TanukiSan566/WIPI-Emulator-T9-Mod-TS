@@ -21,6 +21,7 @@ pub mod memscan;
 pub mod offline;
 pub mod pieces;
 pub mod record;
+pub mod review;
 pub mod run;
 pub mod scan;
 pub mod service;

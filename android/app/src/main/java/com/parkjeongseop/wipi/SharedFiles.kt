@@ -543,8 +543,18 @@ object GameProfiles {
                 val copy = File(dir, "${dir.name}_${LocalizedFiles.kind("导出原文.可疑")}.txt")
                 if (suspect.isFile) suspect.copyTo(copy, overwrite = true) else copy.delete()
             }
+            if (kind == "导出译文") copyReports(dir, from)
         } catch (e: Exception) {
             AppLog.w("profile: copy $kind failed: $e")
+        }
+    }
+
+    /** 译文旁边的“待翻译 / 待复查”清单改成专属文件名；这次没有就删掉上次的 */
+    private fun copyReports(dir: File, translated: File) {
+        for (kind in listOf("待翻译", "待复查")) {
+            val from = File(translated.parentFile, "${translated.nameWithoutExtension}.$kind.txt")
+            val to = fileIn(dir, kind)
+            if (from.isFile) from.copyTo(to, overwrite = true) else to.delete()
         }
     }
 
@@ -567,6 +577,11 @@ object GameProfiles {
             }
             val translated = File(dir, "${dir.name}_${LocalizedFiles.kind("导出译文")}.txt")
             val n = WipiNative.nativeExportTranslations(data, target, translated.absolutePath)
+            if (n.startsWith("ok:")) {
+                copyReports(dir, translated)
+                // 只留专属文件名的那份
+                for (kind in listOf("待翻译", "待复查")) File(dir, "${translated.nameWithoutExtension}.$kind.txt").delete()
+            }
             AppLog.i("profile: export ${source.name} -> $s, ${translated.name} -> $n")
         } catch (e: Exception) {
             AppLog.e("profile: export failed", e)

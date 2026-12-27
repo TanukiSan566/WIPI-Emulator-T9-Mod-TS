@@ -53,6 +53,11 @@ fn has_script_code(s: &str) -> bool {
     s.contains("$n") || s.as_bytes().windows(3).any(|w| w[0] == b'$' && w[1] == b'c' && w[2].is_ascii_digit())
 }
 
+/// 去掉控制头、`$c`、`$n` 后的台词（游戏查表用的写法）；不是剧本行的原样返回
+pub(crate) fn plain(s: &str) -> String {
+    if has_script_code(s) { join_source(&segments(body(s))) } else { s.to_string() }
+}
+
 /// 返回要补进索引的 (原文, 译文)。已有的原文不覆盖。
 /// 原文和译文的 `$n` 段数相同时，连续的几段也各生成一条：对话框放不下时，游戏会分页分别来查。
 pub fn aliases(entries: &[(String, String)]) -> Vec<(String, String)> {

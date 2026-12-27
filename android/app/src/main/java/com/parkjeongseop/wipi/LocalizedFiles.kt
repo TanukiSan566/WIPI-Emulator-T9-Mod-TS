@@ -24,6 +24,8 @@ object LocalizedFiles {
         "导出原文.可疑" to "Source.suspect",
         "导出原文" to "Source",
         "导出译文" to "Exported",
+        "待翻译" to "Untranslated",
+        "待复查" to "Review",
         "译文" to "Translation",
     )
 

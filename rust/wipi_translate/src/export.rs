@@ -208,6 +208,7 @@ pub fn export_translations(data_dir: &Path, target: &str, out_path: &Path) -> Re
         let _ = fs::create_dir_all(dir);
     }
     fs::write(out_path, s)?;
+    crate::review::write(&cache, &record::read_source(data_dir), &index, out_path)?;
     Ok((done, index.len()))
 }
 
@@ -264,7 +265,7 @@ fn is_hide_marker(t: &str) -> bool {
 /// 游戏包里每个字符串前有 1 字节长度（含结尾的 0）。长度落在可见 ASCII 范围（32–126，也就是较长的句子）时，
 /// 扫描会把它当成文字的一部分，导出成 `!당신..`、`*위대한..`；但游戏画出来的不带这个字符，译文就对不上。
 /// 只在“首字符 ASCII、后面紧跟韩文，且首字符编码 == 后面部分的 EUC-KR 字节数 + 1”时才认定是长度字节。
-fn strip_len_prefix(s: &str) -> Option<&str> {
+pub(crate) fn strip_len_prefix(s: &str) -> Option<&str> {
     let mut it = s.chars();
     let first = it.next()?;
     let rest = it.as_str();
@@ -328,8 +329,16 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
             continue;
         }
         matched += 1;
-        if cache.get(&key).as_deref() != Some(value) {
-            cache.put(&key, value);
+        // 编号清单里带“长度字节”的同一句也一起改，否则导出的编号行还是旧译文，再导入又盖回去
+        let prefixed = index.iter().filter(|o| strip_len_prefix(o) == Some(key.as_str()));
+        let mut wrote = false;
+        for k in std::iter::once(key.as_str()).chain(prefixed.map(String::as_str)) {
+            if cache.get(k).as_deref() != Some(value) {
+                cache.put(k, value);
+                wrote = true;
+            }
+        }
+        if wrote {
             changed += 1;
         }
     }
