@@ -17,6 +17,7 @@ use crate::{
     lang, lines,
     pieces::Pieces,
     record::Recorder,
+    scripted,
     run::{Cls, RunTracker},
     service::Service,
 };
@@ -38,6 +39,8 @@ pub struct TranslateHook {
     lineidx: lines::LineIndex,
     /// 带内嵌控制码（`&y` `&0`）的句子：按控制码分段对应译文（见 codes.rs）
     coded: Coded,
+    /// 带 `$c1` `$n` 的剧本行去掉控制码后的原文 -> 译文（见 scripted.rs）
+    scripted: HashMap<String, String>,
     /// 诊断：游戏画出的文字有没有命中译文库（见 diag.rs）
     diag: Diag,
     /// 逐字绘制的游戏：当前这个字是一句的开头还是延续（见 run.rs）
@@ -125,7 +128,10 @@ impl Pager {
 
 impl TranslateHook {
     pub fn new(svc: Arc<Service>, rec: Option<Recorder>, font: Font) -> Self {
-        let entries = svc.cache.entries();
+        let mut entries = svc.cache.entries();
+        let aliases = scripted::aliases(&entries);
+        entries.extend(aliases.iter().cloned());
+        let scripted = aliases.into_iter().collect();
         let pieces = Pieces::new(&entries);
         let coded = Coded::new(&entries);
         let lineidx = lines::LineIndex::new(&entries);
@@ -136,7 +142,7 @@ impl TranslateHook {
             svc.cfg.enabled,
             rec.is_some()
         ));
-        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, lineidx, coded, diag, run: Mutex::new(RunTracker::default()), pager: Mutex::new(Pager::default()), line: Mutex::new(None), last_call: Mutex::new(Instant::now()) }
+        Self { svc, rec, font, state: Mutex::new(State { last: String::new(), stable: 0, last_flush: Instant::now() }), pieces, lineidx, coded, scripted, diag, run: Mutex::new(RunTracker::default()), pager: Mutex::new(Pager::default()), line: Mutex::new(None), last_call: Mutex::new(Instant::now()) }
     }
 
     pub fn diag_report(&self) -> String {
@@ -317,6 +323,18 @@ impl TranslateHook {
         })
     }
 
+    /// `[任务名]` / `Lv.1 任务名`：名称查译文，外面的部分原样保留
+    fn decorated(&self, text: &str) -> Option<String> {
+        if let Some(name) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            return self.name_lookup(name).map(|t| format!("[{t}]"));
+        }
+        let (level, name) = text.strip_prefix("Lv.")?.split_once(' ')?;
+        if level.is_empty() || !level.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        self.name_lookup(name).map(|t| format!("Lv.{level} {t}"))
+    }
+
     /// `名称 X 数量` / `名称 数量`
     fn compound(&self, text: &str) -> Option<String> {
         let cs: Vec<char> = text.trim().chars().collect();
@@ -357,6 +375,11 @@ impl TranslateHook {
             self.diag.note("HIT", text);
             return Some(t);
         }
+        // 剧本行：译文库里带控制码，游戏查的是去掉控制码后的文字
+        if let Some(t) = self.scripted.get(text) {
+            self.diag.note("HIT", text);
+            return Some(t.clone());
+        }
         // 带 `|` 的整段译文里的某一行（帮助页等把每行分开画的游戏）
         if let Some(t) = self.lineidx.get(text) {
             self.diag.note("LINE", text);
@@ -386,7 +409,7 @@ impl TranslateHook {
             return Some(t);
         }
         // 游戏在名称后面拼了数量（`소형체력포션 X 5`、`교복바지 1`）：名称查译文，数量原样接上
-        if let Some(t) = self.compound(text) {
+        if let Some(t) = self.compound(text).or_else(|| self.decorated(text)) {
             self.diag.note("PIECE", text);
             return Some(t);
         }

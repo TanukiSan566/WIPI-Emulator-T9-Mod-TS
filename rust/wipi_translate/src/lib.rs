@@ -14,6 +14,7 @@ pub mod engine;
 pub mod export;
 pub mod hook;
 mod javatext;
+pub mod scripted;
 pub mod lang;
 pub mod lines;
 pub mod memscan;

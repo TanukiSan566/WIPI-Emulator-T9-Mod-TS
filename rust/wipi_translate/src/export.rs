@@ -299,6 +299,8 @@ pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(us
             (Some(p), Some(_)) => same_prefix(p, t).map_or(t, |n| &t[n..]),
             _ => t,
         };
+        // 剧本行的 `TA_角色_…` 控制头被原样抄进译文时去掉：里面的韩文角色名会让整条译文被当成“混着韩文”而不用
+        let t = if crate::scripted::body(original).len() < original.len() { crate::scripted::body(t) } else { t };
         // 中文里夹着的韩文助词（`信息使用费가`）去掉
         let tidy = crate::tidy::tidy_mixed(t);
         let t: &str = &tidy;
@@ -401,6 +403,24 @@ mod tests {
         fs::write(&out, "0.0001=（这么强势，可是很难嫁出去的哦。\n").unwrap();
         import_numbered(&dir, "zh-CN", &out).unwrap();
         assert_eq!(Cache::open(&dir, "zh-CN").get(body).as_deref(), Some("这么强势，可是很难嫁出去的哦。"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_line_imported_by_number_is_usable_by_the_dialog_hook() {
+        let dir = std::env::temp_dir().join(format!("wipi_script_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(cache_dir(&dir)).unwrap();
+        fs::write(index_path(&dir), "TA_앉은용병1_1_0_$c1여기 동쪽 출구$n바깥이던데.\n").unwrap();
+        let file = dir.join("in.txt");
+        fs::write(&file, "0.0001=TA_앉은용병1_1_0_$c1就在东边出口$n外面。\n").unwrap();
+        import_numbered(&dir, "zh-CN", &file).unwrap();
+        let aliases = crate::scripted::aliases(&Cache::open(&dir, "zh-CN").entries());
+        assert_eq!(aliases[..], [
+            ("바깥이던데.".to_string(), "外面。".to_string()),
+            ("여기 동쪽 출구".to_string(), "就在东边出口".to_string()),
+            ("여기 동쪽 출구 바깥이던데.".to_string(), "就在东边出口外面。".to_string()),
+        ]);
         let _ = fs::remove_dir_all(&dir);
     }
 
