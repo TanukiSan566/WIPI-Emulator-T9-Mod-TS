@@ -1,0 +1,4108 @@
+diff --git a/wie-backend/Cargo.toml b/wie-backend/Cargo.toml
+index 81aa0b3c..3eafdcc7 100644
+--- a/wie-backend/Cargo.toml
++++ b/wie-backend/Cargo.toml
+@@ -7,6 +7,7 @@ description.workspace = true
+ repository.workspace = true
+ 
+ [dependencies]
++tracing = { workspace = true }
+ async-trait = { workspace = true }
+ bitflags = { workspace = true }
+ bytemuck = { workspace = true }
+@@ -15,7 +16,6 @@ libm = { workspace = true }
+ midly = { workspace = true, features = ["alloc"] }
+ serde = { workspace = true }
+ spin = { workspace = true }
+-tracing = { workspace = true }
+ zip = { workspace = true }
+ 
+ ab_glyph = { version = "^0.2", features = ["libm"], default-features = false }
+diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
+index 3d217046..ef637e09 100644
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -3,7 +3,15 @@ mod raster;
+ mod res;
+ mod saf;
+ 
+-use alloc::{borrow::Cow, boxed::Box, format, string::ToString, vec, vec::Vec};
++use alloc::{
++    borrow::Cow,
++    boxed::Box,
++    format,
++    string::{String, ToString},
++    sync::Arc,
++    vec,
++    vec::Vec,
++};
+ use core::mem::size_of;
+ 
+ use ab_glyph::{Font as GlyphFont, FontArc, ScaleFont};
+@@ -44,6 +52,69 @@ impl Font {
+     }
+ }
+ 
++/// Hook that lets a front end replace the text of every `draw_text` call (used for live translation).
++pub trait TextHook: Send + Sync {
++    /// Replacement for `text`, or `None` to draw it unchanged. Called on the emulator thread.
++    fn translate(&self, text: &str) -> Option<String>;
++
++    /// Called instead of [`translate`](Self::translate) when a game draws a text piece that is only the beginning of a longer
++    /// string it keeps in memory (`glyph` is the piece, `tail` is everything from the piece's start to the end of the string).
++    /// Titles that lay text out themselves draw it one glyph at a time this way, so no single call ever sees a whole sentence.
++    /// `None` means "not handled, use `translate(glyph)`".
++    fn translate_run(&self, _glyph: &str, _tail: &str) -> Option<RunAction> {
++        None
++    }
++
++    /// Font used to draw replaced text (needs glyphs for the target language).
++    fn replacement_font(&self) -> Option<Font>;
++}
++
++/// What to do with one piece of a run drawn glyph by glyph (see [`TextHook::translate_run`]).
++#[derive(Clone, Debug, PartialEq)]
++pub enum RunAction {
++    /// Draw `text` instead of the glyph; the width the original string occupied is that of `basis`.
++    /// An empty `text` draws nothing (the rest of a run whose first glyph already drew the whole translation).
++    Replace { text: String, basis: String },
++    /// Draw the glyph unchanged.
++    Keep,
++}
++
++static TEXT_HOOK: spin::Mutex<Option<Arc<dyn TextHook>>> = spin::Mutex::new(None);
++
++/// Installs (or removes with `None`) the process-wide text hook.
++pub fn set_text_hook(hook: Option<Arc<dyn TextHook>>) {
++    *TEXT_HOOK.lock() = hook;
++}
++
++/// Whether a text hook is installed (lets callers skip work that only the hook needs).
++pub fn text_hook_active() -> bool {
++    TEXT_HOOK.lock().is_some()
++}
++
++/// Set while drawing text that is already translated, so that the hook does not see it again.
++pub static TEXT_HOOK_BYPASS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++
++/// Host switch for the per-title hooks (game_text / anima_text) that replace text drawn by the game's own glyph code.
++/// Contents of the running title's `_Code.txt` rule file (empty: no in-game text replacement). Set before the title loads.
++pub static GAME_PROFILE: spin::Mutex<alloc::string::String> = spin::Mutex::new(alloc::string::String::new());
++
++/// Whether titles with a rule file get their text replaced.
++pub static GAME_TEXT_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
++
++/// Looks a whole game string up in the installed hook (for titles that draw text with their own glyph code).
++pub fn hook_translation(text: &str) -> Option<(String, Option<Font>)> {
++    let hook = TEXT_HOOK.lock().clone()?;
++    let translated = hook.translate(text)?;
++    Some((translated, hook.replacement_font()))
++}
++
++static TEXT_TAIL: spin::Mutex<Option<String>> = spin::Mutex::new(None);
++
++/// Tells the next `draw_text` calls the whole string the drawn piece is the beginning of (`None` clears it).
++pub fn set_text_tail(tail: Option<String>) {
++    *TEXT_TAIL.lock() = tail;
++}
++
+ pub enum TextAlignment {
+     Left,
+     Center,
+@@ -864,6 +935,206 @@ pub fn encode_png(image: &dyn Image) -> Result<Vec<u8>> {
+     Ok(encoded)
+ }
+ 
++/// Row geometry of dialog text that a game lays out itself: it draws a sentence glyph by glyph and starts a new row
++/// whenever the box is full. A translation drawn on one line runs out of the dialog box (and under the portrait), so
++/// while the game draws a replaced sentence we learn where its rows end and how far apart they are, and wrap long
++/// replacements into rows the same way.
++struct RunLayout {
++    /// (x a sentence starts at, right edge its completed rows reached, most rows one sentence used)
++    edges: Vec<(i32, i32, u32)>,
++    pitch: i32,
++    active: bool,
++    start_x: i32,
++    row_y: i32,
++    right: i32,
++    rows: u32,
++}
++
++impl RunLayout {
++    const fn new() -> Self {
++        Self { edges: Vec::new(), pitch: 0, active: false, start_x: 0, row_y: 0, right: 0, rows: 0 }
++    }
++
++    fn entry(&mut self, x: i32) -> Option<&mut (i32, i32, u32)> {
++        self.edges.iter_mut().find(|e| (e.0 - x).abs() <= 2)
++    }
++
++    /// A replaced sentence starts at (`x`, `y`) with a first glyph `width` wide. Returns the width its rows may use, the row
++    /// pitch (0 = not learned yet) and the most rows seen, once the right edge is known.
++    fn begin(&mut self, x: i32, y: i32, width: f32, clip: &Clip, canvas_width: i32) -> Option<(f32, i32, u32)> {
++        self.active = true;
++        self.start_x = x;
++        self.row_y = y;
++        self.right = x + width.ceil() as i32;
++        self.rows = 1;
++        let learned = self.entry(x).map(|e| (e.1, e.2));
++        let mut edge = learned.map(|(edge, _)| edge);
++        // a game that clips its text area tells us the edge directly
++        let clip_right = clip.x + clip.width as i32;
++        if clip.x <= x && clip_right > x && clip_right < canvas_width - 1 {
++            edge = Some(edge.map_or(clip_right, |edge| edge.min(clip_right)));
++        }
++        // nothing known: a replacement that would run off the screen is better wrapped at the screen's edge than cut off
++        let edge = edge.unwrap_or(canvas_width - 2);
++        (edge > x + 8).then_some(((edge - x) as f32, self.pitch, learned.map_or(2, |(_, rows)| rows.max(2))))
++    }
++
++    /// The game drew another glyph of the sentence we already replaced (nothing is drawn for it).
++    fn cont(&mut self, x: i32, y: i32, width: f32) {
++        if !self.active || y < self.row_y || y > self.row_y + 64 {
++            return;
++        }
++        let right = x + width.ceil() as i32;
++        if y > self.row_y && x <= self.start_x + 6 {
++            // a new row: the one that just ended shows where the box is full
++            let distance = y - self.row_y;
++            if (4..=48).contains(&distance) {
++                self.pitch = distance;
++            }
++            let (start_x, row_right) = (self.start_x, self.right);
++            self.rows += 1;
++            let rows = self.rows;
++            if let Some(entry) = self.entry(start_x) {
++                entry.1 = entry.1.max(row_right);
++                entry.2 = entry.2.max(rows);
++            } else if self.edges.len() < 16 {
++                self.edges.push((start_x, row_right, rows));
++            }
++            self.row_y = y;
++            self.right = right;
++        } else if y == self.row_y {
++            self.right = self.right.max(right);
++        }
++    }
++}
++
++static RUN_LAYOUT: spin::Mutex<RunLayout> = spin::Mutex::new(RunLayout::new());
++
++/// Characters that must not start a row (closing punctuation) and that must not end one (opening brackets).
++fn no_line_start(c: char) -> bool {
++    matches!(c, '，' | '。' | '、' | '！' | '？' | '；' | '：' | '）' | '》' | '」' | '』' | '】' | '”' | '’' | '…' | '·' | '～' | '~' | '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '%')
++}
++
++fn no_line_end(c: char) -> bool {
++    matches!(c, '（' | '《' | '「' | '『' | '【' | '“' | '‘' | '(' | '[' | '{')
++}
++
++fn in_word(c: char) -> bool {
++    (c.is_alphanumeric() && u32::from(c) < 0x250) || matches!(c, '\'' | '’' | '-' | '%')
++}
++
++/// Breaks `text` into rows no wider than `avail`. Closing punctuation may hang past the edge (two glyphs at most) instead of
++/// starting a row.
++fn break_rows(text: &str, avail: f32, advance: impl Fn(char) -> f32) -> Vec<String> {
++    let mut rows: Vec<String> = Vec::new();
++    for paragraph in text.split('\n') {
++        let mut row = String::new();
++        let mut width = 0.0f32;
++        let mut hanging = 0;
++        for c in paragraph.chars().filter(|c| !c.is_control()) {
++            let w = advance(c);
++            if width + w > avail && !row.is_empty() {
++                if no_line_start(c) && hanging < 2 {
++                    hanging += 1;
++                } else {
++                    let mut carry = String::new();
++                    // Latin words and numbers move down whole; only a word longer than the row is cut
++                    let space = if in_word(c) && row.chars().last().is_some_and(in_word) { row.rfind(' ') } else { None };
++                    if let Some(at) = space {
++                        carry = row.split_off(at + 1);
++                    } else if row.chars().last().is_some_and(no_line_end) {
++                        carry.push(row.pop().unwrap());
++                    }
++                    rows.push(row.trim_end().to_string());
++                    width = carry.chars().map(&advance).sum();
++                    row = carry;
++                    hanging = 0;
++                    if c == ' ' {
++                        continue;
++                    }
++                }
++            }
++            row.push(c);
++            width += w;
++        }
++        rows.push(row.trim_end().to_string());
++    }
++    rows
++}
++
++/// Wraps a replacement into rows at most `avail` wide. When it needs more rows than the game's box has shown, the glyphs are
++/// made smaller (down to 75%) so that more of them fit on a row. Returns the rows joined by `\n` and the size to draw them at.
++fn wrap_replacement(font: &Font, text: &str, size: f32, avail: f32, max_rows: usize) -> (String, f32) {
++    let mut best = (Vec::new(), size);
++    for factor in [1.0f32, 0.9, 0.82, 0.75] {
++        let size = size * factor;
++        let scaled = font.0.as_scaled(font.0.pt_to_px_scale(size).unwrap());
++        let rows = break_rows(text, avail, |c| scaled.h_advance(scaled.scaled_glyph(c).id));
++        let fits = rows.len() <= max_rows;
++        best = (rows, size);
++        if fits {
++            break;
++        }
++    }
++    (best.0.join("\n"), best.1)
++}
++
++/// A replacement broken into rows that all fit in the game's clip box.
++struct RowFit {
++    rows: Vec<String>,
++    size: f32,
++    pitch: i32,
++}
++
++/// Fits `text` into the rows a clip box can show below `y`. The box height is the truth about how many rows are visible: the
++/// number of rows the game happened to draw says nothing when its text is shorter than the box. Tries smaller glyphs and a
++/// tighter row pitch first, and when even the smallest does not fit keeps the rows that are fully visible and ends the last
++/// one with an ellipsis. `None` when the box has no room for two rows (nothing to wrap into) or `y` is outside it.
++fn fit_rows(
++    text: &str,
++    size: f32,
++    avail: f32,
++    y: i32,
++    clip: &Clip,
++    learned_pitch: i32,
++    advance: impl Fn(char, f32) -> f32,
++    px_height: impl Fn(f32) -> f32,
++) -> Option<RowFit> {
++    if clip.height == 0 || y < clip.y || y >= clip.y + clip.height as i32 {
++        return None;
++    }
++    let bottom = clip.y + clip.height as i32;
++    let mut last: Option<(Vec<String>, f32, i32, usize)> = None;
++    for (i, factor) in [1.0f32, 0.9, 0.82, 0.75, 0.68].into_iter().enumerate() {
++        let s = size * factor;
++        let px = px_height(s);
++        let pitch = match (learned_pitch > 0, i) {
++            (true, 0) => learned_pitch,
++            (true, _) => learned_pitch.min(px.ceil() as i32 + 2),
++            _ => px.round() as i32 + 2,
++        }
++        .max(1);
++        let capacity = ((bottom - y - px.ceil() as i32) / pitch).max(0) as usize + 1;
++        let rows = break_rows(text, avail, |c| advance(c, s));
++        if rows.len() <= capacity {
++            return (capacity >= 2).then_some(RowFit { rows, size: s, pitch });
++        }
++        last = Some((rows, s, pitch, capacity));
++    }
++    let (mut rows, s, pitch, capacity) = last?;
++    if capacity < 2 {
++        return None;
++    }
++    rows.truncate(capacity);
++    if let Some(row) = rows.last_mut() {
++        while !row.is_empty() && row.chars().map(|c| advance(c, s)).sum::<f32>() + advance('…', s) > avail {
++            row.pop();
++        }
++        row.push('…');
++    }
++    Some(RowFit { rows, size: s, pitch })
++}
++
+ pub fn string_width(font: &Font, string: &str, pt_size: f32) -> f32 {
+     let font = font.0.as_scaled(font.0.pt_to_px_scale(pt_size).unwrap());
+ 
+@@ -872,6 +1143,76 @@ pub fn string_width(font: &Font, string: &str, pt_size: f32) -> f32 {
+ 
+ #[cfg(test)]
+ mod tests {
++
++    #[test]
++    fn keeps_latin_words_whole_when_wrapping() {
++        let rows = |text: &str, avail: f32| super::break_rows(text, avail, |_| 1.0);
++        assert_eq!(rows("attack power rises", 10.0), ["attack", "power", "rises"]);
++        // a word longer than the row still has to be cut
++        assert_eq!(rows("abcdefgh", 4.0), ["abcd", "efgh"]);
++    }
++
++    #[test]
++    fn learns_row_geometry_from_a_sentence_the_game_wrapped() {
++        let clip = Clip { x: 0, y: 0, width: 240, height: 320 };
++        let mut layout = super::RunLayout::new();
++        // nothing known yet: only the screen's edge
++        assert_eq!(layout.begin(10, 100, 12.0, &clip, 240), Some((228.0, 0, 2)));
++        // the game draws 16 glyphs of 12 px on the first row, then starts a second row 16 px lower
++        for i in 1..16 {
++            layout.cont(10 + i * 12, 100, 12.0);
++        }
++        layout.cont(10, 116, 12.0);
++        layout.cont(22, 116, 12.0);
++        let (avail, pitch, rows) = layout.begin(10, 100, 12.0, &clip, 240).unwrap();
++        assert_eq!((avail, pitch, rows), (192.0, 16, 2));
++        // a sentence starting somewhere else knows nothing: the screen's edge
++        assert_eq!(layout.begin(70, 100, 12.0, &clip, 240), Some((168.0, 16, 2)));
++    }
++
++    #[test]
++    fn a_clipped_text_area_gives_the_edge_at_once() {
++        let clip = Clip { x: 8, y: 90, width: 200, height: 40 };
++        let mut layout = super::RunLayout::new();
++        assert_eq!(layout.begin(10, 100, 12.0, &clip, 240).map(|(avail, ..)| avail), Some(198.0));
++    }
++
++    #[test]
++    fn rows_are_fitted_into_the_height_of_the_clip_box() {
++        // glyphs as wide as the font size, 1.2 x the size apart
++        let advance = |_c: char, s: f32| s;
++        let px = |s: f32| s;
++        // a box 36 px high starting at y = 100 shows two rows of 14 px glyphs at a 16 px pitch (100..116, 116..132) but not a third
++        let clip = Clip { x: 0, y: 90, width: 240, height: 46 };
++        let text = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"; // 36 glyphs
++        // 140 px per row: at 14 px that is 10 glyphs, 4 rows - too many, so the glyphs shrink until 2 rows (or fewer) hold it
++        let fit = super::fit_rows(text, 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        let capacity = ((136 - 100 - fit.size.ceil() as i32) / fit.pitch) as usize + 1;
++        assert!(fit.rows.len() <= capacity, "{} rows do not fit {} visible rows", fit.rows.len(), capacity);
++        // a sentence that fits at full size is left at full size
++        let fit = super::fit_rows("一二三四五六七八九十一二三四五", 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        assert_eq!((fit.rows.len(), fit.size, fit.pitch), (2, 14.0, 16));
++        // far too long: only fully visible rows are kept and the last one ends with an ellipsis
++        let long = "一二三四五六七八九十".repeat(12);
++        let fit = super::fit_rows(&long, 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        assert!(fit.rows.last().unwrap().ends_with('…'));
++        assert!(fit.rows.iter().all(|r| r.chars().map(|c| advance(c, fit.size)).sum::<f32>() <= 140.0));
++        // a box with room for one row only, or a start outside the box: nothing to fit
++        let one_row = Clip { x: 0, y: 95, width: 240, height: 16 };
++        assert!(super::fit_rows(text, 14.0, 140.0, 100, &one_row, 16, advance, px).is_none());
++        assert!(super::fit_rows(text, 14.0, 140.0, 300, &clip, 16, advance, px).is_none());
++    }
++
++    #[test]
++    fn rows_break_at_the_width_and_keep_punctuation_off_the_row_start() {
++        let rows = super::break_rows("一二三四五六七八九十一二，三四五六七八九十。", 80.0, |_| 10.0);
++        assert_eq!(rows, vec!["一二三四五六七八", "九十一二，三四五", "六七八九十。"]);
++        // an opening bracket is not left at the end of a row
++        let rows = super::break_rows("一二三四五六七（八九", 80.0, |_| 10.0);
++        assert_eq!(rows, vec!["一二三四五六七", "（八九"]);
++        // explicit line breaks stay
++        assert_eq!(super::break_rows("甲乙\n丙", 80.0, |_| 10.0), vec!["甲乙", "丙"]);
++    }
+     use alloc::{borrow::Cow, sync::Arc, vec, vec::Vec};
+     use spin::Mutex;
+ 
+diff --git a/wie-backend/src/canvas/raster.rs b/wie-backend/src/canvas/raster.rs
+index 29da7d8a..cc8d950a 100644
+--- a/wie-backend/src/canvas/raster.rs
++++ b/wie-backend/src/canvas/raster.rs
+@@ -1,5 +1,7 @@
+ use alloc::vec::Vec;
+ 
++use super::{RunAction, TEXT_HOOK, TEXT_TAIL, string_width, RUN_LAYOUT, wrap_replacement, fit_rows};
++use alloc::string::String;
+ use hashbrown::HashSet;
+ 
+ use super::{Clip, Color, FONT_SIZE, Font, GlyphFont, Image, ScaleFont, TextAlignment, blit_rows, clamp_span, clip_segment, point_in_sweep};
+@@ -247,49 +249,174 @@ pub trait Rasterizer {
+     }
+ 
+     fn draw_text_sized(&mut self, font: &Font, string: &str, x: i32, y: i32, text_alignment: TextAlignment, color: Color, clip: Clip, size: f32) {
+-        let font = font.0.as_scaled(font.0.pt_to_px_scale(size).unwrap());
+-
+-        let total_width = string.chars().map(|c| font.h_advance(font.scaled_glyph(c).id)).sum::<f32>();
+-        let x = match text_alignment {
+-            TextAlignment::Left => x,
+-            TextAlignment::Center => x - (total_width / 2.0) as i32,
+-            TextAlignment::Right => x - total_width as i32,
++        let bypass = super::TEXT_HOOK_BYPASS.load(core::sync::atomic::Ordering::Relaxed);
++        let hook = if bypass { None } else { TEXT_HOOK.lock().clone() };
++        let mut replaced: Option<(String, Font, f32, f32, i32)> = None;
++        // widest a one-row replacement may get (only set for sentence-length originals, see below)
++        let mut max_width = f32::MAX;
++        let tail = TEXT_TAIL.lock().clone();
++        let run = match (hook.as_ref(), tail.as_deref()) {
++            (Some(hook), Some(tail)) if tail.len() >= string.len() && tail.starts_with(string) => hook.translate_run(string, tail),
++            _ => None,
+         };
++        // learn the game's own row layout from the glyphs it draws, and look up how wide a row of a replaced sentence may be
++        let mut wrap: Option<(f32, i32, u32)> = None;
++        match &run {
++            Some(RunAction::Replace { basis, .. }) if !basis.is_empty() => {
++                let width = string_width(font, string, size);
++                wrap = RUN_LAYOUT.lock().begin(x, y, width, &clip, self.width() as i32);
++            }
++            Some(RunAction::Replace { .. }) => RUN_LAYOUT.lock().cont(x, y, string_width(font, string, size)),
++            _ => {}
++        }
++        let translation: Option<(String, Option<String>)> = match run {
++            Some(RunAction::Replace { text, basis }) => Some((text, Some(basis))),
++            Some(RunAction::Keep) => None,
++            None => hook.as_ref().and_then(|hook| hook.translate(string)).map(|text| (text, None)),
++        };
++        if let Some(hook) = hook.as_ref()
++            && let Some((translated, basis)) = translation
++        {
++            let alt = hook.replacement_font();
++            let use_font = alt.as_ref().unwrap_or(font);
++            let original_width = string_width(font, basis.as_deref().unwrap_or(string), size);
++            let new_width = string_width(use_font, &translated, size);
++            // a long original fills its box, so its translation may not run much past it; a short label (a menu word) has room
++            // around it and is left whole
++            if original_width >= size * 6.0 {
++                max_width = original_width * 1.1;
++            }
++            // keep the replacement inside the space the original text occupied: squeeze the glyphs horizontally
++            // first (down to 70%, height unchanged so they stay readable), then shrink evenly (down to 75%)
++            let (new_size, x_scale) = if original_width > 0.0 && new_width > original_width {
++                let ratio = original_width / new_width;
++                let x_scale = ratio.max(0.7);
++                let shrink = (ratio / x_scale).max(0.75);
++                (size * shrink, x_scale)
++            } else {
++                (size, 1.0)
++            };
++            let mut translated = translated;
++            let (mut new_size, mut x_scale, mut pitch) = (new_size, x_scale, 0);
++            // longer than a row of the game's dialog box: break it into rows like the game does for its own text
++            if let Some((avail, learned_pitch, max_rows)) = wrap
++                && new_width > avail
++            {
++                // the game's clip box says how many rows can really be seen: fit the rows into it (smaller glyphs and row pitch,
++                // an ellipsis at the end as the last resort) instead of letting the last row be cut in half
++                let fitted = fit_rows(
++                    &translated,
++                    size,
++                    avail,
++                    y,
++                    &clip,
++                    learned_pitch,
++                    |c, s| {
++                        let scaled = use_font.0.as_scaled(use_font.0.pt_to_px_scale(s).unwrap());
++                        scaled.h_advance(scaled.scaled_glyph(c).id)
++                    },
++                    |s| use_font.0.pt_to_px_scale(s).unwrap().y,
++                );
++                if let Some(fit) = fitted {
++                    if fit.rows.len() > 1 {
++                        translated = fit.rows.join("\n");
++                        new_size = fit.size;
++                        x_scale = 1.0;
++                        pitch = fit.pitch;
++                    }
++                } else {
++                let (rows, wrapped_size) = wrap_replacement(use_font, &translated, size, avail, max_rows as usize);
++                if rows.contains('\n') {
++                    translated = rows;
++                    new_size = wrapped_size;
++                    x_scale = 1.0;
++                    pitch = if learned_pitch > 0 { learned_pitch } else { use_font.0.pt_to_px_scale(wrapped_size).map_or(14, |scale| scale.y.round() as i32 + 2) };
++                }
++                }
++            }
++            replaced = Some((translated, alt.unwrap_or_else(|| font.clone()), new_size, x_scale, pitch));
++        }
++        let (font, string, size, x_scale, pitch): (&Font, &str, f32, f32, i32) = match &replaced {
++            Some((text, alt, new_size, x_scale, pitch)) => (alt, text.as_str(), *new_size, *x_scale, *pitch),
++            None => (font, string, size, 1.0, 0),
++        };
++        let was_replaced = replaced.is_some();
++        // 平台字体里没有的字（译文里的汉字等）改用替换字体画，否则是一片空白
++        let fallback = if !was_replaced && string.chars().any(|c| !c.is_ascii() && !c.is_control() && font.0.glyph_id(c).0 == 0) {
++            TEXT_HOOK.lock().clone().and_then(|hook| hook.replacement_font())
++        } else {
++            None
++        };
++        let font = fallback.as_ref().unwrap_or(font);
++        let text_alignment = if pitch > 0 { TextAlignment::Left } else { text_alignment };
++
++        let px_scale = font.0.pt_to_px_scale(size).unwrap();
++        let font = font.0.as_scaled(ab_glyph::PxScale { x: px_scale.x * x_scale, y: px_scale.y });
+ 
+         let right = clip.x as i64 + clip.width as i64;
+         let bottom = clip.y as i64 + clip.height as i64;
+-        let mut position = 0.0;
+-        for c in string.chars() {
+-            if c.is_control() {
+-                continue;
+-            }
++        let rows: alloc::vec::Vec<&str> = if pitch > 0 { string.split('\n').collect() } else { alloc::vec![string] };
++        for (row, string) in rows.into_iter().enumerate() {
++            let y = y + row as i32 * pitch;
++            // a translation too wide for its space would spill out of the box or be cut off: shorten it and say so with an ellipsis
++            let shortened = if was_replaced && clip.width > 0 {
++                let mut box_width = (right.min(self.width() as i64) - i64::from(clip.x.max(0))) as f32;
++                if pitch == 0 {
++                    box_width = box_width.min(max_width);
++                }
++                ellipsize(string, box_width, |c| font.h_advance(font.scaled_glyph(c).id))
++            } else {
++                None
++            };
++            let string = shortened.as_deref().unwrap_or(string);
++            let total_width = string.chars().map(|c| font.h_advance(font.scaled_glyph(c).id)).sum::<f32>();
++            let x = match text_alignment {
++                TextAlignment::Left => x,
++                TextAlignment::Center => x - (total_width / 2.0) as i32,
++                TextAlignment::Right => x - total_width as i32,
++            };
++            // a translation wider than its original must not slide out of the game's clip box: keep it inside, and when it is
++            // wider than the box show its beginning rather than its tail
++            let x = if was_replaced && clip.width > 0 {
++                let (left, right) = (clip.x, clip.x + clip.width as i32);
++                if total_width as i32 >= right - left { left } else { x.clamp(left, right - total_width.ceil() as i32) }
++            } else {
++                x
++            };
+ 
+-            let glyph = font.scaled_glyph(c);
+-            let h_advance = font.h_advance(glyph.id);
++            let mut position = 0.0;
++            for c in string.chars() {
++                if c.is_control() {
++                    continue;
++                }
+ 
+-            if let Some(outlined_glyph) = font.outline_glyph(glyph) {
+-                outlined_glyph.draw(|glyph_x: u32, glyph_y, c| {
+-                    let bounds = outlined_glyph.px_bounds();
+-                    let px = x + (glyph_x as f32 + bounds.min.x + position) as i32;
+-                    let py = y + (glyph_y as f32 + bounds.min.y + size) as i32;
+-                    if px < clip.x || px as i64 >= right || py < clip.y || py as i64 >= bottom {
+-                        return;
+-                    }
+-                    self.write_sample(
+-                        px,
+-                        py,
+-                        Color {
+-                            a: (c * 255.0) as u8,
+-                            r: color.r,
+-                            g: color.g,
+-                            b: color.b,
+-                        },
+-                        true,
+-                    )
+-                });
+-            }
++                let glyph = font.scaled_glyph(c);
++                let h_advance = font.h_advance(glyph.id);
++
++                if let Some(outlined_glyph) = font.outline_glyph(glyph) {
++                    outlined_glyph.draw(|glyph_x: u32, glyph_y, c| {
++                        let bounds = outlined_glyph.px_bounds();
++                        let px = x + (glyph_x as f32 + bounds.min.x + position) as i32;
++                        let py = y + (glyph_y as f32 + bounds.min.y + size) as i32;
++                        if px < clip.x || px as i64 >= right || py < clip.y || py as i64 >= bottom {
++                            return;
++                        }
++                        self.write_sample(
++                            px,
++                            py,
++                            Color {
++                                a: (c * 255.0) as u8,
++                                r: color.r,
++                                g: color.g,
++                                b: color.b,
++                            },
++                            true,
++                        )
++                    });
++                }
+ 
+-            position += h_advance;
++                position += h_advance;
++            }
+         }
+     }
+ 
+@@ -451,3 +578,29 @@ pub fn draw_arc(target: &mut (impl Rasterizer + ?Sized), x: i32, y: i32, w: u32,
+ 
+     target.stroke_arc(cx, cy, a, b, start_angle as f32, arc_angle as f32, color, &clip);
+ }
++
++/// `text` cut to fit `width` with a trailing `…`, or `None` when it already fits (or nothing useful would be left).
++/// Latin text is cut between words when that keeps most of what fits.
++fn ellipsize(text: &str, width: f32, advance: impl Fn(char) -> f32) -> Option<alloc::string::String> {
++    if text.chars().map(&advance).sum::<f32>() <= width {
++        return None;
++    }
++    let mut used = advance('…');
++    let mut end = 0;
++    for (i, c) in text.char_indices() {
++        used += advance(c);
++        if used > width {
++            break;
++        }
++        end = i + c.len_utf8();
++    }
++    let mut head = &text[..end];
++    if head.is_empty() {
++        return None;
++    }
++    let mid_word = head.ends_with(|c: char| c.is_ascii_alphanumeric()) && text[end..].starts_with(|c: char| c.is_ascii_alphanumeric());
++    if mid_word && let Some(space) = head.rfind(' ') && space * 3 >= head.len() * 2 {
++        head = &head[..space];
++    }
++    Some(alloc::format!("{}…", head.trim_end()))
++}
+diff --git a/wie-backend/src/lib.rs b/wie-backend/src/lib.rs
+index 9496e3b8..3241e184 100644
+--- a/wie-backend/src/lib.rs
++++ b/wie-backend/src/lib.rs
+@@ -24,7 +24,7 @@ pub use self::{
+     platform::{Filesystem, Platform},
+     screen::Screen,
+     storage_request::StorageRequest,
+-    system::{Event, FilesystemOverlay, KeyCode, System, normalize_guest_path},
++    system::{Event, FilesystemOverlay, KeyCode, System, VirtualNet, VnetAction, VnetRule, normalize_guest_path},
+     task::YieldFuture,
+     task_runner::{DefaultTaskRunner, TaskRunner},
+     time::Instant,
+@@ -42,6 +42,13 @@ pub trait Emulator {
+     fn is_preparing(&self) -> bool;
+     /// Takes the dump for diagnosing an error that `tick` returned, if the emulator has one.
+     fn take_state_dump(&mut self) -> Option<StateDump>;
++    /// Compat: inspection hooks the front end expects; no platform provides them yet.
++    fn memory(&mut self) -> Option<&mut dyn GuestMemory> {
++        None
++    }
++    fn java_heap(&self) -> Option<&dyn JavaHeap> {
++        None
++    }
+ }
+ 
+ /// A file to diagnose an app from: the state of its guest, or the package it runs from.
+@@ -150,3 +157,29 @@ mod test {
+         assert!(matches!(extract_zip(b"odcf\0\0\0\x02"), Err(WieError::DrmProtected)));
+     }
+ }
++
++/// Memory of a title that runs on an emulated CPU.
++pub trait GuestMemory: wie_util::ByteRead + wie_util::ByteWrite {
++    /// Address ranges holding the title's own data: its loaded image and the heap blocks it has
++    /// allocated.
++    fn data_ranges(&self) -> wie_util::Result<alloc::vec::Vec<core::ops::Range<u32>>>;
++}
++
++/// A place in a Java heap that holds an integer: a static field of a class, or a field or an
++/// array element of an object. `index` counts the integer places of its class or object.
++#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
++pub enum HeapSlot {
++    Static { class: alloc::string::String, index: u32 },
++    Object { identity: usize, index: u32 },
++}
++
++/// Heap of a title that runs on a Java VM. Integers are its `boolean`, `byte`, `char`, `short`,
++/// `int` and `long` values, each with its descriptor character.
++pub trait JavaHeap {
++    /// Calls `visit` with every integer the heap holds.
++    fn visit_integers(&self, visit: &mut dyn FnMut(HeapSlot, u8, i64)) -> wie_util::Result<()>;
++    /// The integers in `slots`, `None` for a slot that is gone.
++    fn get_integers(&self, slots: &[HeapSlot]) -> wie_util::Result<alloc::vec::Vec<Option<i64>>>;
++    /// Stores `value` in `slot`, converted to the slot's type. False when the slot is gone.
++    fn put_integer(&self, slot: &HeapSlot, value: i64) -> wie_util::Result<bool>;
++}
+diff --git a/wie-backend/src/system.rs b/wie-backend/src/system.rs
+index 60599097..898639ba 100644
+--- a/wie-backend/src/system.rs
++++ b/wie-backend/src/system.rs
+@@ -1,6 +1,7 @@
+ mod audio;
+ mod event_queue;
+ mod file_system;
++mod virtual_net;
+ 
+ use alloc::{borrow::ToOwned, boxed::Box, string::String, sync::Arc};
+ use core::{future::Future, mem::take};
+@@ -21,6 +22,7 @@ use self::{audio::Audio, event_queue::EventQueue};
+ pub use self::{
+     event_queue::{Event, KeyCode},
+     file_system::{FilesystemOverlay, normalize_guest_path},
++    virtual_net::{VirtualNet, VnetAction, VnetRule},
+ };
+ 
+ struct SystemInner {
+@@ -36,6 +38,7 @@ struct SystemInner {
+     audio: RwLock<Audio>,
+     task_runner: Arc<dyn TaskRunner>,
+     random_state: RwLock<u32>,
++    virtual_net: VirtualNet,
+ }
+ 
+ // Cloned for every Java method implemented in Rust, so a clone shares one allocation.
+@@ -67,6 +70,7 @@ impl System {
+                 audio: RwLock::new(Audio::new(audio_sink)),
+                 task_runner: Arc::new(task_runner),
+                 random_state: RwLock::new(1),
++                virtual_net: VirtualNet::new(),
+             }),
+         }
+     }
+@@ -149,4 +153,8 @@ impl System {
+     pub fn event_queue(&self) -> RwLockWriteGuard<'_, EventQueue> {
+         self.inner.event_queue.write()
+     }
++
++    pub fn virtual_net(&self) -> &VirtualNet {
++        &self.inner.virtual_net
++    }
+ }
+diff --git a/wie-backend/src/system/virtual_net.rs b/wie-backend/src/system/virtual_net.rs
+new file mode 100644
+index 00000000..6f7849ec
+--- /dev/null
++++ b/wie-backend/src/system/virtual_net.rs
+@@ -0,0 +1,354 @@
++use alloc::{
++    collections::VecDeque,
++    string::{String, ToString},
++    vec,
++    vec::Vec,
++};
++use core::sync::atomic::{AtomicBool, Ordering};
++
++use hashbrown::HashMap;
++use spin::{Mutex, RwLock};
++
++#[derive(Clone, Debug)]
++pub enum VnetAction {
++    Reply(Vec<u8>),
++    Eof,
++    Ignore,
++}
++
++#[derive(Clone, Debug)]
++pub struct VnetRule {
++    pub target: Option<String>,
++    pub pattern: Vec<u8>,
++    pub exact: bool,
++    pub action: VnetAction,
++}
++
++static GLOBAL_ENABLED: AtomicBool = AtomicBool::new(true);
++static GLOBAL_RULES: RwLock<Vec<VnetRule>> = RwLock::new(Vec::new());
++static GLOBAL_DEFAULT: RwLock<Option<VnetAction>> = RwLock::new(None);
++
++struct VirtualSocket {
++    target: String,
++    rx: VecDeque<u8>,
++    tx: Vec<u8>,
++    read_cb: Option<(u32, u32)>,
++    write_cb: Option<(u32, u32)>,
++    http_responded: bool,
++    eof: bool,
++}
++
++struct SocketTable {
++    next_fd: i32,
++    entries: HashMap<i32, VirtualSocket>,
++}
++
++pub struct VirtualNet {
++    enabled: AtomicBool,
++    rules: RwLock<Vec<(Vec<u8>, Vec<u8>)>>,
++    sockets: Mutex<SocketTable>,
++}
++
++fn preview_ascii(data: &[u8]) -> String {
++    data.iter()
++        .take(96)
++        .map(|&b| if (0x20..=0x7e).contains(&b) { b as char } else { '.' })
++        .collect()
++}
++
++fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
++    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
++}
++
++fn is_http_request(data: &[u8]) -> bool {
++    data.starts_with(b"GET ") || data.starts_with(b"POST ") || data.starts_with(b"HEAD ")
++}
++
++fn is_partial_http_prefix(data: &[u8]) -> bool {
++    data.len() < 5
++        && (b"GET ".starts_with(data) || b"POST ".starts_with(data) || b"HEAD ".starts_with(data))
++}
++
++fn rule_matches(rule: &VnetRule, url: &str, payload: &[u8]) -> bool {
++    if let Some(ref t) = rule.target {
++        if !contains_bytes(url.as_bytes(), t.as_bytes()) {
++            return false;
++        }
++    }
++    if rule.pattern.is_empty() {
++        return rule.target.is_some();
++    }
++    if rule.exact {
++        payload == rule.pattern.as_slice()
++    } else {
++        contains_bytes(payload, &rule.pattern) || contains_bytes(url.as_bytes(), &rule.pattern)
++    }
++}
++
++impl VirtualNet {
++    pub fn new() -> Self {
++        let default_rules = vec![
++            (b"CASH|".to_vec(), b"\x00\x04SASH".to_vec()),
++            (b"CKN_C|".to_vec(), b"\x00\x18SKN_C|30000|30000|30000|".to_vec()),
++            (b"CKN_U|".to_vec(), b"\x00\x05SKN_U".to_vec()),
++            (b"IR2\t".to_vec(), b"\x00\x04IROK".to_vec()),
++            (b"IR2 ".to_vec(), b"\x00\x04IROK".to_vec()),
++        ];
++        Self {
++            enabled: AtomicBool::new(true),
++            rules: RwLock::new(default_rules),
++            sockets: Mutex::new(SocketTable {
++                next_fd: 100,
++                entries: HashMap::new(),
++            }),
++        }
++    }
++
++    pub fn set_global_enabled(enabled: bool) {
++        GLOBAL_ENABLED.store(enabled, Ordering::Relaxed);
++    }
++
++    pub fn is_global_enabled() -> bool {
++        GLOBAL_ENABLED.load(Ordering::Relaxed)
++    }
++
++    pub fn is_enabled(&self) -> bool {
++        GLOBAL_ENABLED.load(Ordering::Relaxed) && self.enabled.load(Ordering::Relaxed)
++    }
++
++    pub fn set_enabled(&self, enabled: bool) {
++        self.enabled.store(enabled, Ordering::Relaxed);
++    }
++
++    pub fn add_rule(&self, pattern: Vec<u8>, response: Vec<u8>) {
++        self.rules.write().push((pattern, response));
++    }
++
++    pub fn open_socket(&self) -> i32 {
++        let mut table = self.sockets.lock();
++        let fd = table.next_fd;
++        table.next_fd += 1;
++        table.entries.insert(
++            fd,
++            VirtualSocket {
++                target: String::new(),
++                rx: VecDeque::new(),
++                tx: Vec::new(),
++                read_cb: None,
++                write_cb: None,
++                http_responded: false,
++                eof: false,
++            },
++        );
++        fd
++    }
++
++    pub fn connect_socket(&self, fd: i32, target: &str) -> bool {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return false;
++        };
++        sock.target = target.to_string();
++        sock.eof = false;
++        sock.http_responded = false;
++        sock.tx.clear();
++        sock.rx.clear();
++        tracing::info!("vnet: connect fd={fd} target={target}");
++        true
++    }
++
++    /// 旧版兼容接口
++    pub fn set_global_rules(rules: Vec<(Vec<u8>, Vec<u8>)>) {
++        let mut v2 = Vec::new();
++        let mut default_action = None;
++        for (pat, resp) in rules {
++            if pat == b"__DEFAULT__" {
++                default_action = Some(if resp == b"__EOF__" {
++                    VnetAction::Eof
++                } else if resp == b"__IGNORE__" {
++                    VnetAction::Ignore
++                } else {
++                    VnetAction::Reply(resp)
++                });
++            } else {
++                v2.push(VnetRule {
++                    target: None,
++                    pattern: pat,
++                    exact: false,
++                    action: VnetAction::Reply(resp),
++                });
++            }
++        }
++        *GLOBAL_RULES.write() = v2;
++        *GLOBAL_DEFAULT.write() = default_action;
++    }
++
++    /// 新版接口：支持目标分组、exact 二进制匹配、eof/ignore 动作与独立默认兜底
++    pub fn set_global_rules_v2(rules: Vec<VnetRule>, default_action: Option<VnetAction>) {
++        *GLOBAL_RULES.write() = rules;
++        *GLOBAL_DEFAULT.write() = default_action;
++    }
++
++    fn match_action(&self, url: &str, payload: &[u8]) -> Option<VnetAction> {
++        let global = GLOBAL_RULES.read();
++        // 先匹配带目标限定的规则，再匹配通用规则
++        for rule in global.iter().filter(|r| r.target.is_some()) {
++            if rule_matches(rule, url, payload) {
++                return Some(rule.action.clone());
++            }
++        }
++        for rule in global.iter().filter(|r| r.target.is_none()) {
++            if rule_matches(rule, url, payload) {
++                return Some(rule.action.clone());
++            }
++        }
++        drop(global);
++
++        let rules = self.rules.read();
++        for (pat, resp) in rules.iter() {
++            if contains_bytes(payload, pat) || contains_bytes(url.as_bytes(), pat) {
++                return Some(VnetAction::Reply(resp.clone()));
++            }
++        }
++        None
++    }
++
++    pub fn write_socket(&self, fd: i32, data: &[u8]) -> (usize, Option<(u32, u32)>) {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return (0, None);
++        };
++        tracing::info!(
++            "vnet: tx fd={fd} target={} len={} text={:?} hex={:02x?}",
++            sock.target,
++            data.len(),
++            preview_ascii(data),
++            &data[..data.len().min(48)]
++        );
++        sock.tx.extend_from_slice(data);
++        if sock.tx.len() > 8192 {
++            let drop_n = sock.tx.len() - 4096;
++            sock.tx.drain(..drop_n);
++        }
++
++        let matched = self
++            .match_action(&sock.target, data)
++            .or_else(|| self.match_action(&sock.target, &sock.tx));
++
++        let action = if let Some(act) = matched {
++            sock.tx.clear();
++            act
++        } else if is_http_request(data) || is_http_request(&sock.tx) {
++            sock.tx.clear();
++            VnetAction::Reply(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_vec())
++        } else if is_partial_http_prefix(&sock.tx) {
++            VnetAction::Ignore
++        } else {
++            sock.tx.clear();
++            GLOBAL_DEFAULT.read().clone().unwrap_or(VnetAction::Eof)
++        };
++
++        match action {
++            VnetAction::Reply(resp) => {
++                tracing::info!("vnet: rx queued fd={fd} len={} text={:?}", resp.len(), preview_ascii(&resp));
++                sock.rx.extend(resp);
++                sock.eof = false;
++                sock.http_responded = true;
++            }
++            VnetAction::Eof => {
++                tracing::info!("vnet: unmatched/eof fd={fd} target={} -> EOF(-1)", sock.target);
++                sock.eof = true;
++                sock.http_responded = true;
++            }
++            VnetAction::Ignore => {
++                tracing::info!("vnet: ignored fd={fd} target={}", sock.target);
++            }
++        }
++
++        let notify = if !sock.rx.is_empty() || sock.eof {
++            sock.read_cb
++        } else {
++            None
++        };
++        (data.len(), notify)
++    }
++
++    pub fn ensure_http_response(&self, fd: i32) {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return;
++        };
++        if sock.http_responded || !sock.rx.is_empty() {
++            return;
++        }
++        let resp = match self.match_action(&sock.target, &sock.tx) {
++            Some(VnetAction::Reply(b)) => b,
++            _ => b"OK".to_vec(),
++        };
++        tracing::info!(
++            "vnet: http rx prepared fd={fd} target={} len={} text={:?}",
++            sock.target,
++            resp.len(),
++            preview_ascii(&resp)
++        );
++        sock.rx.extend(resp);
++        sock.http_responded = true;
++    }
++
++    pub fn read_socket(&self, fd: i32, max_len: usize) -> Vec<u8> {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return Vec::new();
++        };
++        let n = max_len.min(sock.rx.len());
++        sock.rx.drain(..n).collect()
++    }
++
++    /// Some(bytes) => 正常数据或仍打开等待(空Vec)
++    /// None => 对端已EOF关闭，调用方应返回 -1
++    pub fn read_socket_or_eof(&self, fd: i32, max_len: usize) -> Option<Vec<u8>> {
++        let mut table = self.sockets.lock();
++        let sock = table.entries.get_mut(&fd)?;
++        if !sock.rx.is_empty() {
++            let n = max_len.min(sock.rx.len());
++            return Some(sock.rx.drain(..n).collect());
++        }
++        if sock.eof {
++            return None;
++        }
++        Some(Vec::new())
++    }
++
++    pub fn rx_len(&self, fd: i32) -> usize {
++        let table = self.sockets.lock();
++        table.entries.get(&fd).map_or(0, |s| s.rx.len())
++    }
++
++    pub fn set_read_cb(&self, fd: i32, cb: u32, param: u32) -> (bool, bool) {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return (false, false);
++        };
++        sock.read_cb = if cb != 0 { Some((cb, param)) } else { None };
++        (true, !sock.rx.is_empty() || sock.eof)
++    }
++
++    pub fn set_write_cb(&self, fd: i32, cb: u32, param: u32) -> bool {
++        let mut table = self.sockets.lock();
++        let Some(sock) = table.entries.get_mut(&fd) else {
++            return false;
++        };
++        sock.write_cb = if cb != 0 { Some((cb, param)) } else { None };
++        true
++    }
++
++    pub fn close_socket(&self, fd: i32) -> bool {
++        self.sockets.lock().entries.remove(&fd).is_some()
++    }
++}
++
++impl Default for VirtualNet {
++    fn default() -> Self {
++        Self::new()
++    }
++}
+diff --git a/wie-core-arm-aot/src/lib.rs b/wie-core-arm-aot/src/lib.rs
+index 9208eb71..f1b6c8ed 100644
+--- a/wie-core-arm-aot/src/lib.rs
++++ b/wie-core-arm-aot/src/lib.rs
+@@ -122,6 +122,9 @@ pub struct RunFrame {
+     pub end: u32,
+     pub fault_address: u32,
+     pub scratch: u32,
++    /// Instructions compiled code may still run through loop back edges before it must return to the
++    /// dispatcher, so a guest thread spinning inside one region is still preempted.
++    pub budget: u32,
+ }
+ 
+ /// The owning guest page directory entry. Generated code reads the nullable page pointer at offset zero.
+@@ -197,7 +200,7 @@ mod tests {
+ 
+     #[test]
+     fn generated_code_frame_has_a_fixed_plain_data_layout() {
+-        assert_eq!(size_of::<RunFrame>(), 80);
++        assert_eq!(size_of::<RunFrame>(), 84);
+         assert_eq!(align_of::<RunFrame>(), 4);
+         assert_eq!(offset_of!(RunFrame, regs), 0);
+         assert_eq!(offset_of!(RunFrame, cpsr), 64);
+diff --git a/wie-core-arm-native/src/codegen.rs b/wie-core-arm-native/src/codegen.rs
+index 413e134c..73a93c95 100644
+--- a/wie-core-arm-native/src/codegen.rs
++++ b/wie-core-arm-native/src/codegen.rs
+@@ -345,7 +345,12 @@ impl Emitter<'_> {
+                 let value = self.builder.ins().iconst(types::I32, i64::from(pc));
+                 self.store_register(&Reg::PC, value);
+             }
+-            self.builder.ins().jump(target.unwrap_or(self.dispatch), &[]);
++            match target {
++                Some(block) if pc <= self.pc => self.back_edge(pc, block),
++                _ => {
++                    self.builder.ins().jump(target.unwrap_or(self.dispatch), &[]);
++                }
++            }
+         } else {
+             let next = match next {
+                 Some(NextPc::Exchange(value)) => {
+@@ -365,6 +370,29 @@ impl Emitter<'_> {
+         }
+     }
+ 
++    /// A loop iteration costs the loop's length. When the budget runs out, publish the loop head and leave.
++    fn back_edge(&mut self, pc: u32, target: Block) {
++        let size = if self.thumb { 2 } else { 4 };
++        let cost = i64::from((self.pc - pc) / size + 1);
++        let budget = self.load_frame(offset_of!(RunFrame, budget));
++        let exhausted = self.builder.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, budget, cost);
++        let leave = self.builder.create_block();
++        let stay = self.builder.create_block();
++        self.builder.ins().brif(exhausted, leave, &[], stay, &[]);
++
++        self.builder.switch_to_block(leave);
++        let zero = self.builder.ins().iconst(types::I32, 0);
++        self.store_frame(offset_of!(RunFrame, budget), zero);
++        let head = self.builder.ins().iconst(types::I32, i64::from(pc));
++        self.store_register(&Reg::PC, head);
++        self.builder.ins().jump(self.dispatch, &[]);
++
++        self.builder.switch_to_block(stay);
++        let remaining = self.builder.ins().iadd_imm_s(budget, -cost);
++        self.store_frame(offset_of!(RunFrame, budget), remaining);
++        self.builder.ins().jump(target, &[]);
++    }
++
+     fn pc_write(&mut self, value: Value, exchange: bool) -> NextPc {
+         if exchange {
+             NextPc::Exchange(value)
+diff --git a/wie-core-arm/src/allocator.rs b/wie-core-arm/src/allocator.rs
+index 6ea60e52..6e8d387f 100644
+--- a/wie-core-arm/src/allocator.rs
++++ b/wie-core-arm/src/allocator.rs
+@@ -1,3 +1,5 @@
++use alloc::vec::Vec;
++use core::ops::Range;
+ mod bucket;
+ mod list;
+ 
+@@ -46,6 +48,14 @@ impl Allocator {
+         }
+     }
+ 
++    /// Ranges of the heap the guest currently holds, in address order.
++    pub fn used_ranges(core: &ArmCore) -> Result<Vec<Range<u32>>> {
++        let mut ranges = ListAllocator::used_ranges(core, HEAP_BASE, HEAP_SIZE / 2)?;
++        ranges.extend(BucketAllocator::used_ranges(core, HEAP_BASE + HEAP_SIZE / 2)?);
++
++        Ok(ranges)
++    }
++
+     pub fn is_allocated(core: &ArmCore, address: u32, size: u32) -> Result<bool> {
+         if (HEAP_BASE..HEAP_BASE + HEAP_SIZE / 2).contains(&address) {
+             ListAllocator::is_allocated(core, HEAP_BASE, HEAP_SIZE / 2, address, size)
+diff --git a/wie-core-arm/src/allocator/bucket.rs b/wie-core-arm/src/allocator/bucket.rs
+index f7f9ead6..b7951ac4 100644
+--- a/wie-core-arm/src/allocator/bucket.rs
++++ b/wie-core-arm/src/allocator/bucket.rs
+@@ -1,3 +1,5 @@
++use alloc::vec::Vec;
++use core::ops::Range;
+ use alloc::vec;
+ 
+ use wie_util::{ByteRead, ByteWrite, Result, WieError};
+@@ -113,6 +115,29 @@ impl BucketAllocator {
+         Ok(())
+     }
+ 
++    /// Ranges covered by allocated slots, in address order. Neighbouring slots share a range.
++    pub fn used_ranges(core: &ArmCore, base_address: u32) -> Result<Vec<Range<u32>>> {
++        let mut ranges: Vec<Range<u32>> = Vec::new();
++        for (i, &(slot_size, _)) in BUCKETS.iter().enumerate() {
++            let header_address = base_address + region_offset(i) as u32;
++            let mut header = vec![0u8; header_length(i)];
++            core.read_bytes(header_address, &mut header)?;
++            let slots = header_address + header.len() as u32;
++
++            for (index, byte) in header.iter().enumerate().filter(|&(_, &byte)| byte != 0xff) {
++                for bit in (0..8).filter(|bit| byte & (1 << bit) == 0) {
++                    let start = slots + (index as u32 * 8 + bit) * slot_size as u32;
++                    match ranges.last_mut() {
++                        Some(last) if last.end == start => last.end += slot_size as u32,
++                        _ => ranges.push(start..start + slot_size as u32),
++                    }
++                }
++            }
++        }
++
++        Ok(ranges)
++    }
++
+     pub fn is_allocated(core: &ArmCore, base_address: u32, address: u32, size: u32) -> Result<bool> {
+         let Some((header_address, bit)) = Self::slot_bit(base_address, address, size) else {
+             return Ok(false);
+diff --git a/wie-core-arm/src/allocator/list.rs b/wie-core-arm/src/allocator/list.rs
+index 79371087..d5188dc0 100644
+--- a/wie-core-arm/src/allocator/list.rs
++++ b/wie-core-arm/src/allocator/list.rs
+@@ -1,3 +1,5 @@
++use alloc::vec::Vec;
++use core::ops::Range;
+ use alloc::format;
+ use core::mem::size_of;
+ 
+@@ -32,6 +34,15 @@ impl ListAllocationHeader {
+ const CANARY_SIZE: u32 = 4;
+ const CANARY_VALUE: u32 = 0xDEADBEEF;
+ 
++const HEADER_SIZE: u32 = size_of::<ListAllocationHeader>() as u32;
++
++// Every well-formed block size is a multiple of 4 (a 4-byte header plus 4-aligned
++// payload plus a 4-byte canary), non-zero, and stays within the heap. A header that
++// violates this has been scribbled over by a guest buffer overflow.
++fn is_plausible_size(cursor: u32, size: u32, end: u32) -> bool {
++    size >= HEADER_SIZE && size.is_multiple_of(4) && cursor.checked_add(size).is_some_and(|block_end| block_end <= end)
++}
++
+ pub struct ListAllocator;
+ 
+ impl ListAllocator {
+@@ -96,6 +107,25 @@ impl ListAllocator {
+         Ok(())
+     }
+ 
++    /// Payload ranges of the blocks in use, in address order.
++    pub fn used_ranges(core: &ArmCore, base_address: u32, base_size: u32) -> Result<Vec<Range<u32>>> {
++        let end = base_address + base_size;
++        let mut cursor = base_address;
++        let mut ranges = Vec::new();
++        while cursor < end {
++            let header: ListAllocationHeader = read_generic(core, cursor)?;
++            if !is_plausible_size(cursor, header.size(), end) {
++                break;
++            }
++            if header.in_use() && header.size() > HEADER_SIZE + CANARY_SIZE {
++                ranges.push(cursor + HEADER_SIZE..cursor + header.size() - CANARY_SIZE);
++            }
++            cursor += header.size();
++        }
++
++        Ok(ranges)
++    }
++
+     pub fn is_allocated(core: &ArmCore, base_address: u32, base_size: u32, address: u32, size: u32) -> Result<bool> {
+         let Some(header_address) = address.checked_sub(size_of::<ListAllocationHeader>() as u32) else {
+             return Ok(false);
+diff --git a/wie-core-arm/src/core.rs b/wie-core-arm/src/core.rs
+index aba9d98c..1c8d83b4 100644
+--- a/wie-core-arm/src/core.rs
++++ b/wie-core-arm/src/core.rs
+@@ -6,6 +6,7 @@ use miniz_oxide::deflate::{CompressionLevel, compress_to_vec_zlib};
+ use spin::Mutex;
+ 
+ use wie_backend::{Options, ProfileCallback, ProfileSample, StateDump, YieldFuture};
++use wie_backend::GuestMemory;
+ use wie_util::{ByteRead, ByteWrite, Result, WieError, read_generic, write_generic};
+ 
+ use crate::{
+@@ -25,6 +26,7 @@ const SVC_STUB_SIZE: u32 = 16;
+ const INSTRUCTIONS_PER_YIELD: u32 = 10_000;
+ pub const RUN_FUNCTION_LR: u32 = 0x7f000000;
+ pub const HEAP_BASE: u32 = 0x40000000;
++const DATA_RANGE_STEP: u32 = 0x1000;
+ pub const HEAP_SIZE: u32 = 0x10000000;
+ 
+ /// Limit on stack frames recorded per sample. Bounds memory and protects
+@@ -95,6 +97,10 @@ impl ArmCore {
+ 
+         engine.mem_map(FUNCTIONS_BASE, FUNCTIONS_SIZE);
+         engine.mem_map(GLOBAL_DATA_BASE, 0x4000);
++        // Real handsets have no memory protection at address 0: a read of *NULL just returns whatever is there. Some titles rely on
++        // that (Demon Hunter KTF asks its own malloc for 0 bytes, gets NULL, reads *NULL and then skips an empty loop), so keep one
++        // zero-filled page mapped there instead of failing with "Invalid memory access; address: 0".
++        engine.mem_map(0, 0x1000);
+ 
+         let profile = profile.map(|callback| ProfileState {
+             samples: BTreeMap::new(),
+@@ -841,6 +847,28 @@ impl ByteWrite for ArmCore {
+     }
+ }
+ 
++impl GuestMemory for ArmCore {
++    fn data_ranges(&self) -> Result<Vec<Range<u32>>> {
++        // A title's image is loaded below the heap; what is mapped above it belongs to the runtime.
++        let mut ranges: Vec<Range<u32>> = Vec::new();
++        {
++            let mapped = self.inner.lock().engine.mapped_ranges();
++            for page in (0..HEAP_BASE).step_by(DATA_RANGE_STEP as usize) {
++                if !mapped.iter().any(|range| range.contains(&u64::from(page))) {
++                    continue;
++                }
++                match ranges.last_mut() {
++                    Some(last) if last.end == page => last.end += DATA_RANGE_STEP,
++                    _ => ranges.push(page..page + DATA_RANGE_STEP),
++                }
++            }
++        }
++        ranges.extend(Allocator::used_ranges(self)?);
++
++        Ok(ranges)
++    }
++}
++
+ pub trait RunFunctionResult<R> {
+     fn get(core: &ArmCore) -> R;
+ }
+diff --git a/wie-core-arm/src/engine/arm32_cpu.rs b/wie-core-arm/src/engine/arm32_cpu.rs
+index 691f2301..036c958e 100644
+--- a/wie-core-arm/src/engine/arm32_cpu.rs
++++ b/wie-core-arm/src/engine/arm32_cpu.rs
+@@ -91,12 +91,17 @@ impl Arm32CpuEngine {
+     }
+ }
+ 
++/// Loop instructions compiled code may run in one `run` call before the thread has to yield. Compiled code
++/// does not count toward `count`, so without this a guest busy-wait never lets another guest thread run.
++const COMPILED_LOOP_BUDGET: u32 = 200_000;
++
+ impl ArmEngine for Arm32CpuEngine {
+     fn run(&mut self, end: u32, count: u32) -> Result<EngineRunResult> {
+         if let Some(aot) = &mut self.aot {
+             aot.poll_recompilations();
+         }
+         let mut budget_consumed = 0;
++        let mut compiled_budget = COMPILED_LOOP_BUDGET;
+         let mut interpret_one = false;
+         let mut lookup_entry = true;
+         let stop_reason = loop {
+@@ -114,6 +119,10 @@ impl ArmEngine for Arm32CpuEngine {
+                 break EngineStopReason::End;
+             }
+ 
++            if compiled_budget == 0 {
++                budget_consumed = count;
++            }
++
+             if budget_consumed == count {
+                 break EngineStopReason::Yield;
+             }
+@@ -134,6 +143,7 @@ impl ArmEngine for Arm32CpuEngine {
+                         regs: core::array::from_fn(|index| self.cpu.reg_get(Mode::User, index as u8)),
+                         cpsr,
+                         end,
++                        budget: compiled_budget,
+                         ..RunFrame::default()
+                     };
+                     let result = {
+@@ -155,6 +165,8 @@ impl ArmEngine for Arm32CpuEngine {
+                         self.cpu.reg_set(Mode::User, index as u8, value);
+                     }
+                     self.cpu.reg_set(Mode::User, reg::CPSR, frame.cpsr);
++                    // Each entry costs at least one, so loops that bounce between regions also run out.
++                    compiled_budget = frame.budget.saturating_sub(1);
+                     if exit == CompiledExit::GuestFault {
+                         return Err(WieError::InvalidMemoryAccess(frame.fault_address));
+                     }
+diff --git a/wie-j2me/src/emulator.rs b/wie-j2me/src/emulator.rs
+index e069f08a..8cd99662 100644
+--- a/wie-j2me/src/emulator.rs
++++ b/wie-j2me/src/emulator.rs
+@@ -123,6 +123,7 @@ impl J2MESuite {
+ pub struct J2MEEmulator {
+     system: System,
+     jar_filename: String,
++    heap: wie_jvm_support::RustJavaHeap,
+ }
+ 
+ impl J2MEEmulator {
+@@ -155,6 +156,8 @@ impl J2MEEmulator {
+         let phone_number = options.phone_number.unwrap_or_else(|| DEFAULT_PHONE_NUMBER.into());
+         let encoding = options.j2me_encoding.unwrap_or_else(|| "ISO-8859-1".into());
+ 
++        let heap = wie_jvm_support::RustJavaHeap::default();
++        let heap_clone = heap.clone();
+         system.spawn(async move || {
+             Self::do_start(
+                 &system_clone,
+@@ -163,12 +166,11 @@ impl J2MEEmulator {
+                 descriptor.properties,
+                 descriptor.main_class_name,
+                 &phone_number,
+-                &encoding,
+-            )
++                &encoding, &heap_clone)
+             .await
+         });
+ 
+-        Ok(J2MEEmulator { system, jar_filename })
++        Ok(J2MEEmulator { system, jar_filename, heap })
+     }
+ 
+     #[tracing::instrument(name = "start", skip_all)]
+@@ -179,8 +181,7 @@ impl J2MEEmulator {
+         properties: BTreeMap<String, String>,
+         main_class_name: String,
+         phone_number: &str,
+-        encoding: &str,
+-    ) -> Result<()> {
++        encoding: &str, heap: &wie_jvm_support::RustJavaHeap) -> Result<()> {
+         let properties = properties
+             .into_iter()
+             .map(|(k, v)| (format!("wie.appProperty.{k}"), v))
+@@ -201,6 +202,7 @@ impl J2MEEmulator {
+ 
+         let protos = [wie_midp::get_protos().into(), vendor_protos, wie_m3g::get_protos().into()];
+         let jvm = JvmSupport::new_jvm(system, Some(&jar_filename), Box::new(protos), &properties, RustJavaJvmImplementation).await?;
++        heap.attach(&jvm);
+         if let Err(error) = Canvas::set_key_codes(
+             &jvm,
+             [
+@@ -258,6 +260,10 @@ impl Emulator for J2MEEmulator {
+         false
+     }
+ 
++    fn java_heap(&self) -> Option<&dyn wie_backend::JavaHeap> {
++        Some(&self.heap)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }
+diff --git a/wie-jvm-support/src/heap.rs b/wie-jvm-support/src/heap.rs
+new file mode 100644
+index 00000000..c8fbf4ee
+--- /dev/null
++++ b/wie-jvm-support/src/heap.rs
+@@ -0,0 +1,228 @@
++use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
++
++use jvm::{ClassDefinition, ClassInstance, Field, JavaValue, Jvm};
++use jvm_types::FieldAccessFlags;
++
++use wie_backend::{HeapSlot, JavaHeap};
++use wie_util::{Result, WieError};
++
++/// The heap of a RustJava VM, read and written through the VM's own objects and classes. An
++/// emulator holds one from its start and attaches the VM once the title's VM is up; clones share it.
++#[derive(Clone, Default)]
++pub struct RustJavaHeap {
++    jvm: Arc<spin::Mutex<Option<Jvm>>>,
++}
++
++impl RustJavaHeap {
++    pub fn attach(&self, jvm: &Jvm) {
++        *self.jvm.lock() = Some(jvm.clone());
++    }
++
++    fn jvm(&self) -> Option<Jvm> {
++        self.jvm.lock().clone()
++    }
++
++    /// The integer fields of `definition` that `is_static` selects, in declaration order.
++    fn integer_fields(definition: &dyn ClassDefinition, is_static: bool) -> Vec<(Arc<dyn Field>, u8)> {
++        definition
++            .fields()
++            .into_iter()
++            .filter(|field| field.access_flags().contains(FieldAccessFlags::STATIC) == is_static)
++            .filter_map(|field| {
++                let descriptor = *field.descriptor().as_bytes().first()?;
++                is_integer(descriptor).then_some((field, descriptor))
++            })
++            .collect()
++    }
++
++    /// The integer instance fields of `instance`, from its own class up to `java/lang/Object`.
++    fn instance_fields(jvm: &Jvm, instance: &dyn ClassInstance) -> Vec<(Arc<dyn Field>, u8)> {
++        let mut fields = Vec::new();
++        let mut definition = Some(instance.class_definition());
++        while let Some(current) = definition {
++            fields.extend(Self::integer_fields(&*current, false));
++            definition = current
++                .super_class_name()
++                .and_then(|name| jvm.get_class(&name))
++                .map(|class| class.definition);
++        }
++
++        fields
++    }
++
++    /// The position of the object with `identity` in `objects`, which are in identity order.
++    fn object(objects: &[Arc<dyn ClassInstance>], identity: usize) -> Option<usize> {
++        objects.binary_search_by_key(&identity, |object| object.identity()).ok()
++    }
++
++    fn get(jvm: &Jvm, objects: &[Arc<dyn ClassInstance>], slot: &HeapSlot) -> Result<Option<i64>> {
++        let value = match slot {
++            HeapSlot::Static { class, index } => {
++                let Some(class) = jvm.get_class(class) else { return Ok(None) };
++                let fields = Self::integer_fields(&*class.definition, true);
++                let Some((field, _)) = fields.get(*index as usize) else {
++                    return Ok(None);
++                };
++                class.definition.get_static_field(&**field).map_err(java_error)?
++            }
++            HeapSlot::Object { identity, index } => {
++                let Some(position) = Self::object(objects, *identity) else {
++                    return Ok(None);
++                };
++                let object = &objects[position];
++                if let Some(array) = object.as_array_instance() {
++                    if *index as usize >= array.length() {
++                        return Ok(None);
++                    }
++                    array.load(*index as usize, 1).map_err(java_error)?.remove(0)
++                } else {
++                    let fields = Self::instance_fields(jvm, &**object);
++                    let Some((field, _)) = fields.get(*index as usize) else {
++                        return Ok(None);
++                    };
++                    object.get_field(&**field).map_err(java_error)?
++                }
++            }
++        };
++
++        Ok(integer(&value).map(|(_, value)| value))
++    }
++}
++
++impl JavaHeap for RustJavaHeap {
++    fn visit_integers(&self, visit: &mut dyn FnMut(HeapSlot, u8, i64)) -> Result<()> {
++        let Some(jvm) = self.jvm() else { return Ok(()) };
++        for name in jvm.class_names() {
++            let Some(class) = jvm.get_class(&name) else { continue };
++            for (index, (field, descriptor)) in Self::integer_fields(&*class.definition, true).into_iter().enumerate() {
++                let value = class.definition.get_static_field(&*field).map_err(java_error)?;
++                if let Some((_, value)) = integer(&value) {
++                    visit(
++                        HeapSlot::Static {
++                            class: name.clone(),
++                            index: index as u32,
++                        },
++                        descriptor,
++                        value,
++                    );
++                }
++            }
++        }
++
++        for object in jvm.heap_objects() {
++            let identity = object.identity();
++            if let Some(array) = object.as_array_instance() {
++                for (index, value) in array.load(0, array.length()).map_err(java_error)?.iter().enumerate() {
++                    // An array holds one element type, so one non-integer element skips it whole.
++                    let Some((descriptor, value)) = integer(value) else { break };
++                    visit(
++                        HeapSlot::Object {
++                            identity,
++                            index: index as u32,
++                        },
++                        descriptor,
++                        value,
++                    );
++                }
++            } else {
++                for (index, (field, descriptor)) in Self::instance_fields(&jvm, &*object).into_iter().enumerate() {
++                    if let Some((_, value)) = integer(&object.get_field(&*field).map_err(java_error)?) {
++                        visit(
++                            HeapSlot::Object {
++                                identity,
++                                index: index as u32,
++                            },
++                            descriptor,
++                            value,
++                        );
++                    }
++                }
++            }
++        }
++
++        Ok(())
++    }
++
++    fn get_integers(&self, slots: &[HeapSlot]) -> Result<Vec<Option<i64>>> {
++        let Some(jvm) = self.jvm() else { return Ok(vec![None; slots.len()]) };
++        let objects = jvm.heap_objects();
++
++        slots.iter().map(|slot| Self::get(&jvm, &objects, slot)).collect()
++    }
++
++    fn put_integer(&self, slot: &HeapSlot, value: i64) -> Result<bool> {
++        let Some(jvm) = self.jvm() else { return Ok(false) };
++        match slot {
++            HeapSlot::Static { class, index } => {
++                let Some(class) = jvm.get_class(class) else { return Ok(false) };
++                let fields = Self::integer_fields(&*class.definition, true);
++                let Some((field, descriptor)) = fields.get(*index as usize) else {
++                    return Ok(false);
++                };
++                class
++                    .definition
++                    .put_static_field(&**field, java_value(*descriptor, value))
++                    .map_err(java_error)?;
++            }
++            HeapSlot::Object { identity, index } => {
++                let objects = jvm.heap_objects();
++                let Some(position) = Self::object(&objects, *identity) else {
++                    return Ok(false);
++                };
++                let object = objects[position].clone();
++                if let Some(array) = object.as_array_instance() {
++                    if *index as usize >= array.length() {
++                        return Ok(false);
++                    }
++                    let Some((descriptor, _)) = integer(&array.load(*index as usize, 1).map_err(java_error)?[0]) else {
++                        return Ok(false);
++                    };
++                    array
++                        .store(*index as usize, Box::new([java_value(descriptor, value)]))
++                        .map_err(java_error)?;
++                } else {
++                    let fields = Self::instance_fields(&jvm, &*object);
++                    let Some((field, descriptor)) = fields.get(*index as usize) else {
++                        return Ok(false);
++                    };
++                    object.put_field(&**field, java_value(*descriptor, value)).map_err(java_error)?;
++                }
++            }
++        }
++
++        Ok(true)
++    }
++}
++
++fn is_integer(descriptor: u8) -> bool {
++    matches!(descriptor, b'Z' | b'B' | b'C' | b'S' | b'I' | b'J')
++}
++
++/// The descriptor character and value of an integer.
++fn integer(value: &JavaValue) -> Option<(u8, i64)> {
++    Some(match value {
++        JavaValue::Boolean(x) => (b'Z', i64::from(*x)),
++        JavaValue::Byte(x) => (b'B', i64::from(*x)),
++        JavaValue::Char(x) => (b'C', i64::from(*x)),
++        JavaValue::Short(x) => (b'S', i64::from(*x)),
++        JavaValue::Int(x) => (b'I', i64::from(*x)),
++        JavaValue::Long(x) => (b'J', *x),
++        _ => return None,
++    })
++}
++
++fn java_value(descriptor: u8, value: i64) -> JavaValue {
++    match descriptor {
++        b'Z' => JavaValue::Boolean(value != 0),
++        b'B' => JavaValue::Byte(value as i8),
++        b'C' => JavaValue::Char(value as u16),
++        b'S' => JavaValue::Short(value as i16),
++        b'J' => JavaValue::Long(value),
++        _ => JavaValue::Int(value as i32),
++    }
++}
++
++fn java_error(error: jvm::JavaError) -> WieError {
++    WieError::FatalError(alloc::format!("{error:?}"))
++}
++
+diff --git a/wie-jvm-support/src/lib.rs b/wie-jvm-support/src/lib.rs
+index a394e4c1..227b249e 100644
+--- a/wie-jvm-support/src/lib.rs
++++ b/wie-jvm-support/src/lib.rs
+@@ -1,6 +1,7 @@
+ #![no_std]
+ extern crate alloc;
+ 
++mod heap;
+ mod context;
+ mod jvm_implementation;
+ pub mod native;
+@@ -17,6 +18,7 @@ use rustjava_runtime::Runtime;
+ use wie_backend::System;
+ use wie_util::{Result, WieError};
+ 
++pub use heap::RustJavaHeap;
+ pub use context::{WieJavaClassProto, WieJvmContext};
+ pub use jvm_implementation::{JvmImplementation, RustJavaJvmImplementation};
+ use runtime::JvmRuntime;
+diff --git a/wie-ktf/src/emulator.rs b/wie-ktf/src/emulator.rs
+index 28619c88..abcfbfd1 100644
+--- a/wie-ktf/src/emulator.rs
++++ b/wie-ktf/src/emulator.rs
+@@ -211,6 +211,10 @@ impl Emulator for KtfEmulator {
+         self.core.is_preparing()
+     }
+ 
++    fn memory(&mut self) -> Option<&mut dyn wie_backend::GuestMemory> {
++        Some(&mut self.core)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }
+diff --git a/wie-ktf/src/runtime/wipi_c/method_table.rs b/wie-ktf/src/runtime/wipi_c/method_table.rs
+index dc01ef6b..04be7228 100644
+--- a/wie-ktf/src/runtime/wipi_c/method_table.rs
++++ b/wie-ktf/src/runtime/wipi_c/method_table.rs
+@@ -303,21 +303,6 @@ pub fn get_media_method_table() -> Vec<WIPICMethodBody> {
+     ]
+ }
+ 
+-async fn net_reserved1(_: &mut dyn WIPICContext, fd: i32, address: u32, port: u32, a3: u32, cb: u32, param: u32) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netReserved1({fd}, {address:#x}, {port}, {a3:#x}, {cb:#x}, {param:#x})");
+-    Err(WIPICError::Error.into())
+-}
+-
+-async fn net_reserved2(_: &mut dyn WIPICContext, fd: i32, buffer: u32, length: i32) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netReserved2({fd}, {buffer:#x}, {length})");
+-    Err(WIPICError::Error.into())
+-}
+-
+-async fn net_reserved3(_: &mut dyn WIPICContext, fd: i32, buffer: u32, length: i32) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netReserved3({fd}, {buffer:#x}, {length})");
+-    Err(WIPICError::Error.into())
+-}
+-
+ async fn net_reserved4(_: &mut dyn WIPICContext, fd: i32) -> Result<()> {
+     tracing::warn!("stub MC_netReserved4({fd})");
+     Ok(())
+@@ -328,8 +313,16 @@ async fn net_reserved5(_: &mut dyn WIPICContext, address: u32) -> WIPICMethodRes
+     Err(WIPICError::Error.into())
+ }
+ 
++fn gen_net_ext_stub(slot: u32) -> WIPICMethodBody {
++    let body = move |_: &mut dyn WIPICContext, a0: WIPICWord, a1: WIPICWord, a2: WIPICWord, a3: WIPICWord| async move {
++        tracing::warn!("vnet: stub net slot {slot}({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}) -> 0");
++        Ok::<i32, WieError>(0)
++    };
++    body.into_body()
++}
++
+ pub fn get_net_method_table() -> Vec<WIPICMethodBody> {
+-    vec![
++    let mut table = vec![
+         net::connect.into_body(),
+         net::close.into_body(),
+         net::socket.into_body(),
+@@ -337,32 +330,32 @@ pub fn get_net_method_table() -> Vec<WIPICMethodBody> {
+         net::socket_write.into_body(),
+         net::socket_read.into_body(),
+         net::socket_close.into_body(),
+-        gen_stub(7, "MC_netSocketBind"),
+-        gen_stub(8, "MC_netGetMaxPacketLength"),
+-        net::socket_send_to.into_body(),
+-        net::socket_rcv_from.into_body(),
++        net::socket_bind.into_body(),
++        net::get_max_packet_length.into_body(),
++        net::socket_write.into_body(),
++        net::socket_read.into_body(),
+         net::get_host_addr.into_body(),
+-        gen_stub(12, "MC_netSocketAccept"),
++        gen_net_ext_stub(12),
+         net::set_read_callback.into_body(),
+         net::set_write_callback.into_body(),
+         net::http_open.into_body(),
+         net::http_connect.into_body(),
+-        gen_stub(17, "MC_netHttpSetRequestMethod"),
+-        gen_stub(18, "MC_netHttpGetRequestMethod"),
+-        gen_stub(19, "MC_netHttpSetRequestProperty"),
+-        gen_stub(20, "MC_netHttpGetRequestProperty"),
+-        gen_stub(21, "MC_netHttpSetProxy"),
+-        gen_stub(22, "MC_netHttpGetProxy"),
+-        gen_stub(23, "MC_netHttpGetResponseCode"),
+-        gen_stub(24, "MC_netHttpGetResponseMessage"),
+-        gen_stub(25, "MC_netHttpGetHeaderField"),
+-        gen_stub(26, "MC_netHttpGetLength"),
+-        gen_stub(27, "MC_netHttpGetType"),
+-        gen_stub(28, "MC_netHttpGetEncoding"),
++        net::http_set_request_method.into_body(),
++        net::http_get_request_method.into_body(),
++        net::http_set_request_property.into_body(),
++        net::http_get_request_property.into_body(),
++        net::http_set_proxy.into_body(),
++        net::http_get_proxy.into_body(),
++        net::http_get_response_code.into_body(),
++        net::http_get_response_message.into_body(),
++        net::http_get_header_field.into_body(),
++        net::http_get_length.into_body(),
++        net::http_get_type.into_body(),
++        net::http_get_encoding.into_body(),
+         net::http_close.into_body(),
+-        net_reserved1.into_body(),
+-        net_reserved2.into_body(),
+-        net_reserved3.into_body(),
++        net::reserved1.into_body(),
++        net::reserved2.into_body(),
++        net::reserved3.into_body(),
+         net_reserved4.into_body(),
+         net_reserved5.into_body(),
+         gen_stub(35, "MC_netReserved6"),
+@@ -373,7 +366,12 @@ pub fn get_net_method_table() -> Vec<WIPICMethodBody> {
+         gen_stub(40, "MC_netReserved11"),
+         gen_stub(41, "MC_netReserved12"),
+         gen_stub(42, "MC_netReserved13"),
+-    ]
++    ];
++    // 旧版同样补到 64 项：游戏调用扩展槽位时返回 0，避免崩溃
++    for slot in table.len() as u32..64 {
++        table.push(gen_net_ext_stub(slot));
++    }
++    table
+ }
+ 
+ pub fn get_phone_method_table() -> Vec<WIPICMethodBody> {
+@@ -670,8 +668,8 @@ pub fn get_mn_method_table() -> Vec<WIPICMethodBody> {
+         net::socket_connect.into_body(),
+         net::socket_write.into_body(),
+         net::socket_read.into_body(),
+-        net::socket_send_to.into_body(),
+-        net::socket_rcv_from.into_body(),
++        net::socket_write.into_body(),
++        net::socket_read.into_body(),
+         net::set_write_callback.into_body(),
+         net::set_read_callback.into_body(),
+         net::socket_close.into_body(),
+@@ -771,9 +769,9 @@ pub fn get_mn_method_table() -> Vec<WIPICMethodBody> {
+         gen_unk_stub(WIPICTableId::Mn as u32, 221),
+         gen_unk_stub(WIPICTableId::Mn as u32, 222),
+         gen_unk_stub(WIPICTableId::Mn as u32, 223),
+-        net_reserved1.into_body(),
+-        net_reserved2.into_body(),
+-        net_reserved3.into_body(),
++        net::reserved1.into_body(),
++        net::reserved2.into_body(),
++        net::reserved3.into_body(),
+         gen_unk_stub(WIPICTableId::Mn as u32, 227),
+         media::clip_get_volume.into_body(),
+         media::clip_set_volume.into_body(),
+@@ -802,6 +800,11 @@ pub fn get_stub_method_table(interface: WIPICWord) -> Vec<WIPICMethodBody> {
+     (0..64).map(|_| gen_stub(interface, "stub")).collect::<Vec<_>>()
+ }
+ 
++async fn knl_send_message_ok(_: &mut dyn WIPICContext, a0: WIPICWord, a1: WIPICWord, a2: WIPICWord) -> Result<i32> {
++    tracing::info!("vnet: OEMC_knlSendMessage({a0:#x}, {a1:#x}, {a2:#x}) -> 0");
++    Ok(0)
++}
++
+ pub fn get_method_body(table_id: WIPICTableId, function_id: u16) -> Option<WIPICMethodBody> {
+     match table_id {
+         WIPICTableId::Kernel => match WIPICKernelMethodId::try_from(function_id).ok()? {
+@@ -849,7 +852,7 @@ pub fn get_method_body(table_id: WIPICTableId, function_id: u16) -> Option<WIPIC
+             WIPICKernelMethodId::Reserved9 => Some(gen_stub(41, "MC_knlReserved9")),
+             WIPICKernelMethodId::Reserved10 => Some(gen_stub(42, "MC_knlReserved10")),
+             WIPICKernelMethodId::Reserved11 => Some(gen_stub(43, "MC_knlReserved11")),
+-            WIPICKernelMethodId::SendMessage => Some(gen_stub(44, "OEMC_knlSendMessage")),
++            WIPICKernelMethodId::SendMessage => Some(knl_send_message_ok.into_body()),
+             WIPICKernelMethodId::SetTimerEx => Some(gen_stub(45, "OEMC_knlSetTimerEx")),
+             WIPICKernelMethodId::GetSystemState => Some(gen_stub(46, "OEMC_knlGetSystemState")),
+             WIPICKernelMethodId::CreateSystemProgressBar => Some(gen_stub(47, "OEMC_knlCreateSystemProgressBar")),
+diff --git a/wie-lgt/src/emulator.rs b/wie-lgt/src/emulator.rs
+index 594a2d31..f49bfe18 100644
+--- a/wie-lgt/src/emulator.rs
++++ b/wie-lgt/src/emulator.rs
+@@ -213,6 +213,10 @@ impl Emulator for LgtEmulator {
+         self.core.is_preparing()
+     }
+ 
++    fn memory(&mut self) -> Option<&mut dyn wie_backend::GuestMemory> {
++        Some(&mut self.core)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }
+diff --git a/wie-lgt/src/runtime.rs b/wie-lgt/src/runtime.rs
+index 7c989c6d..adbc007b 100644
+--- a/wie-lgt/src/runtime.rs
++++ b/wie-lgt/src/runtime.rs
+@@ -1,4 +1,5 @@
+ mod globals;
++mod game_rules;
+ pub mod init;
+ mod java;
+ mod stdlib;
+diff --git a/wie-lgt/src/runtime/game_rules.rs b/wie-lgt/src/runtime/game_rules.rs
+new file mode 100644
+index 00000000..6bb8b0db
+--- /dev/null
++++ b/wie-lgt/src/runtime/game_rules.rs
+@@ -0,0 +1,568 @@
++//! 游戏专属文字替换：规则来自 Game_translate_profile/<游戏>/<游戏>_Code.txt，这里不写死任何游戏。
++//! 三种规则：[draw] 整句画字函数（改字面量池里的函数指针）、[dialog] 逐字打字的对话函数（整段接管）、
++//! [line] Thumb 里“画一行”的调用点。所有 check 指纹都对得上才会改游戏内存。
++
++use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
++use core::sync::atomic::{AtomicU32, Ordering};
++use spin::Mutex;
++
++use encoding_rs::EUC_KR;
++
++use jvm::Jvm;
++use wipi_types::wipic::WIPICIndirectPtr;
++use wie_backend::System;
++use wie_backend::canvas::{Color, Font, GAME_PROFILE, GAME_TEXT_ENABLED, hook_translation, string_width};
++use wie_core_arm::{ArmCore, EmulatedFunction, ResultWriter, SvcId};
++use wie_util::{ByteRead, ByteWrite, Result, read_generic};
++
++use super::wipi_c::{
++    context::LgtWIPICContext,
++    graphics::{draw_replacement_at, draw_replacement_row},
++};
++
++const DRAW_CATEGORY: u32 = 0x30;
++const LINE_CATEGORY: u32 = 0x48;
++const DIALOG_CATEGORY: u32 = 0x60;
++/// 每种规则最多几段
++const MAX_RULES: u32 = 16;
++
++static LOGGED: AtomicU32 = AtomicU32::new(0);
++
++/// 一段 `key = value`
++#[derive(Default)]
++struct Section {
++    kind: String,
++    values: Vec<(String, String)>,
++}
++
++fn number(s: &str) -> Option<u32> {
++    let s = s.trim();
++    match s.strip_prefix("0x") {
++        Some(hex) => u32::from_str_radix(hex, 16).ok(),
++        None => s.parse().ok(),
++    }
++}
++
++impl Section {
++    fn text(&self, key: &str) -> Option<&str> {
++        self.values.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
++    }
++    fn get(&self, key: &str) -> Option<u32> {
++        self.text(key).and_then(number)
++    }
++    fn or(&self, key: &str, default: u32) -> u32 {
++        self.get(key).unwrap_or(default)
++    }
++    fn list(&self, key: &str) -> Vec<u32> {
++        self.text(key).map(|v| v.split(',').filter_map(number).collect()).unwrap_or_default()
++    }
++}
++
++/// 第一个元素是文件开头的全局段
++fn parse(text: &str) -> Vec<Section> {
++    let mut sections = alloc::vec![Section::default()];
++    for line in text.lines() {
++        let line = line.trim_start_matches('\u{feff}').split('#').next().unwrap_or("").trim();
++        if let Some(kind) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
++            sections.push(Section { kind: kind.trim().into(), values: Vec::new() });
++        } else if let Some((key, value)) = line.split_once('=')
++            && let Some(section) = sections.last_mut()
++        {
++            section.values.push((key.trim().into(), value.trim().into()));
++        }
++    }
++    sections
++}
++
++/// `check = 地址: 字节 字节 ...`。没有任何 check 的文件视为无效，避免改坏别的游戏
++fn matches(core: &ArmCore, global: &Section) -> bool {
++    let mut checked = 0;
++    for (_, value) in global.values.iter().filter(|(k, _)| k == "check") {
++        let Some((address, bytes)) = value.split_once(':') else { return false };
++        let Some(address) = number(address) else { return false };
++        for (i, expected) in bytes.split_whitespace().enumerate() {
++            let mut byte = [0; 1];
++            if core.read_bytes(address.wrapping_add(i as u32), &mut byte).is_err() || u8::from_str_radix(expected, 16) != Ok(byte[0]) {
++                return false;
++            }
++            checked += 1;
++        }
++    }
++    checked >= 4
++}
++
++struct Rule {
++    global: Arc<Section>,
++    own: Section,
++}
++
++type Context = (System, Jvm, Arc<Rule>);
++
++pub fn install(core: &mut ArmCore, system: &System, jvm: &Jvm) -> Result<()> {
++    let text = GAME_PROFILE.lock().clone();
++    if text.is_empty() {
++        return Ok(());
++    }
++    let mut sections = parse(&text).into_iter();
++    let global = Arc::new(sections.next().unwrap_or_default());
++    if !matches(core, &global) {
++        tracing::warn!("GAMETEXT profile: check 指纹与游戏不符（或没有 check），未启用");
++        return Ok(());
++    }
++
++    let (mut draws, mut dialogs, mut lines) = (0, 0, 0);
++    for own in sections {
++        let rule = Arc::new(Rule { global: global.clone(), own });
++        let context = (system.clone(), jvm.clone(), rule.clone());
++        let own = &rule.own;
++        let Some(function) = own.get("function") else {
++            tracing::warn!("GAMETEXT profile: [{}] 缺少 function", own.kind);
++            continue;
++        };
++        match own.kind.as_str() {
++            "draw" if draws < MAX_RULES => {
++                core.register_svc_handler(DRAW_CATEGORY + draws, handle_draw, &context)?;
++                let stub = core.make_svc_stub(DRAW_CATEGORY + draws, 0u32)?;
++                let range: Vec<u32> = own.text("scan").map(|v| v.split('-').filter_map(number).collect()).unwrap_or_default();
++                let skip = own.list("skip");
++                let mut patched = 0;
++                if let [start, end] = range[..] {
++                    let mut address = start;
++                    while address < end && end - address >= 4 {
++                        let value: u32 = read_generic(core, address)?;
++                        if value == function && !skip.contains(&address) {
++                            core.write_bytes(address, &stub.to_le_bytes())?;
++                            patched += 1;
++                        }
++                        address += 4;
++                    }
++                }
++                tracing::info!("GAMETEXT profile [draw] {function:#x}: {patched} literals");
++                draws += 1;
++            }
++            "dialog" if dialogs < MAX_RULES => {
++                core.register_svc_handler(DIALOG_CATEGORY + dialogs, handle_dialog, &context)?;
++                let stub = core.make_svc_stub(DIALOG_CATEGORY + dialogs, 0u32)?;
++                let mut patched = 0;
++                for literal in own.list("callers") {
++                    let value: u32 = read_generic(core, literal)?;
++                    if value == function {
++                        core.write_bytes(literal, &stub.to_le_bytes())?;
++                        patched += 1;
++                    }
++                }
++                tracing::info!("GAMETEXT profile [dialog] {function:#x}: {patched} literals");
++                dialogs += 1;
++            }
++            "line" if lines < MAX_RULES => {
++                let Some(call_site) = own.get("call_site") else { continue };
++                core.register_svc_handler(LINE_CATEGORY + lines, handle_line, &context)?;
++                // svc #n; nop（替换一条 4 字节的 Thumb bl）
++                core.write_bytes(call_site, &[(LINE_CATEGORY + lines) as u8, 0xdf, 0xc0, 0x46])?;
++                tracing::info!("GAMETEXT profile [line] {call_site:#x}");
++                lines += 1;
++            }
++            kind => tracing::warn!("GAMETEXT profile: 不认识的段 [{kind}]"),
++        }
++    }
++    Ok(())
++}
++
++/// 读游戏字符串。encoding = cp949（默认）或 utf16
++fn read_text(core: &ArmCore, address: u32, utf16: bool) -> Result<(String, u32)> {
++    if utf16 {
++        let mut units = Vec::new();
++        for i in 0..1024 {
++            let mut unit = [0; 2];
++            core.read_bytes(address + i * 2, &mut unit)?;
++            if unit == [0, 0] {
++                break;
++            }
++            units.push(u16::from_le_bytes(unit));
++        }
++        Ok((String::from_utf16_lossy(&units), units.len() as u32))
++    } else {
++        let mut bytes = Vec::new();
++        for i in 0..1024 {
++            let mut byte = [0; 1];
++            core.read_bytes(address + i, &mut byte)?;
++            if byte[0] == 0 {
++                break;
++            }
++            bytes.push(byte[0]);
++        }
++        Ok((EUC_KR.decode(&bytes).0.into_owned(), bytes.len() as u32))
++    }
++}
++
++fn is_utf16(rule: &Section) -> bool {
++    rule.text("encoding") == Some("utf16")
++}
++
++fn lookup(text: &str) -> Option<(String, Font)> {
++    if text.is_empty() || !GAME_TEXT_ENABLED.load(Ordering::Relaxed) {
++        return None;
++    }
++    let found = hook_translation(text);
++    if LOGGED.fetch_add(1, Ordering::Relaxed) < 200 {
++        tracing::info!("GAMETEXT profile hit={} text={text}", found.is_some());
++    }
++    match found {
++        Some((translated, Some(font))) => Some((translated, font)),
++        _ => None,
++    }
++}
++
++fn color(rgb: u32) -> Color {
++    Color {
++        a: 0xff,
++        r: (rgb >> 16) as u8,
++        g: (rgb >> 8) as u8,
++        b: rgb as u8,
++    }
++}
++
++/// 全局段里的屏幕描述：返回（宽, 高, 后备缓冲）
++fn screen(core: &ArmCore, global: &Section, context: u32) -> Result<Option<(i32, i32, u32)>> {
++    let base = global.or("screen", 0);
++    if base == 0 {
++        return Ok(None);
++    }
++    let width: i32 = read_generic(core, base + global.or("screen_width", 8))?;
++    let height: i32 = read_generic(core, base + global.or("screen_height", 0xc))?;
++    let buffers = global.list("screen_buffers");
++    let mut index = 0;
++    if let Some(flag) = global.get("buffer_flag") {
++        let mut byte = [0; 1];
++        core.read_bytes(context + flag, &mut byte)?;
++        index = (byte[0] == 1) as usize;
++    }
++    let Some(&offset) = buffers.get(index).or_else(|| buffers.first()) else { return Ok(None) };
++    let buffer: u32 = read_generic(core, base + offset)?;
++    let valid = (1..=1024).contains(&width) && (1..=1024).contains(&height) && buffer != 0;
++    Ok(valid.then_some((width, height, buffer)))
++}
++
++struct Jump(u32);
++
++impl ResultWriter<Jump> for Jump {
++    fn write(self, core: &mut ArmCore, _: u32) -> Result<()> {
++        core.set_next_pc(self.0)
++    }
++}
++
++async fn handle_draw(core: &mut ArmCore, context: &mut Context, _: SvcId) -> Result<Jump> {
++    EmulatedFunction::call(&draw_text, core, context).await
++}
++
++async fn draw_text(core: &mut ArmCore, (system, jvm, rule): &mut Context, _: u32, _: u32) -> Result<Jump> {
++    let (_, lr) = core.read_pc_lr()?;
++    let own = &rule.own;
++    let original_function = Jump(own.or("function", 0));
++    let address = core.read_param(own.or("text_param", 1) as usize)?;
++    if address == 0 {
++        return Ok(original_function);
++    }
++    let (original, _) = read_text(core, address, is_utf16(own))?;
++    let Some((translated, font)) = lookup(&original) else {
++        return Ok(original_function);
++    };
++
++    let ctx = core.read_param(own.or("context_param", 0) as usize)?;
++    let Some((width, _, buffer)) = screen(core, &rule.global, ctx)? else {
++        tracing::warn!("GAMETEXT profile: screen 设置不对");
++        return Ok(original_function);
++    };
++    let x = core.read_param(own.or("x_param", 2) as usize)? as i32;
++    let y = core.read_param(own.or("y_param", 3) as usize)? as i32;
++    let flags = match own.get("align_param") {
++        Some(i) => core.read_param(i as usize)?,
++        None => 0,
++    };
++    // color_params = R, G, B 三个参数的序号；color_param = 单个 0xRRGGBB 参数
++    let channels = <[u32; 3]>::try_from(own.list("color_params"));
++    let rgb = match (channels, own.get("color_param")) {
++        (Ok([r, g, b]), _) => {
++            let mut channel = |i: u32| core.read_param(i as usize).map(|v| v & 0xff);
++            (channel(r)? << 16) | (channel(g)? << 8) | channel(b)?
++        }
++        (_, Some(i)) => core.read_param(i as usize)?,
++        // color_globals = 游戏存当前颜色 R, G, B 的三个内存地址
++        _ => match <[u32; 3]>::try_from(own.list("color_globals")) {
++            Ok([r, g, b]) => {
++                let channel = |a: u32| read_generic::<u32, _>(core, a).map(|v| v & 0xff);
++                (channel(r)? << 16) | (channel(g)? << 8) | channel(b)?
++            }
++            Err(_) => own.or("color", 0xffffff),
++        },
++    };
++
++    let mut size = rule.global.or("font_size", 11) as f32;
++    let mut text_width = string_width(&font, &translated, size);
++    // 原文大约占的宽度（韩文 11、半角 6 像素）：译文超出时缩小字号；短句至少给 120 像素
++    let original_width: u32 = original.chars().map(|c| if c.is_ascii() { 6 } else { 11 }).sum();
++    let limit = (original_width.max(120) as f32).min(width as f32);
++    // width_param：原函数会按这个宽度折行，译文也照样折行而不是缩小字号
++    let wrap_width = match own.get("width_param") {
++        Some(i) => core.read_param(i as usize)? as i32,
++        None => 0,
++    };
++    let lines = if (24..=width).contains(&wrap_width) {
++        let lines = wrap(&font, &translated, wrap_width as f32, size);
++        text_width = lines.iter().map(|l| string_width(&font, l, size)).fold(0.0, f32::max);
++        lines
++    } else if text_width > limit {
++        size = (size * limit / text_width).max(8.0);
++        text_width = string_width(&font, &translated, size);
++        alloc::vec![translated]
++    } else {
++        alloc::vec![translated]
++    };
++    let text_width = text_width as i32;
++    let has = |key: &str| flags & own.or(key, 0) != 0;
++    let mut left = x;
++    if has("align_center") {
++        left -= text_width / 2;
++    } else if has("align_right") {
++        left -= text_width;
++    }
++    left = left.min(width - text_width).max(0);
++    let mut top = y;
++    if has("align_vcenter") {
++        top -= size as i32 / 2;
++    } else if has("align_bottom") {
++        top -= size as i32;
++    }
++
++    let mut wipic = LgtWIPICContext::new(core.clone(), system.clone(), jvm.clone());
++    let line_height = own.or("line_height", size as u32 + 3) as i32;
++    for (i, line) in lines.into_iter().enumerate() {
++        let line_top = top + i as i32 * line_height;
++        draw_replacement_at(&mut wipic, WIPICIndirectPtr(buffer), font.clone(), line, left, line_top, color(rgb), size).await?;
++    }
++
++    Ok(Jump(lr))
++}
++
++async fn handle_dialog(core: &mut ArmCore, context: &mut Context, _: SvcId) -> Result<Jump> {
++    EmulatedFunction::call(&draw_dialog, core, context).await
++}
++
++/// 去掉控制码（换行码、颜色码＋1 位数字），返回（纯文本, 第一个颜色编号）
++fn strip_codes(text: &str, newline: &str, color_code: &str) -> (String, Option<u32>) {
++    let mut out = String::new();
++    let mut first = None;
++    let mut rest = text;
++    while let Some(c) = rest.chars().next() {
++        if !newline.is_empty() && rest.starts_with(newline) {
++            rest = &rest[newline.len()..];
++            if !out.ends_with(' ') {
++                out.push(' ');
++            }
++        } else if !color_code.is_empty() && rest.starts_with(color_code) {
++            let mut tail = rest[color_code.len()..].chars();
++            first = first.or(tail.next().and_then(|d| d.to_digit(10)));
++            rest = tail.as_str();
++        } else {
++            out.push(c);
++            rest = &rest[c.len_utf8()..];
++        }
++    }
++    (String::from(out.trim()), first)
++}
++
++/// 按对话框宽度折行。行尾放不下的标点留在本行
++fn wrap(font: &Font, text: &str, width: f32, size: f32) -> Vec<String> {
++    let mut lines = Vec::new();
++    let mut line = String::new();
++    for c in text.chars() {
++        if c == '\n' {
++            lines.push(core::mem::take(&mut line));
++            continue;
++        }
++        line.push(c);
++        if string_width(font, &line, size) > width && line.chars().count() > 1 && !"，。！？、：；）”’…,.!?)".contains(c) {
++            line.pop();
++            lines.push(core::mem::take(&mut line));
++            if c != ' ' {
++                line.push(c);
++            }
++        }
++    }
++    if !line.is_empty() {
++        lines.push(line);
++    }
++    lines
++}
++
++async fn draw_dialog(core: &mut ArmCore, (system, jvm, rule): &mut Context, state: u32, _: u32) -> Result<Jump> {
++    let (_, lr) = core.read_pc_lr()?;
++    let own = &rule.own;
++    let original_function = Jump(own.or("function", 0));
++    let address = core.read_param(own.or("text_param", 1) as usize)?;
++    if address == 0 {
++        return Ok(original_function);
++    }
++    let (raw, _) = read_text(core, address, is_utf16(own))?;
++    let (original, code) = strip_codes(&raw, own.text("newline_code").unwrap_or(""), own.text("color_code").unwrap_or(""));
++    let Some((translated, font)) = lookup(&original) else {
++        return Ok(original_function);
++    };
++
++    let short = |v: u32| v as u16 as i16 as i32;
++    let x = short(core.read_param(own.or("x_param", 2) as usize)?);
++    let y = short(core.read_param(own.or("y_param", 3) as usize)?);
++    let width = short(core.read_param(own.or("width_param", 4) as usize)?);
++    let line_height = short(core.read_param(own.or("line_height_param", 5) as usize)?).clamp(10, 40);
++    let Some((_, _, buffer)) = screen(core, &rule.global, own.or("context", 0))? else {
++        return Ok(original_function);
++    };
++    if width < 24 {
++        return Ok(original_function);
++    }
++
++    let palette: Vec<u32> = own
++        .text("colors")
++        .map(|v| v.split(',').filter_map(|c| u32::from_str_radix(c.trim(), 16).ok()).collect())
++        .unwrap_or_default();
++    let rgb = match code.and_then(|c| palette.get(c as usize)) {
++        Some(&c) => c,
++        None => match own.get("state_color") {
++            Some(offset) => read_generic(core, state + offset)?,
++            None => 0xffffff,
++        },
++    };
++
++    // 游戏原来这一页占几行就尽量压在几行里（最少 3 行），放不下再缩字号
++    let rows = (original.chars().map(|c| if c.is_ascii() { 6 } else { 12 }).sum::<i32>() / width + 1).max(3) as usize;
++    let mut size = rule.global.or("font_size", 11) as f32;
++    let mut lines = wrap(&font, &translated, width as f32, size);
++    while lines.len() > rows && size > 8.0 {
++        size -= 1.0;
++        lines = wrap(&font, &translated, width as f32, size);
++    }
++
++    let mut wipic = LgtWIPICContext::new(core.clone(), system.clone(), jvm.clone());
++    let count = lines.len();
++    let last_width = lines.last().map_or(0, |l| string_width(&font, l, size) as i32);
++    for (i, line) in lines.into_iter().enumerate() {
++        let top = y + i as i32 * line_height;
++        draw_replacement_at(&mut wipic, WIPICIndirectPtr(buffer), font.clone(), line, x, top, color(rgb), size).await?;
++    }
++
++    // 和原函数画完整句时一样：置“打字完成”标志、记下光标停在哪
++    if let Some(offset) = own.get("done_flag") {
++        core.write_bytes(state + offset, &[1])?;
++    }
++    if let Some(offset) = own.get("cursor_row") {
++        core.write_bytes(state + offset, &(count.saturating_sub(1).min(2) as u16).to_le_bytes())?;
++    }
++    if let Some(offset) = own.get("cursor_column") {
++        let column = (last_width.min(width) / own.or("column_width", 6).max(1) as i32) as u16;
++        core.write_bytes(state + offset, &column.to_le_bytes())?;
++    }
++
++    Ok(Jump(lr))
++}
++
++struct Return {
++    value: u32,
++    next: u32,
++}
++
++impl ResultWriter<Return> for Return {
++    fn write(self, core: &mut ArmCore, _: u32) -> Result<()> {
++        core.write_return_value(&[self.value])?;
++        core.set_next_pc(self.next | 1)
++    }
++}
++
++// 返回值必须是 Return：若返回 ()，框架会把 PC 改回旧的 LR
++async fn handle_line(core: &mut ArmCore, context: &mut Context, _: SvcId) -> Result<Return> {
++    EmulatedFunction::call(&draw_line, core, context).await
++}
++
++/// 去掉颜色控制码（前缀＋1 个字符）和换行
++fn plain(text: &str, color_prefix: Option<char>) -> Vec<char> {
++    let mut out = Vec::new();
++    let mut chars = text.chars();
++    while let Some(c) = chars.next() {
++        if Some(c) == color_prefix {
++            chars.next();
++        } else if c != '\n' && c != '\r' {
++            out.push(c);
++        }
++    }
++    out
++}
++
++/// 每句话的换行进度：原文里每一行的起点 -> 译文里对应的起点
++static ROWS: Mutex<(String, BTreeMap<u32, usize>)> = Mutex::new((String::new(), BTreeMap::new()));
++
++/// 原文从 `start` 画到 `next` 的这一行，应该显示译文的哪一段
++#[allow(clippy::too_many_arguments)]
++fn next_row(original: &str, chars: &[char], font: &Font, start: u32, next: u32, last: bool, width: f32, size: f32) -> String {
++    let mut rows = ROWS.lock();
++    if rows.0 != original {
++        rows.0 = original.into();
++        rows.1.clear();
++    }
++    let from = if start == 0 { 0 } else { rows.1.get(&start).copied().unwrap_or(chars.len()) };
++    let mut to = from;
++    let mut row = String::new();
++    while to < chars.len() {
++        row.push(chars[to]);
++        let punctuation = "，。！？、：；…”）》".contains(chars[to]);
++        if !last && !punctuation && string_width(font, &row, size) > width {
++            row.pop();
++            break;
++        }
++        to += 1;
++    }
++    rows.1.insert(next, to);
++    row
++}
++
++/// 原函数参数固定为 (text, end, start, x, y, width)，返回下一行起点
++async fn draw_line(core: &mut ArmCore, (system, jvm, rule): &mut Context, text: u32, end: u32) -> Result<Return> {
++    let (next, _) = core.read_pc_lr()?;
++    let own = &rule.own;
++    let function = own.or("function", 0) | 1;
++    let start = core.read_param(2)?;
++    let x = core.read_param(3)?;
++    let y = core.read_param(4)?;
++    let width = core.read_param(5)?;
++
++    let (original, length) = read_text(core, text, is_utf16(own))?;
++    let found = lookup(&original);
++
++    // 有译文时原函数画到屏幕外（保留游戏自己的换行/翻页进度）
++    let offscreen = own.or("offscreen", 2000);
++    let draw_y = if found.is_some() { y.wrapping_add(offscreen) } else { y };
++    let value: u32 = core.run_function(function, &[text, end, start, x, draw_y, width]).await?;
++
++    if let Some((translated, font)) = found {
++        let size = rule.global.or("font_size", 11) as f32;
++        let chars = plain(&translated, own.text("color_prefix").and_then(|s| s.chars().next()));
++        let row = next_row(&original, &chars, &font, start, value, value >= length, width as f32, size);
++        if !row.is_empty() {
++            let origin_x: i32 = read_generic(core, own.or("origin_x", 0))?;
++            let origin_y: i32 = read_generic(core, own.or("origin_y", 0))?;
++            let framebuffer: u32 = read_generic(core, own.or("framebuffer", 0))?;
++            let mut wipic = LgtWIPICContext::new(core.clone(), system.clone(), jvm.clone());
++            draw_replacement_row(
++                &mut wipic,
++                WIPICIndirectPtr(framebuffer),
++                own.or("graphics_context", 0),
++                Some(font),
++                row,
++                origin_x + x as i32,
++                origin_y + y as i32,
++                width as i32,
++            )
++            .await?;
++        }
++    }
++
++    Ok(Return { value, next })
++}
+diff --git a/wie-lgt/src/runtime/init.rs b/wie-lgt/src/runtime/init.rs
+index a542ace3..2233229c 100644
+--- a/wie-lgt/src/runtime/init.rs
++++ b/wie-lgt/src/runtime/init.rs
+@@ -76,6 +76,8 @@ pub async fn load_native(core: &mut ArmCore, system: &System, jvm: &Jvm, jar_pat
+     tracing::debug!("ptr_init_param_1: {ptr_init_param_1:#x}");
+     tracing::debug!("ptr_init_param_2: {ptr_init_param_2:#x}");
+ 
++    super::game_rules::install(core, system, jvm)?;
++
+     tracing::debug!("Calling entrypoint {entrypoint:#x}");
+     let _: () = core.run_function(entrypoint | 1, &[ptr_init_param_1, ptr_init_param_2, 0]).await?;
+ 
+diff --git a/wie-lgt/src/runtime/wipi_c.rs b/wie-lgt/src/runtime/wipi_c.rs
+index 4092fea0..95016698 100644
+--- a/wie-lgt/src/runtime/wipi_c.rs
++++ b/wie-lgt/src/runtime/wipi_c.rs
+@@ -1,6 +1,6 @@
+ use alloc::{string::ToString, vec};
+ 
+-mod context;
++pub(super) mod context;
+ pub(super) mod graphics;
+ mod uic;
+ 
+@@ -145,12 +145,12 @@ async fn handle_wipic_svc(core: &mut ArmCore, (system, jvm): &mut (System, Jvm),
+         WIPICSvcId::Close => net::close.into_body(),
+         WIPICSvcId::SocketClose => net::socket_close.into_body(),
+         WIPICSvcId::Socket => net::socket.into_body(),
+-        WIPICSvcId::UnkSocket => unk_socket.into_body(),
++        WIPICSvcId::UnkSocket => net::socket.into_body(),
+         WIPICSvcId::SocketConnect => net::socket_connect.into_body(),
+         WIPICSvcId::SocketWrite => net::socket_write.into_body(),
+         WIPICSvcId::SocketRead => net::socket_read.into_body(),
+-        WIPICSvcId::SocketSendTo => net::socket_send_to.into_body(),
+-        WIPICSvcId::SocketRcvFrom => net::socket_rcv_from.into_body(),
++        WIPICSvcId::SocketSendTo => net::socket_write.into_body(),
++        WIPICSvcId::SocketRcvFrom => net::socket_read.into_body(),
+         WIPICSvcId::GetHostAddr => net::get_host_addr.into_body(),
+         WIPICSvcId::SetReadCallback => net::set_read_callback.into_body(),
+         WIPICSvcId::SetWriteCallback => net::set_write_callback.into_body(),
+@@ -247,12 +247,6 @@ async fn clet_register(core: &mut ArmCore, (system, jvm): &mut (System, Jvm), fu
+     Ok(())
+ }
+ 
+-async fn unk_socket(_context: &mut dyn WIPICContext, domain: i32, socket_type: i32) -> SharedWIPICMethodResult<i32> {
+-    tracing::warn!("stub unk_socket({domain}, {socket_type})");
+-
+-    Err(WIPICError::Error.into())
+-}
+-
+ async fn unk2(context: &mut dyn WIPICContext) -> Result<u32> {
+     tracing::warn!("stub unk2");
+ 
+diff --git a/wie-lgt/src/runtime/wipi_c/graphics.rs b/wie-lgt/src/runtime/wipi_c/graphics.rs
+index 5ad854fb..88fb00ba 100644
+--- a/wie-lgt/src/runtime/wipi_c/graphics.rs
++++ b/wie-lgt/src/runtime/wipi_c/graphics.rs
+@@ -1536,3 +1536,74 @@ mod tests {
+         assert_eq!(normalized.foreground, 0xf800);
+     }
+ }
++
++/// Draws an already translated row at (x, y = top) in the colour of the graphics context, shrunk to fit `width`.
++#[allow(clippy::too_many_arguments)]
++pub async fn draw_replacement_row(
++    context: &mut dyn WIPICContext,
++    dst: WIPICIndirectPtr,
++    ptr_graphics: WIPICWord,
++    font: Option<wie_backend::canvas::Font>,
++    text: alloc::string::String,
++    x: i32,
++    y: i32,
++    width: i32,
++) -> Result<()> {
++    let resolved = resolve_framebuffer(context, dst)?;
++    let graphics = resolve_context(context, &resolved, ptr_graphics)?;
++    let color = resolved.framebuffer.pixel_to_color(graphics.foreground);
++    let font = font.unwrap_or_else(|| context.system().platform().font().clone());
++    let mut size = 11.0f32;
++    let needed = wie_backend::canvas::string_width(&font, &text, size);
++    if width > 0 && needed > width as f32 {
++        size = (size * width as f32 / needed).max(7.0);
++    }
++    resolved
++        .framebuffer
++        .draw(context, graphics.operation, move |canvas| {
++            use core::sync::atomic::Ordering;
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(true, Ordering::Relaxed);
++            canvas.draw_text_sized(
++                &font,
++                &text,
++                x.wrapping_add(graphics.translation_x),
++                y.wrapping_add(graphics.translation_y),
++                TextAlignment::Left,
++                color,
++                graphics.clip,
++                size,
++            );
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(false, Ordering::Relaxed);
++        })
++        .await
++}
++
++/// Draws an already translated, already aligned line with an explicit colour (titles that keep their own pen state).
++#[allow(clippy::too_many_arguments)]
++pub async fn draw_replacement_at(
++    context: &mut dyn WIPICContext,
++    dst: WIPICIndirectPtr,
++    font: wie_backend::canvas::Font,
++    text: alloc::string::String,
++    x: i32,
++    y: i32,
++    color: wie_backend::canvas::Color,
++    size: f32,
++) -> Result<()> {
++    let resolved = resolve_framebuffer(context, dst)?;
++    resolved
++        .framebuffer
++        .draw(context, PixelOperation::Alpha(255), move |canvas| {
++            use core::sync::atomic::Ordering;
++            let clip = Clip {
++                x: 0,
++                y: 0,
++                width: 1024,
++                height: 1024,
++            };
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(true, Ordering::Relaxed);
++            canvas.draw_text_sized(&font, &text, x, y, TextAlignment::Left, color, clip, size);
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(false, Ordering::Relaxed);
++        })
++        .await
++}
+diff --git a/wie-midp/src/classes/javax/microedition/io.rs b/wie-midp/src/classes/javax/microedition/io.rs
+index 581f628d..5cd3c483 100644
+--- a/wie-midp/src/classes/javax/microedition/io.rs
++++ b/wie-midp/src/classes/javax/microedition/io.rs
+@@ -1,12 +1,17 @@
++mod content_connection;
++mod http_connection;
++mod output_connection;
++mod socket_connection;
++mod stream_connection;
+ mod connection;
+ mod connection_not_found_exception;
+ mod connector;
+ mod input_connection;
+-mod output_connection;
+ mod push_registry;
+-mod stream_connection;
+ 
+ pub use self::{
+     connection::Connection, connection_not_found_exception::ConnectionNotFoundException, connector::Connector, input_connection::InputConnection,
+     output_connection::OutputConnection, push_registry::PushRegistry, stream_connection::StreamConnection,
+ };
++
++pub use self::{content_connection::ContentConnection, http_connection::HttpConnection, socket_connection::SocketConnection};
+diff --git a/wie-midp/src/classes/javax/microedition/io/connector.rs b/wie-midp/src/classes/javax/microedition/io/connector.rs
+index 579adcee..59d9e8b0 100644
+--- a/wie-midp/src/classes/javax/microedition/io/connector.rs
++++ b/wie-midp/src/classes/javax/microedition/io/connector.rs
+@@ -16,7 +16,7 @@ pub struct Connector;
+ #[java_methods]
+ impl Connector {
+     #[method(public, static)]
+-    async fn open(jvm: &Jvm, _: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<Connection>> {
++    async fn open(jvm: &Jvm, context: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<Connection>> {
+         tracing::warn!("stub javax.microedition.io.Connector::open({name:?})");
+ 
+         let url = JavaLangString::to_rust_string(jvm, &name).await?;
+@@ -28,33 +28,23 @@ impl Connector {
+                 .into());
+         }
+ 
+-        Err(jvm
+-            .exception("javax/microedition/io/ConnectionNotFoundException", "Unsupported protocol")
+-            .await)
++        Self::open_virtual(jvm, context, name).await
+     }
+ 
+     #[method(name = "open", public, static)]
+-    async fn open_with_mode(jvm: &Jvm, _: &mut WieJvmContext, name: ClassInstanceRef<String>, mode: i32) -> Result<ClassInstanceRef<Connection>> {
+-        tracing::warn!("stub javax.microedition.io.Connector::open({name:?}, {mode})");
+-
+-        Err(jvm
+-            .exception("javax/microedition/io/ConnectionNotFoundException", "Unsupported protocol")
+-            .await)
++    async fn open_with_mode(jvm: &Jvm, context: &mut WieJvmContext, name: ClassInstanceRef<String>, _mode: i32) -> Result<ClassInstanceRef<Connection>> {
++        Self::open(jvm, context, name).await
+     }
+ 
+     #[method(name = "open", public, static)]
+     async fn open_with_mode_and_timeouts(
+         jvm: &Jvm,
+-        _: &mut WieJvmContext,
++        context: &mut WieJvmContext,
+         name: ClassInstanceRef<String>,
+-        mode: i32,
+-        timeouts: bool,
++        _mode: i32,
++        _timeouts: bool,
+     ) -> Result<ClassInstanceRef<Connection>> {
+-        tracing::warn!("stub javax.microedition.io.Connector::open({name:?}, {mode}, {timeouts})");
+-
+-        Err(jvm
+-            .exception("javax/microedition/io/ConnectionNotFoundException", "Unsupported protocol")
+-            .await)
++        Self::open(jvm, context, name).await
+     }
+ 
+     #[method(public, static)]
+@@ -72,25 +62,42 @@ impl Connector {
+     }
+ 
+     #[method(public, static)]
+-    async fn open_output_stream(jvm: &Jvm, _: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<OutputStream>> {
+-        tracing::warn!("stub javax.microedition.io.Connector::openOutputStream({name:?})");
+-
+-        Err(jvm
+-            .exception("javax/microedition/io/ConnectionNotFoundException", "Unsupported protocol")
+-            .await)
++    async fn open_output_stream(jvm: &Jvm, context: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<OutputStream>> {
++        let connection = Self::open_virtual(jvm, context, name).await?;
++        jvm.invoke_virtual(&connection, "javax/microedition/io/OutputConnection", "openOutputStream", "()Ljava/io/OutputStream;", ())
++            .await
+     }
+ 
+     #[method(public, static)]
+-    async fn open_data_output_stream(jvm: &Jvm, _: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<DataOutputStream>> {
+-        tracing::warn!("stub javax.microedition.io.Connector::openDataOutputStream({name:?})");
+-
+-        Err(jvm
+-            .exception("javax/microedition/io/ConnectionNotFoundException", "Unsupported protocol")
+-            .await)
++    async fn open_data_output_stream(jvm: &Jvm, context: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<DataOutputStream>> {
++        let connection = Self::open_virtual(jvm, context, name).await?;
++        jvm.invoke_virtual(&connection, "javax/microedition/io/OutputConnection", "openDataOutputStream", "()Ljava/io/DataOutputStream;", ())
++            .await
+     }
+ }
+ 
+ impl Connector {
++    async fn open_virtual(jvm: &Jvm, context: &mut WieJvmContext, name: ClassInstanceRef<String>) -> Result<ClassInstanceRef<Connection>> {
++        if name.is_null() || !context.system().virtual_net().is_enabled() {
++            return Err(jvm
++                .exception("javax/microedition/io/ConnectionNotFoundException", "Unsupported protocol")
++                .await);
++        }
++        let url = JavaLangString::to_rust_string(jvm, &name).await?;
++        // file:// 等本地协议不归虚拟网络管
++        if url.starts_with("file:") || url.starts_with("resource:") {
++            return Err(jvm
++                .exception("javax/microedition/io/ConnectionNotFoundException", "Unsupported protocol")
++                .await);
++        }
++        tracing::info!("vnet: Connector::open({url})");
++
++        Ok(jvm
++            .new_class("net/wie/MidpVirtualHttpConnection", "(Ljava/lang/String;)V", (name,))
++            .await?
++            .into())
++    }
++
+     async fn open_stream<T: From<JavaValue>>(jvm: &Jvm, name: ClassInstanceRef<String>, method: &str, descriptor: &str) -> Result<T> {
+         let connection: ClassInstanceRef<Connection> = jvm
+             .invoke_static(
+@@ -128,6 +135,31 @@ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn opens_virtual_socket_connection() -> wie_util::Result<()> {
++        run_jvm_test_with_system(Box::new([]), Box::new(TestPlatform::new()), |_jvm, system| async move {
++            let jvm = JvmSupport::new_jvm(&system, None, Box::new([crate::get_protos().into()]), &[], RustJavaJvmImplementation)
++                .await
++                .unwrap();
++            system.virtual_net().set_enabled(true);
++
++            let name = JavaLangString::from_rust_string(&jvm, "socket://127.0.0.1:1").await?;
++            let connection: ClassInstanceRef<Connection> = jvm
++                .invoke_static(
++                    "javax/microedition/io/Connector",
++                    "open",
++                    "(Ljava/lang/String;)Ljavax/microedition/io/Connection;",
++                    (name,),
++                )
++                .await?;
++            for interface in ["HttpConnection", "SocketConnection", "StreamConnection", "OutputConnection"] {
++                assert!(jvm.is_instance(&**connection, &alloc::format!("javax/microedition/io/{interface}")));
++            }
++            let _: () = jvm.invoke_virtual(&connection, "javax/microedition/io/Connection", "close", "()V", ()).await?;
++            Ok(())
++        })
++    }
++
+     #[test]
+     fn opens_jar_resource_streams() -> wie_util::Result<()> {
+         run_jvm_test_with_system(Box::new([]), Box::new(TestPlatform::new()), |_jvm, system| async move {
+diff --git a/wie-midp/src/classes/javax/microedition/io/content_connection.rs b/wie-midp/src/classes/javax/microedition/io/content_connection.rs
+new file mode 100644
+index 00000000..4e6cda27
+--- /dev/null
++++ b/wie-midp/src/classes/javax/microedition/io/content_connection.rs
+@@ -0,0 +1,8 @@
++use jvm_class_proto::{java_class, java_methods};
++
++// interface javax.microedition.io.ContentConnection
++#[java_class(name = "javax/microedition/io/ContentConnection", implements("javax/microedition/io/StreamConnection"), public, interface, abstract)]
++pub struct ContentConnection;
++
++#[java_methods]
++impl ContentConnection {}
+diff --git a/wie-midp/src/classes/javax/microedition/io/http_connection.rs b/wie-midp/src/classes/javax/microedition/io/http_connection.rs
+new file mode 100644
+index 00000000..2e9f964d
+--- /dev/null
++++ b/wie-midp/src/classes/javax/microedition/io/http_connection.rs
+@@ -0,0 +1,8 @@
++use jvm_class_proto::{java_class, java_methods};
++
++// interface javax.microedition.io.HttpConnection
++#[java_class(name = "javax/microedition/io/HttpConnection", implements("javax/microedition/io/ContentConnection"), public, interface, abstract)]
++pub struct HttpConnection;
++
++#[java_methods]
++impl HttpConnection {}
+diff --git a/wie-midp/src/classes/javax/microedition/io/socket_connection.rs b/wie-midp/src/classes/javax/microedition/io/socket_connection.rs
+new file mode 100644
+index 00000000..4ceaab7b
+--- /dev/null
++++ b/wie-midp/src/classes/javax/microedition/io/socket_connection.rs
+@@ -0,0 +1,8 @@
++use jvm_class_proto::{java_class, java_methods};
++
++// interface javax.microedition.io.SocketConnection
++#[java_class(name = "javax/microedition/io/SocketConnection", implements("javax/microedition/io/StreamConnection"), public, interface, abstract)]
++pub struct SocketConnection;
++
++#[java_methods]
++impl SocketConnection {}
+diff --git a/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs b/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
+index 280e8c72..de961447 100644
+--- a/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
++++ b/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
+@@ -521,7 +521,11 @@ impl Graphics {
+         let string = JavaLangString::to_rust_string(jvm, &string).await?;
+         let substring = string.chars().skip(offset as usize).take(len as usize).collect::<RustString>();
+ 
+-        Self::draw_text(jvm, context, this, &substring, x, y, anchor).await
++        let tail = wie_backend::canvas::text_hook_active().then(|| string.chars().skip(offset as usize).collect::<RustString>());
++        wie_backend::canvas::set_text_tail(tail);
++        let result = Self::draw_text(jvm, context, this, &substring, x, y, anchor).await;
++        wie_backend::canvas::set_text_tail(None);
++        result
+     }
+ 
+     #[method(public)]
+@@ -1073,6 +1077,7 @@ impl Graphics {
+             Rgb8Pixel::to_color(color as _),
+             clip,
+         );
++        wie_backend::canvas::set_text_tail(None);
+ 
+         Ok(())
+     }
+diff --git a/wie-midp/src/classes/net/wie.rs b/wie-midp/src/classes/net/wie.rs
+index 65383ee7..448622bc 100644
+--- a/wie-midp/src/classes/net/wie.rs
++++ b/wie-midp/src/classes/net/wie.rs
+@@ -6,6 +6,7 @@ mod launcher;
+ mod record_enumeration;
+ mod resource_connection;
+ mod sequence_player;
++mod virtual_http;
+ mod wie_error;
+ 
+ pub use self::{
+@@ -17,5 +18,6 @@ pub use self::{
+     record_enumeration::RecordEnumeration,
+     resource_connection::ResourceConnection,
+     sequence_player::SequencePlayer,
++    virtual_http::{MidpVirtualHttpConnection, MidpVirtualInputStream, MidpVirtualOutputStream},
+     wie_error::WieError,
+ };
+diff --git a/wie-midp/src/classes/net/wie/virtual_http.rs b/wie-midp/src/classes/net/wie/virtual_http.rs
+new file mode 100644
+index 00000000..bc15be9d
+--- /dev/null
++++ b/wie-midp/src/classes/net/wie/virtual_http.rs
+@@ -0,0 +1,378 @@
++use jvm::{Array, ClassInstanceRef, Jvm, Result, runtime::JavaLangString};
++use jvm_class_proto::{java_class, java_methods};
++use rustjava_runtime::classes::java::{
++    io::{DataInputStream, DataOutputStream, InputStream, OutputStream},
++    lang::String,
++};
++
++use wie_jvm_support::WieJvmContext;
++
++#[java_class(name = "net/wie/MidpVirtualInputStream", extends = "java/io/InputStream", public)]
++pub struct MidpVirtualInputStream {
++    #[field(private)]
++    fd: i32,
++}
++
++#[java_methods]
++impl MidpVirtualInputStream {
++    #[method(constructor, public)]
++    async fn init(jvm: &Jvm, _: &mut WieJvmContext, mut this: ClassInstanceRef<Self>, fd: i32) -> Result<()> {
++        let _: () = jvm.invoke_special(&this, "java/io/InputStream", "<init>", "()V", ()).await?;
++        jvm.put_field(&mut this, "net/wie/MidpVirtualInputStream", "fd", "I", fd).await
++    }
++
++    #[method(public)]
++    async fn available(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<i32> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualInputStream", "fd", "I").await?;
++        Ok(context.system().virtual_net().rx_len(fd) as i32)
++    }
++
++    #[method(name = "read", public)]
++    async fn read_byte(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<i32> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualInputStream", "fd", "I").await?;
++        let bytes = context.system().virtual_net().read_socket(fd, 1);
++        Ok(bytes.first().map_or(-1, |&b| b as i32))
++    }
++
++    #[method(name = "read", public)]
++    async fn read_array_full(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>, buf: ClassInstanceRef<Array<i8>>) -> Result<i32> {
++        if buf.is_null() {
++            return Err(jvm.exception("java/lang/NullPointerException", "buf is null").await);
++        }
++        let len = jvm.array_length(&buf).await? as i32;
++        Self::read_array(jvm, context, this, buf, 0, len).await
++    }
++
++    #[method(name = "read", public)]
++    async fn read_array(
++        jvm: &Jvm,
++        context: &mut WieJvmContext,
++        this: ClassInstanceRef<Self>,
++        mut buf: ClassInstanceRef<Array<i8>>,
++        offset: i32,
++        length: i32,
++    ) -> Result<i32> {
++        if buf.is_null() {
++            return Err(jvm.exception("java/lang/NullPointerException", "buf is null").await);
++        }
++        let buf_len = jvm.array_length(&buf).await? as i32;
++        if offset < 0 || length < 0 || offset + length > buf_len {
++            return Err(jvm.exception("java/lang/IndexOutOfBoundsException", "invalid range").await);
++        }
++        if length == 0 {
++            return Ok(0);
++        }
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualInputStream", "fd", "I").await?;
++        let bytes = context.system().virtual_net().read_socket(fd, length as usize);
++        if bytes.is_empty() {
++            return Ok(-1);
++        }
++        let signed: alloc::vec::Vec<i8> = bytes.iter().map(|&b| b as i8).collect();
++        jvm.store_array(&mut buf, offset as usize, signed).await?;
++        Ok(bytes.len() as i32)
++    }
++
++    #[method(public)]
++    async fn close(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<()> {
++        Ok(())
++    }
++}
++
++#[java_class(name = "net/wie/MidpVirtualOutputStream", extends = "java/io/OutputStream", public)]
++pub struct MidpVirtualOutputStream {
++    #[field(private)]
++    fd: i32,
++}
++
++#[java_methods]
++impl MidpVirtualOutputStream {
++    #[method(constructor, public)]
++    async fn init(jvm: &Jvm, _: &mut WieJvmContext, mut this: ClassInstanceRef<Self>, fd: i32) -> Result<()> {
++        let _: () = jvm.invoke_special(&this, "java/io/OutputStream", "<init>", "()V", ()).await?;
++        jvm.put_field(&mut this, "net/wie/MidpVirtualOutputStream", "fd", "I", fd).await
++    }
++
++    #[method(name = "write", public)]
++    async fn write_byte(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>, byte: i32) -> Result<()> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualOutputStream", "fd", "I").await?;
++        let _ = context.system().virtual_net().write_socket(fd, &[byte as u8]);
++        Ok(())
++    }
++
++    #[method(name = "write", public)]
++    async fn write_array_full(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>, buf: ClassInstanceRef<Array<i8>>) -> Result<()> {
++        if buf.is_null() {
++            return Err(jvm.exception("java/lang/NullPointerException", "buf is null").await);
++        }
++        let len = jvm.array_length(&buf).await? as i32;
++        Self::write_array(jvm, context, this, buf, 0, len).await
++    }
++
++    #[method(name = "write", public)]
++    async fn write_array(
++        jvm: &Jvm,
++        context: &mut WieJvmContext,
++        this: ClassInstanceRef<Self>,
++        buf: ClassInstanceRef<Array<i8>>,
++        offset: i32,
++        length: i32,
++    ) -> Result<()> {
++        if buf.is_null() {
++            return Err(jvm.exception("java/lang/NullPointerException", "buf is null").await);
++        }
++        let buf_len = jvm.array_length(&buf).await? as i32;
++        if offset < 0 || length < 0 || offset + length > buf_len {
++            return Err(jvm.exception("java/lang/IndexOutOfBoundsException", "invalid range").await);
++        }
++        if length == 0 {
++            return Ok(());
++        }
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualOutputStream", "fd", "I").await?;
++        let raw = jvm.load_array::<i8>(&buf, offset as usize, length as usize).await?;
++        let bytes: alloc::vec::Vec<u8> = raw.into_iter().map(|b| b as u8).collect();
++        let _ = context.system().virtual_net().write_socket(fd, &bytes);
++        Ok(())
++    }
++
++    #[method(public)]
++    async fn flush(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<()> {
++        Ok(())
++    }
++
++    #[method(public)]
++    async fn close(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<()> {
++        Ok(())
++    }
++}
++
++#[java_class(name = "net/wie/MidpVirtualHttpConnection", implements("javax/microedition/io/HttpConnection", "javax/microedition/io/SocketConnection"), public)]
++pub struct MidpVirtualHttpConnection {
++    #[field(private)]
++    url: ClassInstanceRef<String>,
++    #[field(private)]
++    method: ClassInstanceRef<String>,
++    #[field(private)]
++    fd: i32,
++}
++
++#[java_methods]
++impl MidpVirtualHttpConnection {
++    #[method(constructor, public)]
++    async fn init(jvm: &Jvm, context: &mut WieJvmContext, mut this: ClassInstanceRef<Self>, url: ClassInstanceRef<String>) -> Result<()> {
++        let _: () = jvm.invoke_special(&this, "java/lang/Object", "<init>", "()V", ()).await?;
++        let url_str = JavaLangString::to_rust_string(jvm, &url).await?;
++        let fd = context.system().virtual_net().open_socket();
++        context.system().virtual_net().connect_socket(fd, &url_str);
++        let get = JavaLangString::from_rust_string(jvm, "GET").await?;
++        jvm.put_field(&mut this, "net/wie/MidpVirtualHttpConnection", "url", "Ljava/lang/String;", url)
++            .await?;
++        jvm.put_field(&mut this, "net/wie/MidpVirtualHttpConnection", "method", "Ljava/lang/String;", get)
++            .await?;
++        jvm.put_field(&mut this, "net/wie/MidpVirtualHttpConnection", "fd", "I", fd).await
++    }
++
++    #[method(public)]
++    async fn close(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<()> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "fd", "I").await?;
++        context.system().virtual_net().close_socket(fd);
++        Ok(())
++    }
++
++    #[method(public)]
++    async fn open_input_stream(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<InputStream>> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "fd", "I").await?;
++        context.system().virtual_net().ensure_http_response(fd);
++        Ok(jvm.new_class("net/wie/MidpVirtualInputStream", "(I)V", (fd,)).await?.into())
++    }
++
++    #[method(public)]
++    async fn open_data_input_stream(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<DataInputStream>> {
++        let is = Self::open_input_stream(jvm, context, this).await?;
++        Ok(jvm.new_class("java/io/DataInputStream", "(Ljava/io/InputStream;)V", (is,)).await?.into())
++    }
++
++    #[method(public)]
++    async fn open_output_stream(jvm: &Jvm, _context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<OutputStream>> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "fd", "I").await?;
++        Ok(jvm.new_class("net/wie/MidpVirtualOutputStream", "(I)V", (fd,)).await?.into())
++    }
++
++    #[method(public)]
++    async fn open_data_output_stream(
++        jvm: &Jvm,
++        context: &mut WieJvmContext,
++        this: ClassInstanceRef<Self>,
++    ) -> Result<ClassInstanceRef<DataOutputStream>> {
++        let os = Self::open_output_stream(jvm, context, this).await?;
++        Ok(jvm.new_class("java/io/DataOutputStream", "(Ljava/io/OutputStream;)V", (os,)).await?.into())
++    }
++
++    #[method(public)]
++    async fn get_type(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "text/plain").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_encoding(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "utf-8").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_length(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<i64> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "fd", "I").await?;
++        context.system().virtual_net().ensure_http_response(fd);
++        Ok(context.system().virtual_net().rx_len(fd) as i64)
++    }
++
++    #[method(name = "getURL", public)]
++    async fn get_url(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "url", "Ljava/lang/String;").await
++    }
++
++    #[method(public)]
++    async fn get_protocol(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "http").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_host(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "localhost").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_file(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "/").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_ref(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++
++    #[method(public)]
++    async fn get_query(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++
++    #[method(public)]
++    async fn get_port(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<i32> {
++        Ok(80)
++    }
++
++    #[method(public)]
++    async fn get_request_method(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "method", "Ljava/lang/String;")
++            .await
++    }
++
++    #[method(public)]
++    async fn set_request_method(
++        jvm: &Jvm,
++        _: &mut WieJvmContext,
++        mut this: ClassInstanceRef<Self>,
++        method: ClassInstanceRef<String>,
++    ) -> Result<()> {
++        jvm.put_field(&mut this, "net/wie/MidpVirtualHttpConnection", "method", "Ljava/lang/String;", method)
++            .await
++    }
++
++    #[method(public)]
++    async fn get_request_property(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _key: ClassInstanceRef<String>,
++    ) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++
++    #[method(public)]
++    async fn set_request_property(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _key: ClassInstanceRef<String>,
++        _value: ClassInstanceRef<String>,
++    ) -> Result<()> {
++        Ok(())
++    }
++
++    #[method(public)]
++    async fn get_response_code(jvm: &Jvm, context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> Result<i32> {
++        let fd: i32 = jvm.get_field(&this, "net/wie/MidpVirtualHttpConnection", "fd", "I").await?;
++        context.system().virtual_net().ensure_http_response(fd);
++        Ok(200)
++    }
++
++    #[method(public)]
++    async fn get_response_message(jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<ClassInstanceRef<String>> {
++        Ok(JavaLangString::from_rust_string(jvm, "OK").await?.into())
++    }
++
++    #[method(public)]
++    async fn get_expiration(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<i64> {
++        Ok(0)
++    }
++
++    #[method(public)]
++    async fn get_date(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<i64> {
++        Ok(0)
++    }
++
++    #[method(public)]
++    async fn get_last_modified(_jvm: &Jvm, _: &mut WieJvmContext, _this: ClassInstanceRef<Self>) -> Result<i64> {
++        Ok(0)
++    }
++
++    #[method(public)]
++    async fn get_header_field(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _name: ClassInstanceRef<String>,
++    ) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++
++    #[method(public)]
++    async fn get_header_field_int(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _name: ClassInstanceRef<String>,
++        default: i32,
++    ) -> Result<i32> {
++        Ok(default)
++    }
++
++    #[method(public)]
++    async fn get_header_field_date(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _name: ClassInstanceRef<String>,
++        default: i64,
++    ) -> Result<i64> {
++        Ok(default)
++    }
++
++    #[method(name = "getHeaderField", public)]
++    async fn get_header_field_by_index(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _index: i32,
++    ) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++
++    #[method(public)]
++    async fn get_header_field_key(
++        _jvm: &Jvm,
++        _: &mut WieJvmContext,
++        _this: ClassInstanceRef<Self>,
++        _index: i32,
++    ) -> Result<ClassInstanceRef<String>> {
++        Ok(None.into())
++    }
++}
+diff --git a/wie-midp/src/lib.rs b/wie-midp/src/lib.rs
+index eec706c1..8a9677b4 100644
+--- a/wie-midp/src/lib.rs
++++ b/wie-midp/src/lib.rs
+@@ -5,7 +5,7 @@ pub mod classes;
+ 
+ use wie_jvm_support::WieJavaClassProto;
+ 
+-pub fn get_protos() -> [WieJavaClassProto; 72] {
++pub fn get_protos() -> [WieJavaClassProto; 78] {
+     [
+         classes::javax::bluetooth::BluetoothStateException::as_proto(),
+         classes::javax::bluetooth::DataElement::as_proto(),
+@@ -16,7 +16,10 @@ pub fn get_protos() -> [WieJavaClassProto; 72] {
+         classes::javax::microedition::io::ConnectionNotFoundException::as_proto(),
+         classes::javax::microedition::io::Connector::as_proto(),
+         classes::javax::microedition::io::InputConnection::as_proto(),
++        classes::javax::microedition::io::ContentConnection::as_proto(),
++        classes::javax::microedition::io::HttpConnection::as_proto(),
+         classes::javax::microedition::io::OutputConnection::as_proto(),
++        classes::javax::microedition::io::SocketConnection::as_proto(),
+         classes::javax::microedition::io::PushRegistry::as_proto(),
+         classes::javax::microedition::io::StreamConnection::as_proto(),
+         classes::javax::microedition::lcdui::Alert::as_proto(),
+@@ -79,5 +82,8 @@ pub fn get_protos() -> [WieJavaClassProto; 72] {
+         classes::net::wie::ResourceConnection::as_proto(),
+         classes::net::wie::SequencePlayer::as_proto(),
+         classes::net::wie::WieError::as_proto(),
++        classes::net::wie::MidpVirtualHttpConnection::as_proto(),
++        classes::net::wie::MidpVirtualInputStream::as_proto(),
++        classes::net::wie::MidpVirtualOutputStream::as_proto(),
+     ]
+ }
+diff --git a/wie-skt/src/emulator.rs b/wie-skt/src/emulator.rs
+index cc2fdeaf..3a173989 100644
+--- a/wie-skt/src/emulator.rs
++++ b/wie-skt/src/emulator.rs
+@@ -24,6 +24,7 @@ use crate::archive::wmr_icon;
+ pub struct SktEmulator {
+     system: System,
+     jar_filename: String,
++    heap: wie_jvm_support::RustJavaHeap,
+ }
+ 
+ impl SktEmulator {
+@@ -128,11 +129,14 @@ impl SktEmulator {
+         let jar_filename_clone = jar_filename.to_owned();
+         let phone_number = options.phone_number.unwrap_or_else(|| DEFAULT_PHONE_NUMBER.into());
+ 
+-        system.spawn(async move || Self::do_start(&system_clone, jar_filename_clone, properties, main_class_name, &phone_number).await);
++        let heap = wie_jvm_support::RustJavaHeap::default();
++        let heap_clone = heap.clone();
++        system.spawn(async move || Self::do_start(&system_clone, jar_filename_clone, properties, main_class_name, &phone_number, &heap_clone).await);
+ 
+         Ok(Self {
+             system,
+             jar_filename: jar_filename.to_owned(),
++            heap,
+         })
+     }
+ 
+@@ -142,8 +146,7 @@ impl SktEmulator {
+         jar_filename: String,
+         properties: BTreeMap<String, String>,
+         main_class_name: Option<String>,
+-        phone_number: &str,
+-    ) -> Result<()> {
++        phone_number: &str, heap: &wie_jvm_support::RustJavaHeap) -> Result<()> {
+         let screen = system.platform().screen();
+         let lcd_pixel = format!("{:03}{:03}", screen.width(), screen.height());
+         let system_properties = [
+@@ -179,6 +182,7 @@ impl SktEmulator {
+             wie_wipi_java::get_protos().into(),
+         ];
+         let jvm = JvmSupport::new_jvm(system, Some(&jar_filename), Box::new(protos), &properties, RustJavaJvmImplementation).await?;
++        heap.attach(&jvm);
+ 
+         let main_class_name = if let Some(x) = main_class_name {
+             x.replace('.', "/")
+@@ -221,6 +225,10 @@ impl Emulator for SktEmulator {
+         false
+     }
+ 
++    fn java_heap(&self) -> Option<&dyn wie_backend::JavaHeap> {
++        Some(&self.heap)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }
+diff --git a/wie-skt/src/native/wipi_c/method_table.rs b/wie-skt/src/native/wipi_c/method_table.rs
+index 234efbc0..685875c0 100644
+--- a/wie-skt/src/native/wipi_c/method_table.rs
++++ b/wie-skt/src/native/wipi_c/method_table.rs
+@@ -350,8 +350,8 @@ pub fn get_net_method_table() -> [WIPICMethodBody; size_of::<NetApiLinkTable>()
+         net::socket_close.into_body(),
+         gen_stub(7, "MC_netSocketBind"),
+         gen_stub(8, "MC_netGetMaxPacketLength"),
+-        net::socket_send_to.into_body(),
+-        net::socket_rcv_from.into_body(),
++        net::socket_write.into_body(),
++        net::socket_read.into_body(),
+         net::get_host_addr.into_body(),
+         gen_stub(12, "MC_netSocketAccept"),
+         net::set_read_callback.into_body(),
+diff --git a/wie-skvm/src/classes/com/skt/m/call.rs b/wie-skvm/src/classes/com/skt/m/call.rs
+index ffae921d..5b7c080f 100644
+--- a/wie-skvm/src/classes/com/skt/m/call.rs
++++ b/wie-skvm/src/classes/com/skt/m/call.rs
+@@ -12,22 +12,22 @@ pub struct Call;
+ impl Call {
+     #[method(public, static)]
+     async fn connect(_jvm: &Jvm, _context: &mut WieJvmContext, phone_number: ClassInstanceRef<String>) -> JvmResult<bool> {
+-        tracing::warn!("stub com.skt.m.Call::connect({phone_number:?})");
++        tracing::info!("vnet: com.skt.m.Call::connect({phone_number:?}) -> true");
+ 
+-        Ok(false)
++        Ok(true)
+     }
+ 
+     #[method(public, static)]
+     async fn disconnect(_jvm: &Jvm, _context: &mut WieJvmContext) -> JvmResult<bool> {
+-        tracing::warn!("stub com.skt.m.Call::disconnect()");
++        tracing::info!("vnet: com.skt.m.Call::disconnect() -> true");
+ 
+-        Ok(false)
++        Ok(true)
+     }
+ 
+     #[method(public, static)]
+     async fn is_supported(_jvm: &Jvm, _context: &mut WieJvmContext) -> JvmResult<bool> {
+-        tracing::warn!("stub com.skt.m.Call::isSupported()");
++        tracing::info!("vnet: com.skt.m.Call::isSupported() -> true");
+ 
+-        Ok(false)
++        Ok(true)
+     }
+ }
+diff --git a/wie-skvm/src/classes/com/skt/m/sms.rs b/wie-skvm/src/classes/com/skt/m/sms.rs
+index 547683a2..9c9e4229 100644
+--- a/wie-skvm/src/classes/com/skt/m/sms.rs
++++ b/wie-skvm/src/classes/com/skt/m/sms.rs
+@@ -56,7 +56,7 @@ impl SMS {
+         receiver: ClassInstanceRef<String>,
+         message: ClassInstanceRef<SMSMessage>,
+     ) -> JvmResult<bool> {
+-        tracing::warn!("stub com.skt.m.SMS::send({receiver:?}, {message:?})");
++        tracing::info!("vnet: com.skt.m.SMS::send({receiver:?}, {message:?}) -> true");
+ 
+         if receiver.is_null() || message.is_null() {
+             return Err(jvm
+@@ -64,7 +64,7 @@ impl SMS {
+                 .await);
+         }
+ 
+-        Ok(false)
++        Ok(true)
+     }
+ 
+     #[method(name = "setSMSListener", public, static)]
+diff --git a/wie-wipi-c/src/api/graphics.rs b/wie-wipi-c/src/api/graphics.rs
+index 5323c398..f6ac1187 100644
+--- a/wie-wipi-c/src/api/graphics.rs
++++ b/wie-wipi-c/src/api/graphics.rs
+@@ -752,6 +752,12 @@ pub async fn draw_string(
+     let gctx: WIPICGraphicsContext = read_generic(context, pgc)?;
+ 
+     let [x, y] = context_position(&gctx, x, y);
++    // the whole string this draw is the beginning of, for titles that draw one glyph at a time
++    let tail = if length > 0 && wie_backend::canvas::text_hook_active() {
++        read_text(context, ptr_string, -1)?.filter(|tail| tail.starts_with(&*string))
++    } else {
++        None
++    };
+     let clip = context_clip(&gctx, &framebuffer);
+ 
+     let color = framebuffer.pixel_to_color(gctx.fgpxl);
+@@ -760,7 +766,9 @@ pub async fn draw_string(
+     let y = y.wrapping_sub(FONT_SIZE as i32);
+     framebuffer
+         .draw(context, &gctx, move |canvas| {
+-            canvas.draw_text(&font, &string, x, y, TextAlignment::Left, color, clip)
++            wie_backend::canvas::set_text_tail(tail.clone());
++            canvas.draw_text(&font, &string, x, y, TextAlignment::Left, color, clip);
++            wie_backend::canvas::set_text_tail(None)
+         })
+         .await
+ }
+diff --git a/wie-wipi-c/src/api/graphics/framebuffer.rs b/wie-wipi-c/src/api/graphics/framebuffer.rs
+index 6f171c06..e3ed1230 100644
+--- a/wie-wipi-c/src/api/graphics/framebuffer.rs
++++ b/wie-wipi-c/src/api/graphics/framebuffer.rs
+@@ -125,6 +125,8 @@ impl FrameBuffer {
+                 self.0.height as _,
+                 self.data(context)?,
+             )),
++            // A zeroed record (failed or already destroyed surface): the handset draws nothing.
++            0 => Box::new(VecImageBuffer::<Rgb565Pixel>::from_raw(0, 0, Vec::new())),
+             _ => unimplemented!("Unsupported pixel format: {}", self.0.bpp),
+         })
+     }
+@@ -141,6 +143,7 @@ impl FrameBuffer {
+                 self.0.height as _,
+                 self.data(context)?,
+             ))),
++            0 => Box::new(ImageBufferCanvas::new(VecImageBuffer::<Rgb565Pixel>::from_raw(0, 0, Vec::new()))),
+             _ => unimplemented!("Unsupported pixel format: {}", self.0.bpp),
+         };
+ 
+@@ -158,6 +161,9 @@ impl FrameBuffer {
+         operation: impl Into<PixelOperation>,
+         draw: impl FnOnce(&mut dyn Rasterizer),
+     ) -> Result<()> {
++        if self.0.bpp == 0 {
++            return Ok(());
++        }
+         let operation = operation.into();
+         if matches!(operation, PixelOperation::Alpha(255)) {
+             let mut canvas = self.canvas(context)?;
+@@ -247,6 +253,9 @@ impl FrameBuffer {
+     }
+ 
+     pub fn write(&self, context: &mut dyn WIPICContext, data: &[u8]) -> Result<()> {
++        if self.0.bpp == 0 {
++            return Ok(());
++        }
+         context.write_bytes(context.data_ptr(self.0.buf)?, data)
+     }
+ 
+diff --git a/wie-wipi-c/src/api/media.rs b/wie-wipi-c/src/api/media.rs
+index f9e41a36..9876d094 100644
+--- a/wie-wipi-c/src/api/media.rs
++++ b/wie-wipi-c/src/api/media.rs
+@@ -427,19 +427,34 @@ pub async fn record(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<
+ }
+ 
+ pub async fn unk7(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<WIPICWord> {
+-    tracing::warn!("stub MC_mdaUnk7({clip:#x})");
++    {
++        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++            tracing::warn!("stub MC_mdaUnk7({clip:#x})");
++        }
++    }
+ 
+     Ok(0)
+ }
+ 
+ pub async fn unk17(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<WIPICWord> {
+-    tracing::warn!("stub MC_mdaUnk17({clip:#x})");
++    {
++        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++            tracing::warn!("stub MC_mdaUnk17({clip:#x})");
++        }
++    }
+ 
+     Ok(0)
+ }
+ 
+ pub async fn unk18(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<WIPICWord> {
+-    tracing::warn!("stub MC_mdaUnk18({clip:#x})");
++    {
++        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++            tracing::warn!("stub MC_mdaUnk18({clip:#x})");
++        }
++    }
+ 
+     Ok(0)
+ }
+diff --git a/wie-wipi-c/src/api/net.rs b/wie-wipi-c/src/api/net.rs
+index 135199b5..357d8251 100644
+--- a/wie-wipi-c/src/api/net.rs
++++ b/wie-wipi-c/src/api/net.rs
+@@ -1,110 +1,204 @@
+-use alloc::{boxed::Box, vec::Vec};
++use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
++use core::str;
+ 
+-use wipi_types::wipic::{WIPICError, WIPICWord};
++use wipi_types::wipic::WIPICWord;
+ 
+-use wie_util::Result;
++use wie_util::{Result, read_null_terminated_string_bytes, write_null_terminated_string_bytes};
+ 
+-use crate::{WIPICMethodResult, WIPICResult, context::WIPICContext, method::MethodBody};
++use crate::{WIPICResult, context::WIPICContext, method::MethodBody};
+ 
+-pub async fn connect(context: &mut dyn WIPICContext, cb: WIPICWord, param: WIPICWord) -> Result<i32> {
+-    tracing::warn!("stub MC_netConnect({cb:#x}, {param:#x})");
++struct NetCallback {
++    cb: WIPICWord,
++    args: Vec<WIPICWord>,
++}
+ 
+-    struct ConnectCallback {
+-        cb: WIPICWord,
+-        param: WIPICWord,
++#[async_trait::async_trait]
++impl MethodBody for NetCallback {
++    #[tracing::instrument(name = "timer", skip_all)]
++    async fn call(&self, context: &mut dyn WIPICContext, _: &[WIPICWord]) -> Result<WIPICResult> {
++        context.system().sleep(1).await;
++        if self.cb != 0 {
++            context.call_function(self.cb, &self.args).await?;
++        }
++        Ok(WIPICResult { results: Vec::new() })
+     }
++}
+ 
+-    #[async_trait::async_trait]
+-    impl MethodBody for ConnectCallback {
+-        #[tracing::instrument(name = "timer", skip_all)]
+-        async fn call(&self, context: &mut dyn WIPICContext, _: &[WIPICWord]) -> Result<WIPICResult> {
+-            context.system().sleep(1).await; // simulate some delay
+-
+-            context.call_function(self.cb, &[u32::MAX, self.param]).await?; // callback with M_E_ERROR
++fn spawn_net_cb(context: &mut dyn WIPICContext, cb: WIPICWord, args: Vec<WIPICWord>) -> Result<()> {
++    if cb != 0 {
++        context.spawn(Box::new(NetCallback { cb, args }))?;
++    }
++    Ok(())
++}
+ 
+-            Ok(WIPICResult { results: Vec::new() })
++fn format_target(context: &dyn WIPICContext, address: WIPICWord, port: WIPICWord) -> String {
++    if address != 0 {
++        if let Ok(bytes) = read_null_terminated_string_bytes(context, address) {
++            if !bytes.is_empty() && bytes.len() <= 128 && bytes.iter().all(|&b| b.is_ascii_graphic()) {
++                return format!("{}:{port}", String::from_utf8_lossy(&bytes));
++            }
+         }
+     }
++    let [a, b, c, d] = address.to_le_bytes();
++    let be_port = (port as u16).swap_bytes();
++    format!("{a}.{b}.{c}.{d}:{port} (be={be_port})")
++}
++
++pub async fn connect(context: &mut dyn WIPICContext, cb: WIPICWord, param: WIPICWord) -> Result<i32> {
++    let enabled = context.system().virtual_net().is_enabled();
++    let status = if enabled { 0 } else { u32::MAX };
++    tracing::info!("vnet: MC_netConnect({cb:#x}, {param:#x}) -> status={status}");
+ 
+-    context.spawn(Box::new(ConnectCallback { cb, param }))?;
++    spawn_net_cb(context, cb, vec![status, param])?;
+ 
+     Ok(0)
+ }
+ 
+ pub async fn close(_context: &mut dyn WIPICContext) -> Result<()> {
+-    tracing::warn!("stub MC_netClose()");
++    tracing::info!("vnet: MC_netClose()");
+ 
+     Ok(())
+ }
+ 
+-pub async fn socket_close(_context: &mut dyn WIPICContext, fd: i32) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netSocketClose({fd})");
++pub async fn socket_close(context: &mut dyn WIPICContext, fd: i32) -> Result<i32> {
++    tracing::info!("vnet: MC_netSocketClose({fd})");
++    context.system().virtual_net().close_socket(fd);
++
++    Ok(0)
++}
+ 
+-    Err(WIPICError::Error.into())
++pub async fn socket(context: &mut dyn WIPICContext, domain: i32, socket_type: i32) -> Result<i32> {
++    if !context.system().virtual_net().is_enabled() {
++        return Ok(-1);
++    }
++    let fd = context.system().virtual_net().open_socket();
++    tracing::info!("vnet: MC_netSocket({domain}, {socket_type}) -> fd={fd}");
++    Ok(fd)
+ }
+ 
+-pub async fn socket(_context: &mut dyn WIPICContext, domain: i32, socket_type: i32) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netSocket({domain}, {socket_type})");
+-    Err(WIPICError::Error.into())
++pub async fn socket_bind(_context: &mut dyn WIPICContext, fd: i32, address: WIPICWord, port: WIPICWord) -> Result<i32> {
++    tracing::info!("vnet: MC_netSocketBind(fd={fd}, addr={address:#x}, port={port}) -> 0");
++    Ok(0)
++}
++
++pub async fn get_max_packet_length(_context: &mut dyn WIPICContext, _fd: i32) -> Result<i32> {
++    Ok(1460)
+ }
+ 
+ pub async fn socket_connect(
+-    _context: &mut dyn WIPICContext,
++    context: &mut dyn WIPICContext,
+     fd: i32,
+     address: WIPICWord,
+     port: WIPICWord,
+     cb: WIPICWord,
+     param: WIPICWord,
+-) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netSocketConnect({fd}, {address:#x}, {port}, {cb:#x}, {param:#x})");
+-    Err(WIPICError::Error.into())
++) -> Result<i32> {
++    if !context.system().virtual_net().is_enabled() {
++        return Ok(-1);
++    }
++    let target = format_target(context, address, port);
++    if !context.system().virtual_net().connect_socket(fd, &target) {
++        return Ok(-1);
++    }
++    tracing::info!("vnet: MC_netSocketConnect(fd={fd}, target={target}, cb={cb:#x}, param={param:#x}) -> 0");
++    if cb != 0 {
++        spawn_net_cb(context, cb, vec![fd as u32, 0, param])?;
++    }
++    Ok(0)
+ }
+ 
+-pub async fn socket_write(_context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netSocketWrite({fd}, {buffer:#x}, {length})");
+-    Err(WIPICError::Error.into())
++pub async fn reserved1(
++    context: &mut dyn WIPICContext,
++    fd: i32,
++    address: WIPICWord,
++    port: WIPICWord,
++    a3: WIPICWord,
++    cb: WIPICWord,
++    param: WIPICWord,
++) -> Result<i32> {
++    tracing::info!("vnet: MC_netReserved1(fd={fd}, addr={address:#x}, port={port}, a3={a3:#x}, cb={cb:#x}, param={param:#x})");
++    socket_connect(context, fd, address, port, cb, param).await
+ }
+ 
+-pub async fn socket_read(_context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netSocketRead({fd}, {buffer:#x}, {length})");
+-    Err(WIPICError::Error.into())
++pub async fn reserved2(context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
++    if buffer != 0 && length > 0 {
++        let probe_len = (length as usize).min(32);
++        let mut probe = vec![0u8; probe_len];
++        let _ = context.read_bytes(buffer, &mut probe);
++        tracing::info!("vnet: MC_netReserved2(fd={fd}, buf={buffer:#x}, len={length}) pre={:02x?}", probe);
++    } else {
++        tracing::info!("vnet: MC_netReserved2(fd={fd}, buf={buffer:#x}, len={length})");
++    }
++    socket_write(context, fd, buffer, length).await
+ }
+ 
+-pub async fn set_read_callback(_context: &mut dyn WIPICContext, fd: i32, cb: WIPICWord, param: WIPICWord) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netSetReadCB({fd}, {cb:#x}, {param:#x})");
+-    Err(WIPICError::Error.into())
++pub async fn reserved3(context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
++    if buffer != 0 && length > 0 {
++        let probe_len = (length as usize).min(32);
++        let mut probe = vec![0u8; probe_len];
++        let _ = context.read_bytes(buffer, &mut probe);
++        tracing::info!("vnet: MC_netReserved3(fd={fd}, buf={buffer:#x}, len={length}) pre={:02x?}", probe);
++    } else {
++        tracing::info!("vnet: MC_netReserved3(fd={fd}, buf={buffer:#x}, len={length})");
++    }
++    socket_read(context, fd, buffer, length).await
+ }
+ 
+-pub async fn set_write_callback(_context: &mut dyn WIPICContext, fd: i32, cb: WIPICWord, param: WIPICWord) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netSetWriteCB({fd}, {cb:#x}, {param:#x})");
+-
+-    Err(WIPICError::Error.into())
++pub async fn socket_write(context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
++    if !context.system().virtual_net().is_enabled() || buffer == 0 {
++        return Ok(-1);
++    }
++    if length <= 0 {
++        return Ok(0);
++    }
++    let len = (length as usize).min(65536);
++    let mut data = vec![0u8; len];
++    context.read_bytes(buffer, &mut data)?;
++    let (written, read_cb) = context.system().virtual_net().write_socket(fd, &data);
++    if let Some((cb, param)) = read_cb {
++        spawn_net_cb(context, cb, vec![fd as u32, 0, param])?;
++    }
++    Ok(written as i32)
+ }
+ 
+-pub async fn socket_send_to(
+-    _context: &mut dyn WIPICContext,
+-    fd: i32,
+-    buffer: WIPICWord,
+-    length: i32,
+-    address: WIPICWord,
+-    port: WIPICWord,
+-) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netSocketSendTo({fd}, {buffer:#x}, {length}, {address:#x}, {port:#x})");
+-
+-    Err(WIPICError::BadFileDescriptor.into())
++pub async fn socket_read(context: &mut dyn WIPICContext, fd: i32, buffer: WIPICWord, length: i32) -> Result<i32> {
++    if !context.system().virtual_net().is_enabled() || buffer == 0 {
++        return Ok(-1);
++    }
++    if length <= 0 {
++        return Ok(0);
++    }
++    let Some(chunk) = context.system().virtual_net().read_socket_or_eof(fd, (length as usize).min(65536)) else {
++        tracing::info!("vnet: MC_netSocketRead(fd={fd}, max={length}) -> EOF(-1)");
++        return Ok(-1);
++    };
++    if chunk.is_empty() {
++        // M_E_WOULDBLOCK：连接还在、只是暂时没数据。返回 0 会被游戏当成断线
++        return Ok(-19);
++    }
++    if !chunk.is_empty() {
++        context.write_bytes(buffer, &chunk)?;
++    }
++    tracing::info!("vnet: MC_netSocketRead(fd={fd}, max={length}) -> read={}", chunk.len());
++    Ok(chunk.len() as i32)
+ }
+ 
+-pub async fn socket_rcv_from(
+-    _context: &mut dyn WIPICContext,
+-    fd: i32,
+-    buffer: WIPICWord,
+-    length: i32,
+-    ptr_address: WIPICWord,
+-    ptr_port: WIPICWord,
+-) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netSocketRcvFrom({fd}, {buffer:#x}, {length}, {ptr_address:#x}, {ptr_port:#x})");
++pub async fn set_read_callback(context: &mut dyn WIPICContext, fd: i32, cb: WIPICWord, param: WIPICWord) -> Result<i32> {
++    let (ok, has_rx) = context.system().virtual_net().set_read_cb(fd, cb, param);
++    tracing::info!("vnet: MC_netSetReadCB(fd={fd}, cb={cb:#x}, param={param:#x}) -> ok={ok} has_rx={has_rx}");
++    if ok && has_rx && cb != 0 {
++        spawn_net_cb(context, cb, vec![fd as u32, 0, param])?;
++    }
++    Ok(if ok { 0 } else { -1 })
++}
+ 
+-    Err(WIPICError::BadFileDescriptor.into())
++pub async fn set_write_callback(context: &mut dyn WIPICContext, fd: i32, cb: WIPICWord, param: WIPICWord) -> Result<i32> {
++    let ok = context.system().virtual_net().set_write_cb(fd, cb, param);
++    tracing::info!("vnet: MC_netSetWriteCB(fd={fd}, cb={cb:#x}, param={param:#x}) -> ok={ok}");
++    if ok && cb != 0 {
++        spawn_net_cb(context, cb, vec![fd as u32, 0, param])?;
++    }
++    Ok(if ok { 0 } else { -1 })
+ }
+ 
+ pub async fn get_host_addr(
+@@ -113,26 +207,92 @@ pub async fn get_host_addr(
+     hostname: WIPICWord,
+     cb: WIPICWord,
+     param: WIPICWord,
+-) -> WIPICMethodResult<i32> {
++) -> Result<i32> {
+     tracing::warn!("stub MC_netGetHostAddr({dns_server:#x}, {hostname:#x}, {cb:#x}, {param:#x})");
+ 
+-    Err(WIPICError::Error.into())
++    Ok(-1)
++}
++
++pub async fn http_open(context: &mut dyn WIPICContext, ptr_url: WIPICWord) -> Result<i32> {
++    let url = if ptr_url != 0 {
++        read_null_terminated_string_bytes(context, ptr_url)
++            .ok()
++            .map(|b| String::from_utf8_lossy(&b).into_owned())
++            .unwrap_or_default()
++    } else {
++        String::new()
++    };
++    let fd = context.system().virtual_net().open_socket();
++    context.system().virtual_net().connect_socket(fd, &url);
++    tracing::info!("vnet: MC_netHttpOpen({url}) -> fd={fd}");
++    Ok(fd)
++}
++
++pub async fn http_connect(context: &mut dyn WIPICContext, fd: i32, _cb: WIPICWord, _param: WIPICWord) -> Result<i32> {
++    context.system().virtual_net().ensure_http_response(fd);
++    tracing::info!("vnet: MC_netHttpConnect({fd}) -> 0");
++    Ok(0)
++}
++
++pub async fn http_set_request_method(_context: &mut dyn WIPICContext, _fd: i32, _method: WIPICWord) -> Result<i32> {
++    Ok(0)
++}
++
++pub async fn http_get_request_method(_context: &mut dyn WIPICContext, _fd: i32, _out: WIPICWord, _len: i32) -> Result<i32> {
++    Ok(0)
++}
++
++pub async fn http_set_request_property(_context: &mut dyn WIPICContext, _fd: i32, _k: WIPICWord, _v: WIPICWord) -> Result<i32> {
++    Ok(0)
++}
++
++pub async fn http_get_request_property(_context: &mut dyn WIPICContext, _fd: i32, _k: WIPICWord, _v: WIPICWord, _len: i32) -> Result<i32> {
++    Ok(0)
+ }
+ 
+-pub async fn http_open(_context: &mut dyn WIPICContext, url: WIPICWord) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netHttpOpen({url:#x})");
++pub async fn http_set_proxy(_context: &mut dyn WIPICContext, _proxy: WIPICWord, _port: i32) -> Result<i32> {
++    Ok(0)
++}
+ 
+-    Err(WIPICError::Error.into())
++pub async fn http_get_proxy(_context: &mut dyn WIPICContext, _out: WIPICWord, _len: i32) -> Result<i32> {
++    Ok(0)
+ }
+ 
+-pub async fn http_connect(_context: &mut dyn WIPICContext, fd: i32, cb: WIPICWord, param: WIPICWord) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netHttpConnect({fd}, {cb:#x}, {param:#x})");
++pub async fn http_get_response_code(_context: &mut dyn WIPICContext, _fd: i32) -> Result<i32> {
++    Ok(200)
++}
+ 
+-    Err(WIPICError::BadFileDescriptor.into())
++pub async fn http_get_response_message(context: &mut dyn WIPICContext, _fd: i32, out: WIPICWord, len: i32) -> Result<i32> {
++    if out != 0 && len >= 3 {
++        write_null_terminated_string_bytes(context, out, b"OK")?;
++    }
++    Ok(0)
+ }
+ 
+-pub async fn http_close(_context: &mut dyn WIPICContext, fd: i32) -> WIPICMethodResult<i32> {
+-    tracing::warn!("stub MC_netHttpClose({fd})");
++pub async fn http_get_header_field(_context: &mut dyn WIPICContext, _fd: i32, _k: WIPICWord, _out: WIPICWord, _len: i32) -> Result<i32> {
++    Ok(0)
++}
+ 
+-    Err(WIPICError::BadFileDescriptor.into())
++pub async fn http_get_length(context: &mut dyn WIPICContext, fd: i32) -> Result<i32> {
++    context.system().virtual_net().ensure_http_response(fd);
++    Ok(context.system().virtual_net().rx_len(fd) as i32)
++}
++
++pub async fn http_get_type(context: &mut dyn WIPICContext, _fd: i32, out: WIPICWord, len: i32) -> Result<i32> {
++    if out != 0 && len >= 11 {
++        write_null_terminated_string_bytes(context, out, b"text/plain")?;
++    }
++    Ok(0)
++}
++
++pub async fn http_get_encoding(context: &mut dyn WIPICContext, _fd: i32, out: WIPICWord, len: i32) -> Result<i32> {
++    if out != 0 && len >= 6 {
++        write_null_terminated_string_bytes(context, out, b"utf-8")?;
++    }
++    Ok(0)
++}
++
++pub async fn http_close(context: &mut dyn WIPICContext, fd: i32) -> Result<i32> {
++    context.system().virtual_net().close_socket(fd);
++    Ok(0)
+ }
+diff --git a/wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs b/wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs
+index fc74c738..a4a26806 100644
+--- a/wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs
++++ b/wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs
+@@ -4,12 +4,10 @@ use jvm_class_proto::{java_class, java_methods};
+ use wie_jvm_support::WieJvmContext;
+ 
+ // class com.ktf.kfc.GProgressBar
+-#[java_class(name = "com/ktf/kfc/GProgressBar", extends = "org/kwis/msp/lwc/Component", public)]
++#[java_class(name = "com/ktf/kfc/GProgressBar", extends = "org/kwis/msp/lwc/ProgressComponent", public)]
+ pub struct GProgressBar {
+-    #[field(private)]
+-    _max: i32,
+-    #[field(private)]
+-    _cur_value: i32,
++    #[field(public, static, final)]
++    SIZE_SMALL: i32,
+ }
+ 
+ #[java_methods]
+@@ -17,27 +15,28 @@ impl GProgressBar {
+     #[method(constructor, public)]
+     async fn init(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<()> {
+         tracing::debug!("com.ktf.kfc.GProgressBar::<init>({this:?})");
+-        jvm.invoke_special(&this, "org/kwis/msp/lwc/Component", "<init>", "()V", ()).await
++        jvm.invoke_special(&this, "org/kwis/msp/lwc/ProgressComponent", "<init>", "(ZI)V", (false, 100))
++            .await
+     }
+ 
+     #[method(public)]
+     async fn set_maximum(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>, max: i32) -> JvmResult<bool> {
+         tracing::debug!("com.ktf.kfc.GProgressBar::setMaximum({this:?}, {max})");
+-        if max < 0 {
++        if max <= 0 {
+             return Ok(false);
+         }
+-        jvm.put_field(&this, "com/ktf/kfc/GProgressBar", "_max", "I", max).await?;
++        let _: () = jvm
++            .invoke_virtual(&this, "org/kwis/msp/lwc/ProgressComponent", "setMaxValue", "(I)V", (max,))
++            .await?;
+         Ok(true)
+     }
+ 
+-    #[method(public)]
+-    async fn set_value(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>, value: i32) -> JvmResult<bool> {
++    #[method(public, name = "setValue")]
++    async fn set_value_bool(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>, value: i32) -> JvmResult<bool> {
+         tracing::debug!("com.ktf.kfc.GProgressBar::setValue({this:?}, {value})");
+-        let max: i32 = jvm.get_field(&this, "com/ktf/kfc/GProgressBar", "_max", "I").await?;
+-        if !(0..=max).contains(&value) {
+-            return Ok(false);
+-        }
+-        jvm.put_field(&this, "com/ktf/kfc/GProgressBar", "_cur_value", "I", value).await?;
++        let _: i32 = jvm
++            .invoke_virtual(&this, "org/kwis/msp/lwc/ProgressComponent", "setValue", "(I)I", (value,))
++            .await?;
+         Ok(true)
+     }
+ }
+diff --git a/wie-wipi-java/src/classes/org/kwis/msf/io/network.rs b/wie-wipi-java/src/classes/org/kwis/msf/io/network.rs
+index 8cbde87b..0c5ead3a 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msf/io/network.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msf/io/network.rs
+@@ -11,9 +11,9 @@ pub struct Network;
+ impl Network {
+     #[method(public, native, static)]
+     async fn connect(_: &Jvm, _: &mut WieJvmContext) -> JvmResult<i32> {
+-        tracing::warn!("stub org.kwis.msf.io.Network::connect()");
++        tracing::info!("vnet: org.kwis.msf.io.Network::connect() -> 0");
+ 
+-        Ok(-1)
++        Ok(0)
+     }
+ 
+     #[method(public, native, static)]
+diff --git a/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs b/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs
+index 967036ca..ad53bea6 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs
+@@ -11,7 +11,12 @@ pub struct BackLight;
+ impl BackLight {
+     #[method(public, static)]
+     async fn always_on(_: &Jvm, _: &mut WieJvmContext) -> JvmResult<()> {
+-        tracing::warn!("stub org.kwis.msp.handset.BackLight::alwaysOn()");
++        {
++            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++                tracing::warn!("stub org.kwis.msp.handset.BackLight::alwaysOn()");
++            }
++        }
+ 
+         Ok(())
+     }
+diff --git a/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs b/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
+index 8ca8460f..4c8be336 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
+@@ -6,6 +6,7 @@ use wie_backend::Event;
+ use wie_jvm_support::{JvmSupport, WieJvmContext};
+ 
+ use wie_midp::classes::{javax::microedition::lcdui::Display as MidpDisplay, net::wie::EventQueue as WieEventQueue};
++use wie_midp::classes::javax::microedition::lcdui::Graphics;
+ 
+ use crate::classes::{
+     net::wie::{CardCanvas, WIPIKeyCode},
+@@ -26,7 +27,7 @@ impl Display {
+     #[method(constructor)]
+     async fn init(
+         jvm: &Jvm,
+-        _context: &mut WieJvmContext,
++        context: &mut WieJvmContext,
+         this: ClassInstanceRef<Self>,
+         jlet: ClassInstanceRef<Jlet>,
+         display_proxy: ClassInstanceRef<DisplayProxy>,
+@@ -63,6 +64,30 @@ impl Display {
+         )
+         .await?;
+ 
++        // MIDP starts the screen image white. WIPI titles that draw only 296 or 300 rows of a 320-row screen
++        // never touch the rest, which then shows as a white strip below the game, so start from black.
++        let (width, height) = {
++            let platform = context.system().platform();
++            let screen = platform.screen();
++            (screen.width() as i32, screen.height() as i32)
++        };
++        let screen_graphics: ClassInstanceRef<Graphics> = jvm
++            .get_static_field(
++                "javax/microedition/lcdui/Display",
++                "screenGraphics",
++                "Ljavax/microedition/lcdui/Graphics;",
++            )
++            .await?;
++        let _: () = jvm
++            .invoke_virtual(&screen_graphics, "javax/microedition/lcdui/Graphics", "setColor", "(I)V", (0,))
++            .await?;
++        let _: () = jvm
++            .invoke_virtual(&screen_graphics, "javax/microedition/lcdui/Graphics", "fillRect", "(IIII)V", (0, 0, width, height))
++            .await?;
++        let _: () = jvm
++            .invoke_virtual(&screen_graphics, "javax/microedition/lcdui/Graphics", "reset", "()V", ())
++            .await?;
++
+         let _: () = jvm
+             .invoke_virtual(
+                 &midp_display,
+@@ -78,7 +103,12 @@ impl Display {
+ 
+     #[method(public, static, final)]
+     async fn get_display(jvm: &Jvm, _: &mut WieJvmContext, str: ClassInstanceRef<String>) -> JvmResult<ClassInstanceRef<Self>> {
+-        tracing::warn!("stub org.kwis.msp.lcdui.Display::getDisplay({str:?})");
++        {
++            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++                tracing::warn!("stub org.kwis.msp.lcdui.Display::getDisplay({str:?})");
++            }
++        }
+ 
+         let jlet = jvm
+             .invoke_static("org/kwis/msp/lcdui/Jlet", "getActiveJlet", "()Lorg/kwis/msp/lcdui/Jlet;", [])
+diff --git a/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs b/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs
+index c3184bd5..1bca89a5 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs
+@@ -1,4 +1,4 @@
+-use jvm::{ClassInstanceRef, Jvm, Result as JvmResult};
++use jvm::{ClassInstanceRef, Jvm, Result as JvmResult, runtime::JavaLangString};
+ use jvm_class_proto::{java_class, java_methods};
+ use rustjava_runtime::classes::java::lang::String;
+ 
+@@ -76,4 +76,26 @@ impl TextBoxComponent {
+         tracing::debug!("org.kwis.msp.lwc.TextBoxComponent::paintContent({this:?}, {g:?})");
+         TextComponent::draw_text(jvm, this, g, true).await
+     }
++
++    // 删除从 position 开始的 length 个字符（缺这个方法时部分游戏直接报错退出）
++    #[method(public)]
++    async fn delete(
++        jvm: &Jvm,
++        _: &mut WieJvmContext,
++        this: ClassInstanceRef<TextBoxComponent>,
++        position: i32,
++        length: i32,
++    ) -> JvmResult<()> {
++        let data: ClassInstanceRef<String> = jvm
++            .invoke_virtual(&this, "org/kwis/msp/lwc/TextComponent", "getString", "()Ljava/lang/String;", ())
++            .await?;
++        let chars = JavaLangString::to_rust_string(jvm, &data).await?.encode_utf16().collect::<alloc::vec::Vec<_>>();
++        let start = (position.max(0) as usize).min(chars.len());
++        let end = start.saturating_add(length.max(0) as usize).min(chars.len());
++        let mut rest = chars;
++        rest.drain(start..end);
++        let text = JavaLangString::from_rust_string(jvm, &alloc::string::String::from_utf16_lossy(&rest)).await?;
++        jvm.invoke_virtual(&this, "org/kwis/msp/lwc/TextComponent", "setString", "(Ljava/lang/String;)V", (text,))
++            .await
++    }
+ }
