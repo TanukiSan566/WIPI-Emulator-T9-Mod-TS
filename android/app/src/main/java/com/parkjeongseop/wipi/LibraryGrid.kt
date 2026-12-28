@@ -628,7 +628,7 @@ class FolderSummary(
     val asks: List<PendingImport>, // 等用户决定的
 )
 
-/** 递归扫描文件夹并导入，内容相同和旧版本不导入，有疑问的留给用户决定。在后台线程调用。 */
+/** 递归扫描文件夹并导入，内容相同的不导入，版本有冲突的留给用户决定。在后台线程调用。 */
 fun importFolder(context: Context, tree: Uri, library: GameLibrary, progress: (String) -> Unit): FolderSummary {
     var added = 0
     var skipped = 0

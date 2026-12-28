@@ -1430,7 +1430,7 @@ class MainActivity : ComponentActivity() {
         asks.firstOrNull()?.takeIf { notice == null && busy == null }?.let { pending ->
             val title = when (pending.verdict) {
                 Verdict.NEWER -> tr("发现新版本，是否更新并删除旧版本？", "Newer version found. Replace the old one?")
-                Verdict.OLDER -> tr("版本较旧，但不确定是否同一游戏", "Older version, but may be a different game")
+                Verdict.OLDER -> tr("导入的版本较旧，是否允许降级？", "Older version. Allow downgrade?")
                 else -> tr("版本相同但内容不同", "Same version, different content")
             }
             val warning = if (pending.savesKept) {
@@ -1454,11 +1454,15 @@ class MainActivity : ComponentActivity() {
                 confirmButton = {
                     Column(horizontalAlignment = Alignment.End) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (asks.size > 1) Checkbox(checked = all, onCheckedChange = { all = it })
-                            TextButton(onClick = { if (all && asks.size > 1) replaceAllAsks() else resolveAsk(pending, true) }) {
+                            // 降级要逐个确认，所以降级弹窗没有“全部”
+                            val batch = asks.count { it.verdict != Verdict.OLDER }
+                            val canAll = pending.verdict != Verdict.OLDER && batch > 1
+                            if (canAll) Checkbox(checked = all, onCheckedChange = { all = it })
+                            TextButton(onClick = { if (all && canAll) replaceAllAsks() else resolveAsk(pending, true) }) {
                                 Text(
-                                    if (all && asks.size > 1) tr("全部替换（${asks.size}）", "Replace all (${asks.size})")
+                                    if (all && canAll) tr("全部替换（$batch）", "Replace all ($batch)")
                                     else if (pending.verdict == Verdict.NEWER) tr("更新并删除旧版", "Update")
+                                    else if (pending.verdict == Verdict.OLDER) tr("降级替换", "Downgrade")
                                     else tr("替换旧版", "Replace"),
                                 )
                             }

@@ -32,7 +32,7 @@ const val SCREEN_MODE_FRAME = 2
 sealed class ImportResult {
     data class Added(val entry: GameEntry) : ImportResult()
 
-    /** 内容完全相同，或确定是旧版：不导入 */
+    /** 内容完全相同：不导入 */
     data class Refused(val sourceName: String, val existingName: String, val verdict: Verdict, val newVersion: String?, val oldVersion: String?) :
         ImportResult()
 
@@ -109,7 +109,7 @@ class GameLibrary(context: Context) {
     }
 
     /**
-     * 从 SAF Uri 导入游戏。内容相同和旧版本不导入；版本更高或有疑问的返回 [ImportResult.Ask]，由用户决定。
+     * 从 SAF Uri 导入游戏。内容相同的不导入；新版、同版本和旧版本返回 [ImportResult.Ask]，由用户决定。
      * [keepBoth] 为 true 时不查重直接添加（用户选了“两个都保留”）。在后台线程调用。
      */
     @Synchronized

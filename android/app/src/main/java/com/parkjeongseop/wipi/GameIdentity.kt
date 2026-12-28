@@ -20,11 +20,11 @@ data class GameIdentity(val fingerprint: String, val key: String?, val version: 
 
 enum class Verdict { NEW, SAME_CONTENT, SAME_VERSION, OLDER, NEWER }
 
-/** [index] 是库里对应游戏的下标，NEW 时为 -1。[byNameOnly]：AID 对不上，靠游戏名认出来的 */
-data class Match(val verdict: Verdict, val index: Int, val byNameOnly: Boolean = false) {
-    /** 要不要问用户：内容完全相同和确定是旧版的直接不导入，其余有疑问的都问 */
+/** [index] 是库里对应游戏的下标，NEW 时为 -1 */
+data class Match(val verdict: Verdict, val index: Int) {
+    /** 要不要问用户：只有内容完全相同的直接不导入；新版、同版本、旧版（降级）都问 */
     val ask: Boolean
-        get() = verdict == Verdict.NEWER || verdict == Verdict.SAME_VERSION || (verdict == Verdict.OLDER && byNameOnly)
+        get() = verdict == Verdict.NEWER || verdict == Verdict.SAME_VERSION || verdict == Verdict.OLDER
 }
 
 object GameIdentities {
@@ -71,7 +71,7 @@ object GameIdentities {
         }
         if (best < 0) return Match(Verdict.NEW, -1)
         val order = compare(version, bestVersion)
-        return Match(if (order > 0) Verdict.NEWER else if (order < 0) Verdict.OLDER else Verdict.SAME_VERSION, best, !sameSaveId(key, library[best].key))
+        return Match(if (order > 0) Verdict.NEWER else if (order < 0) Verdict.OLDER else Verdict.SAME_VERSION, best)
     }
 
     private fun sameGame(a: String, b: String): Boolean {
