@@ -45,10 +45,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import java.io.BufferedInputStream
-import java.io.ByteArrayInputStream
-import java.io.InputStream
-import java.util.zip.ZipInputStream
 import kotlinx.coroutines.delay
 
 /** 实体按键转给当前的游戏列表（MainActivity.dispatchKeyEvent 调用） */
@@ -605,32 +601,40 @@ fun GameGrid(
     }
 }
 
+private fun newerThan(a: List<Long>, b: List<Long>): Boolean {
+    for (i in 0 until maxOf(a.size, b.size)) {
+        val c = a.getOrElse(i) { 0L }.compareTo(b.getOrElse(i) { 0L })
+        if (c != 0) return c > 0
+    }
+    return false
+}
+
 /** 包内有功能机游戏的特征文件才算游戏 */
 private fun looksLikeGame(context: Context, uri: Uri): Boolean =
-    context.contentResolver.openInputStream(uri)?.use { raw ->
-        var input: InputStream = BufferedInputStream(raw)
-        input.mark(4)
-        val head = ByteArray(4)
-        val read = input.read(head)
-        input.reset()
-        if (read == 4 && ArchiveConvert.isArchive(head)) {
-            input = ByteArrayInputStream(ArchiveConvert.toZip(input.readBytes()) ?: return@use false)
-        }
-        val zip = ZipInputStream(input)
-        generateSequence { zip.nextEntry }.any {
-            val n = it.name.lowercase()
+    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }?.let { source ->
+        GameIdentities.entryNames(ArchiveConvert.toZip(source) ?: source).any {
+            val n = it.lowercase()
             n.endsWith("__adf__") || n.endsWith("app_info") || n.endsWith(".jar") || n.endsWith(".msd") ||
                 n.endsWith(".jad") || n.endsWith(".class") || n == "meta-inf/manifest.mf"
         }
     } ?: false
 
-/** 递归扫描文件夹并导入；已导入过的（同名同大小）跳过。返回 (导入, 跳过, 失败)。在后台线程调用。 */
-fun importFolder(context: Context, tree: Uri, library: GameLibrary, progress: (String) -> Unit): Triple<Int, Int, Int> {
-    val known = library.list().map { it.filename to it.gameFile.length() }.toHashSet()
-    known.addAll(library.unpackedSources())
+/** 批量导入的结果 */
+class FolderSummary(
+    val added: Int,
+    val skipped: Int, // 不是游戏或太大
+    val failed: Int,
+    val refused: List<ImportResult.Refused>,
+    val updates: List<PendingUpdate>, // 版本更高、等用户决定的
+)
+
+/** 递归扫描文件夹并导入，重复和旧版本不导入。在后台线程调用。 */
+fun importFolder(context: Context, tree: Uri, library: GameLibrary, progress: (String) -> Unit): FolderSummary {
     var added = 0
     var skipped = 0
     var failed = 0
+    val refused = ArrayList<ImportResult.Refused>()
+    val updates = LinkedHashMap<String, PendingUpdate>() // 旧游戏 id → 文件夹里版本最高的新版
     val folders = ArrayDeque(listOf(DocumentsContract.getTreeDocumentId(tree)))
     val columns = arrayOf(
         DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -651,17 +655,28 @@ fun importFolder(context: Context, tree: Uri, library: GameLibrary, progress: (S
                     }
                     if (listOf(".zip", ".jar", ".alz", ".rar").none { name.endsWith(it, true) }) continue
                     val size = c.getLong(3)
-                    if ((name to size) in known || size > 64L * 1024 * 1024) {
+                    if (size > 64L * 1024 * 1024) {
                         skipped++
                         continue
                     }
                     progress(name)
                     try {
                         val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
-                        when {
-                            !looksLikeGame(context, uri) -> skipped++
-                            library.importGame(uri) != null -> { added++; known.add(name to size) }
-                            else -> failed++
+                        if (!looksLikeGame(context, uri)) {
+                            skipped++
+                            continue
+                        }
+                        when (val result = library.importGame(uri)) {
+                            is ImportResult.Added -> added++
+                            is ImportResult.Refused -> refused.add(result)
+                            is ImportResult.Newer -> {
+                                val update = result.update
+                                val pending = updates[update.targetId]?.newVersion
+                                val best = GameIdentities.parseVersion(pending).orEmpty()
+                                val mine = GameIdentities.parseVersion(update.newVersion).orEmpty()
+                                if (pending == null || newerThan(mine, best)) updates[update.targetId] = update
+                            }
+                            ImportResult.Failed -> failed++
                         }
                     } catch (e: Exception) {
                         AppLog.e("import failed: $name", e)
@@ -674,5 +689,5 @@ fun importFolder(context: Context, tree: Uri, library: GameLibrary, progress: (S
             failed++
         }
     }
-    return Triple(added, skipped, failed)
+    return FolderSummary(added, skipped, failed, refused, updates.values.toList())
 }

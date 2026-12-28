@@ -28,10 +28,34 @@ const val SCREEN_MODE_AUTO = 0
 const val SCREEN_MODE_DECLARED = 1
 const val SCREEN_MODE_FRAME = 2
 
+/** 导入一个文件的结果 */
+sealed class ImportResult {
+    data class Added(val entry: GameEntry) : ImportResult()
+
+    /** 内容相同、版本相同或更旧：不导入 */
+    data class Refused(val sourceName: String, val existingName: String, val verdict: Verdict, val newVersion: String?, val oldVersion: String?) :
+        ImportResult()
+
+    /** 版本更高：等用户决定 */
+    data class Newer(val update: PendingUpdate) : ImportResult()
+
+    object Failed : ImportResult()
+}
+
+data class PendingUpdate(
+    val uri: Uri,
+    val targetId: String,
+    val targetName: String,
+    val sourceName: String,
+    val newVersion: String?,
+    val oldVersion: String?,
+    val savesKept: Boolean,
+)
+
 class GameLibrary(context: Context) {
     private val root = File(context.filesDir, "games").apply { mkdirs() }
     private val contentResolver = context.contentResolver
-
+    private val identities = HashMap<String, GameIdentity>() // 游戏 id → 查重信息
 
     /** 저장된 게임들을 스캔 (이름순) */
     fun list(): List<GameEntry> =
@@ -64,51 +88,121 @@ class GameLibrary(context: Context) {
         }
     }
 
-    /** SAF Uri에서 게임을 임포트 (복사 + 표지/이름 추출·캐시). 실패 시 null. */
-    fun importGame(uri: Uri): GameEntry? {
+    private class Package(val sourceName: String, val sourceSize: Long, val filename: String, val bytes: ByteArray, val converted: Boolean)
+
+    private fun read(uri: Uri): Package? = try {
         val sourceName = queryDisplayName(uri) ?: uri.lastPathSegment ?: "game.zip"
-        val source = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-        // ALZ/RAR 先解包成 zip，之后和普通游戏包一样处理
-        val converted = try {
-            ArchiveConvert.toZip(source)
-        } catch (e: Exception) {
-            AppLog.e("unpack failed: $sourceName", e)
-            return null
+        contentResolver.openInputStream(uri)?.use { it.readBytes() }?.let { source ->
+            // ALZ/RAR 先解包成 zip，之后和普通游戏包一样处理
+            val converted = ArchiveConvert.toZip(source)
+            val filename = if (converted != null) sourceName.substringBeforeLast('.') + ".zip" else sourceName
+            Package(sourceName, source.size.toLong(), filename, converted ?: source, converted != null)
         }
-        val bytes = converted ?: source
-        val filename = if (converted != null) sourceName.substringBeforeLast('.') + ".zip" else sourceName
-
-        val id = UUID.randomUUID().toString()
-        val dir = File(root, id).apply { mkdirs() }
-        File(dir, filename).writeBytes(bytes)
-
-        WipiNative.nativeGameIcon(bytes)?.let { File(dir, "cover.png").writeBytes(it) }
-
-        // 게임명: __adf__(EUC-KR) → 없으면 파일명(확장자 제거)
-        val name = WipiNative.nativeGameName(bytes)
-            ?.toString(Charset.forName("EUC-KR"))
-            ?: filename.substringBeforeLast('.')
-
-        File(dir, "meta.json").writeText(
-            JSONObject()
-                .put("name", name)
-                .put("filename", filename)
-                .put("declaredScreen", WipiNative.nativeGameScreen(bytes))
-                .apply { if (converted != null) put("sourceName", sourceName).put("sourceSize", source.size.toLong()) }
-                .toString()
-        )
-
-        return load(dir)
+    } catch (e: Exception) {
+        AppLog.e("read failed: $uri", e)
+        null
     }
 
-    /** 从 ALZ/RAR 解包导入过的原文件（文件名，大小），文件夹扫描时用来跳过 */
-    fun unpackedSources(): List<Pair<String, Long>> =
-        root.listFiles().orEmpty().mapNotNull { dir ->
-            try {
-                val meta = JSONObject(File(dir, "meta.json").readText())
-                if (meta.has("sourceName")) meta.getString("sourceName") to meta.getLong("sourceSize") else null
+    /**
+     * 从 SAF Uri 导入游戏。重复的和旧版本不导入；版本更高的返回 [ImportResult.Newer]，由用户决定。
+     * [keepBoth] 为 true 时不查重直接添加（用户选了“两个都保留”）。在后台线程调用。
+     */
+    @Synchronized
+    fun importGame(uri: Uri, keepBoth: Boolean = false): ImportResult {
+        val pkg = read(uri) ?: return ImportResult.Failed
+        val identity = GameIdentities.inspect(pkg.bytes)
+        if (!keepBoth) {
+            val known = knownIdentities()
+            val match = GameIdentities.match(identity, known.map { it.second })
+            if (match.verdict != Verdict.NEW) {
+                val (id, old) = known[match.index]
+                val name = readMeta(id)?.optString("name").orEmpty()
+                return if (match.verdict == Verdict.NEWER) {
+                    val saves = GameIdentities.sameSaveId(identity.key, old.key)
+                    ImportResult.Newer(PendingUpdate(uri, id, name, pkg.sourceName, identity.version, old.version, saves))
+                } else {
+                    ImportResult.Refused(pkg.sourceName, name, match.verdict, identity.version, old.version)
+                }
+            }
+        }
+
+        val dir = File(root, UUID.randomUUID().toString()).apply { mkdirs() }
+        File(dir, pkg.filename).writeBytes(pkg.bytes)
+        // 게임명: __adf__(EUC-KR) → 없으면 파일명(확장자 제거)
+        val name = WipiNative.nativeGameName(pkg.bytes)
+            ?.toString(Charset.forName("EUC-KR"))
+            ?: pkg.filename.substringBeforeLast('.')
+        writePackageInfo(dir, JSONObject().put("name", name), pkg, pkg.filename, identity)
+        return load(dir)?.let { ImportResult.Added(it) } ?: ImportResult.Failed
+    }
+
+    /**
+     * 用新版替换旧版：旧游戏包删除，游戏名、设置、存档目录和翻译保留。
+     * 文件名沿用旧的（扩展名跟新包），因为金手指和专用翻译会按文件名匹配。
+     */
+    @Synchronized
+    fun applyUpdate(update: PendingUpdate): Boolean {
+        val dir = File(root, update.targetId)
+        val meta = readMeta(update.targetId) ?: return false
+        val pkg = read(update.uri) ?: return false
+        return try {
+            val oldName = meta.getString("filename")
+            val filename = oldName.substringBeforeLast('.') + "." + pkg.filename.substringAfterLast('.', "zip")
+            // 先写到临时文件，写失败时旧版还在
+            val temp = File(dir, "update.tmp")
+            temp.writeBytes(pkg.bytes)
+            if (!temp.renameTo(File(dir, filename))) return false
+            writePackageInfo(dir, meta, pkg, filename, GameIdentities.inspect(pkg.bytes))
+            if (oldName != filename) File(dir, oldName).delete()
+            true
+        } catch (e: Exception) {
+            AppLog.e("update failed: ${update.sourceName}", e)
+            false
+        }
+    }
+
+    private fun writePackageInfo(dir: File, meta: JSONObject, pkg: Package, filename: String, identity: GameIdentity) {
+        WipiNative.nativeGameIcon(pkg.bytes)?.let { File(dir, "cover.png").writeBytes(it) }
+        meta.put("filename", filename).put("declaredScreen", WipiNative.nativeGameScreen(pkg.bytes))
+        if (pkg.converted) meta.put("sourceName", pkg.sourceName).put("sourceSize", pkg.sourceSize)
+        putIdentity(meta, identity)
+        File(dir, "meta.json").writeText(meta.toString())
+        identities[dir.name] = identity
+    }
+
+    private fun putIdentity(meta: JSONObject, identity: GameIdentity) {
+        meta.put("fingerprint", identity.fingerprint)
+            .put("gameKey", identity.key.orEmpty())
+            .put("version", identity.version.orEmpty())
+    }
+
+    /** 库里所有游戏的查重信息。以前导入的游戏第一次用到时读包计算，记进 meta.json */
+    private fun knownIdentities(): List<Pair<String, GameIdentity>> =
+        root.listFiles().orEmpty().filter { it.isDirectory }.sortedBy { it.name }.mapNotNull { dir ->
+            val id = dir.name
+            val identity = identities[id] ?: try {
+                val meta = readMeta(id)
+                if (meta == null) {
+                    null
+                } else if (meta.has("fingerprint")) {
+                    GameIdentity(
+                        meta.getString("fingerprint"),
+                        meta.optString("gameKey").ifEmpty { null },
+                        meta.optString("version").ifEmpty { null },
+                    )
+                } else {
+                    GameIdentities.inspect(File(dir, meta.getString("filename")).readBytes()).also {
+                        putIdentity(meta, it)
+                        File(dir, "meta.json").writeText(meta.toString())
+                    }
+                }
             } catch (e: Exception) {
+                AppLog.e("identity failed: $id", e)
                 null
+            }
+            identity?.let {
+                identities[id] = it
+                id to it
             }
         }
 
@@ -120,7 +214,7 @@ class GameLibrary(context: Context) {
      * 이 항목이 생기기 전에 임포트한 게임은 처음 물을 때 패키지를 읽어 meta.json에 적어 둔다.
      */
     fun declaredScreen(entry: GameEntry): Int {
-        val meta = readMeta(entry)
+        val meta = readMeta(entry.id)
         if (meta != null && meta.has("declaredScreen")) return meta.optInt("declaredScreen")
 
         val declared = try {
@@ -132,20 +226,21 @@ class GameLibrary(context: Context) {
         return declared
     }
 
-    private fun readMeta(entry: GameEntry): JSONObject? = try {
-        JSONObject(File(File(root, entry.id), "meta.json").readText())
+    private fun readMeta(id: String): JSONObject? = try {
+        JSONObject(File(File(root, id), "meta.json").readText())
     } catch (e: Exception) {
         null
     }
 
     private fun updateMeta(entry: GameEntry, change: (JSONObject) -> Unit) {
-        val meta = readMeta(entry) ?: return
+        val meta = readMeta(entry.id) ?: return
         change(meta)
         File(File(root, entry.id), "meta.json").writeText(meta.toString())
     }
 
     fun delete(entry: GameEntry) {
         File(root, entry.id).deleteRecursively()
+        identities.remove(entry.id)
     }
 
     private fun queryDisplayName(uri: Uri): String? =

@@ -64,6 +64,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SportsEsports
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -374,11 +375,6 @@ class MainActivity : ComponentActivity() {
                     error = errorMessage,
                     onDismissError = { errorMessage = null },
                     onPlay = { entry -> playRequested(entry) },
-                    onImport = { uri ->
-                        val entry = library.importGame(uri)
-                        games = library.list()
-                        entry != null
-                    },
                     onDelete = { entry ->
                         library.delete(entry)
                         CheatState.forget(this@MainActivity, entry.id)
@@ -964,7 +960,6 @@ class MainActivity : ComponentActivity() {
         error: String?,
         onDismissError: () -> Unit,
         onPlay: (GameEntry) -> Unit,
-        onImport: (Uri) -> Boolean,
         onDelete: (GameEntry) -> Unit,
         declaredScreen: (GameEntry) -> Int,
         onScreenMode: (GameEntry, Int) -> Unit,
@@ -975,6 +970,28 @@ class MainActivity : ComponentActivity() {
     ) {
         var busy by remember { mutableStateOf<String?>(null) }
         val scope = rememberCoroutineScope()
+        var updates by remember { mutableStateOf(listOf<PendingUpdate>()) } // 版本更高、逐个询问
+        var notice by remember { mutableStateOf<String?>(null) } // 导入结果说明
+
+        fun refusedLine(r: ImportResult.Refused): String = r.sourceName + "\n  → " + when (r.verdict) {
+            Verdict.SAME_CONTENT -> tr("已有完全相同的：${r.existingName}", "identical to: ${r.existingName}")
+            Verdict.OLDER -> tr("已有更新版本 ${r.oldVersion}（本文件 ${r.newVersion}）：${r.existingName}", "newer ${r.oldVersion} exists (this is ${r.newVersion}): ${r.existingName}")
+            else -> tr("已有同版本 ${r.oldVersion}：${r.existingName}", "same version ${r.oldVersion} exists: ${r.existingName}")
+        }
+
+        fun resolveUpdate(update: PendingUpdate, replace: Boolean) {
+            updates = updates.drop(1)
+            busy = update.sourceName
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    if (replace) library.applyUpdate(update) else library.importGame(update.uri, keepBoth = true) is ImportResult.Added
+                }
+                busy = null
+                onRefresh()
+                if (!ok) notice = tr("处理失败：${update.sourceName}", "Failed: ${update.sourceName}")
+            }
+        }
+
         val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
             if (tree != null) {
                 busy = ""
@@ -982,7 +999,12 @@ class MainActivity : ComponentActivity() {
                     val r = withContext(Dispatchers.IO) { importFolder(this@MainActivity, tree, library) { busy = it } }
                     busy = null
                     onRefresh()
-                    Toast.makeText(this@MainActivity, tr("导入 ${r.first} 个，跳过 ${r.second} 个，失败 ${r.third} 个", "Imported ${r.first}, skipped ${r.second}, failed ${r.third}"), Toast.LENGTH_LONG).show()
+                    updates = r.updates
+                    val counts = tr(
+                        "导入 ${r.added} 个，重复/旧版拒绝 ${r.refused.size} 个，不是游戏 ${r.skipped} 个，失败 ${r.failed} 个，待确认更新 ${r.updates.size} 个",
+                        "Imported ${r.added}, duplicates/older refused ${r.refused.size}, not games ${r.skipped}, failed ${r.failed}, updates to confirm ${r.updates.size}",
+                    )
+                    notice = (listOf(counts) + r.refused.map { refusedLine(it) }).joinToString("\n\n")
                 }
             }
         }
@@ -1223,7 +1245,20 @@ class MainActivity : ComponentActivity() {
 
         // zip/jar만 (iOS allowedContentTypes 대응). octet-stream은 파일관리자가 타입을 모르는 경우 대비
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null && !onImport(uri)) importError = readError
+            if (uri != null) {
+                busy = ""
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) { library.importGame(uri) }
+                    busy = null
+                    onRefresh()
+                    when (result) {
+                        is ImportResult.Added -> {}
+                        is ImportResult.Refused -> notice = tr("没有导入：", "Not imported:") + "\n\n" + refusedLine(result)
+                        is ImportResult.Newer -> updates = listOf(result.update)
+                        ImportResult.Failed -> importError = readError
+                    }
+                }
+            }
         }
 
         var addMenu by remember { mutableStateOf(false) } // 顶栏 + 的菜单
@@ -1277,7 +1312,7 @@ class MainActivity : ComponentActivity() {
                     GameGrid(
                         games = games,
                         names = names,
-                        keysEnabled = keysEnabled && !addMenu && error == null && menuTarget == null && deleteTarget == null && renumberTarget == null && importError == null && busy == null,
+                        keysEnabled = keysEnabled && !addMenu && error == null && menuTarget == null && deleteTarget == null && renumberTarget == null && importError == null && busy == null && notice == null && updates.isEmpty(),
                         onPlay = onPlay,
                         onMenu = { menuTarget = it },
                         onImportFolder = { folderPicker.launch(null) },
@@ -1358,6 +1393,40 @@ class MainActivity : ComponentActivity() {
 
         // 运行报错：全屏盖住列表，只能按返回键 / 确定键（或点按钮）回到游戏菜单
         error?.let { ErrorOverlay(it, keysEnabled, onDismissError) }
+
+        // 批量导入时先看结果说明，关掉后再逐个询问更新
+        notice?.let {
+            AlertDialog(
+                onDismissRequest = { notice = null },
+                title = { Text(tr("导入结果", "Import result")) },
+                text = { Text(it, modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) },
+                confirmButton = { TextButton(onClick = { notice = null }) { Text(tr("知道了", "OK")) } },
+            )
+        }
+        updates.firstOrNull()?.takeIf { notice == null && busy == null }?.let { update ->
+            val warning = if (update.savesKept) {
+                tr("存档和翻译会保留（金手指可能需要重新找）。", "Saves and translations are kept (cheats may need to be redone).")
+            } else {
+                tr("注意：两个包的 AID 不同，更新后旧存档可能读不到。", "Warning: the AID differs, so old saves may not load after updating.")
+            }
+            AlertDialog(
+                onDismissRequest = { updates = updates.drop(1) },
+                title = { Text(tr("发现新版本，是否更新并删除旧版本？", "Newer version found. Update and delete the old one?")) },
+                text = {
+                    Text(
+                        "${update.targetName}\n${update.oldVersion} → ${update.newVersion}\n${update.sourceName}\n\n$warning",
+                        modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                    )
+                },
+                confirmButton = { TextButton(onClick = { resolveUpdate(update, true) }) { Text(tr("更新并删除旧版", "Update")) } },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = { resolveUpdate(update, false) }) { Text(tr("两个都保留", "Keep both")) }
+                        TextButton(onClick = { updates = updates.drop(1) }) { Text(tr("不导入", "Skip")) }
+                    }
+                },
+            )
+        }
 
         // 임포트 실패 알럿 (iOS alert 대응)
         importError?.let {

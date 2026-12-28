@@ -1,0 +1,73 @@
+﻿导入查重测试报告（按 KTF_WIPI → 韩国KTF → LGT_WIPI → 韩国LGT → SKVM → 韩国SKT → Ez-i → Other → BREW → GVM 的顺序模拟导入）
+共 1249 个包：入库 806，内容完全相同 381，同版本拒绝 49，旧版本拒绝 8，发现新版 3，打不开 2。
+全部再导一遍：放进来 0 个。
+
+== 发现新版（手机上会弹窗询问）
+질주쾌감 스케쳐 (상위버전).zip（01.00.05）  ←→  已有：Sketcher - The Thrill of Speed.zip（01.00.01）
+영웅서기3 (1.01ver).zip（01.00.04）  ←→  已有：Heroes Lore 3.zip（01.00.02）
+Dragon Knight II (port).zip（1.0.6）  ←→  已有：[LGT 다운타운] 드래곤나이트2.zip（1.0.0）
+
+== 旧版本，拒绝
+Master of Sword 2 - Small Screen.zip（01.00.07）  ←→  已有：Master of Sword 2 - Large Screen.zip（01.00.09）
+마스터오브소드2-작은화면.zip（01.00.07）  ←→  已有：Master of Sword 2 - Large Screen.zip（01.00.09）
+에픽크로니클pe.zip（01.00.00）  ←→  已有：Epic Chronicle PE.zip（01.00.02）
+질주쾌감 스케쳐.zip（01.00.01）  ←→  已有：질주쾌감 스케쳐 (상위버전).zip（01.00.05）
+붕어빵타이쿤3큰화면.zip（01.00.01）  ←→  已有：Bunggeoppang Tycoon 3 (small screen).zip（01.00.02）
+프린세스메이커4.zip（01.00.02）  ←→  已有：프린세스메이커4 작은화면.zip（01.00.03）
+Zenonia 3 - The Midgard Story.zip（01.00.02）  ←→  已有：Zenonia 3 - The Midgard Story (Touch Phones).zip（01.00.03）
+영웅서기3.zip（01.00.02）  ←→  已有：영웅서기3 (1.01ver).zip（01.00.04）
+
+== 版本相同但内容不同，拒绝（想保留哪个请看这里）
+Skipping Stones.zip（01.00.04）  ←→  已有：Skipping Stones 3.zip（01.00.04）
+Dragon Knight 3.zip（01.00.04）  ←→  已有：Dragon Knight 3 (crack).zip（01.00.04）
+Heroes Lore 4 - Phantasmal Mask.zip（01.00.03）  ←→  已有：Heroes Lore 4 (Touch Phones).zip（01.00.03）
+2010 Pro Baseball.zip（01.00.02）  ←→  已有：Chroisen.zip（01.00.02）
+OZ 천공의 기사단.zip（01.00.00）  ←→  已有：Oz - Knights of the Sky.zip（01.00.00）
+귀혼무사편.zip（01.00.07）  ←→  已有：Ghost Online - Warrior Chapter.zip（01.00.07）
+드래곤나이트 ex.zip（01.00.10）  ←→  已有：Dragon Knight EX.zip（01.00.10）
+마법상점타이쿤2.zip（01.00.00）  ←→  已有：Magic Shop Tycoon 2.zip（01.00.00）
+메이플스토리(전사편).zip（01.00.05）  ←→  已有：MapleStory Warrior Edition.zip（01.00.05）
+세븐스소드.zip（01.00.02）  ←→  已有：Seventh Sword.zip（01.00.02）
+영웅서기2.zip（01.00.07）  ←→  已有：Heroes Lore 2 - Knight of Frozen Sea.zip（01.00.07）
+영웅서기4.zip（01.00.03）  ←→  已有：Heroes Lore 4 (Touch Phones).zip（01.00.03）
+영웅전설3 하얀마녀 [版本1].zip（01.00.02）  ←→  已有：The Legend of Heroes 3 - White Witch.zip（01.00.02）
+요구르팅.zip（01.00.00）  ←→  已有：Yogurting.zip（01.00.00）
+이노티아1.zip（01.00.05）  ←→  已有：Chronicles of Inotia.zip（01.00.05）
+이노티아연대기2.zip（01.00.01）  ←→  已有：Chronicles of Inotia 2.zip（01.00.01）
+일지매 영웅전기.zip（01.00.02）  ←→  已有：Iljimae Hero Chronicles.zip（01.00.02）
+지크.zip（01.00.04）  ←→  已有：Zic.zip（01.00.04）
+투스워즈.zip（01.00.05）  ←→  已有：Two Swords.zip（01.00.05）
+리얼싸커2009.zip（01.00.02）  ←→  已有：Real Soccer 2009.zip（01.00.02）
+삼국축구대전.zip（01.00.01）  ←→  已有：Three Kingdoms Soccer Battle.zip（01.00.01）
+놈3.zip（01.00.03）  ←→  已有：Nom 3.zip（01.00.03）
+슈퍼액션히어로2.zip（01.00.03）  ←→  已有：Super Action Hero 2.zip（01.00.03）
+랩업만이살길.zip（02.00.03）  ←→  已有：Leb Eob Man Isalgil.zip（02.00.03）
+리듬스타1.zip（01.00.03）  ←→  已有：Rhythm Star (74 download songs).zip（01.00.03）
+리얼비트.zip（01.00.03）  ←→  已有：Real Beat.zip（01.00.03）
+무한의통통 [版本2].zip（01.00.00）  ←→  已有：Infinite Bounciness.zip（01.00.00）
+크아bnb2007(큰화면).zip（01.00.00）  ←→  已有：Crazy Arcade BnB 2007.zip（01.00.00）
+미니게임천국2.zip（01.00.01）  ←→  已有：Mini Game Heaven 2.zip（01.00.01）
+다마고치M.zip（01.00.01）  ←→  已有：Tamagotchi M.zip（01.00.01）
+더팜2.zip（01.00.01）  ←→  已有：The Farm 2.zip（01.00.01）
+마이프린세스2.zip（01.00.00）  ←→  已有：My Princess 2.zip（01.00.00）
+서울타이쿤2.zip（01.00.01）  ←→  已有：Seoul Tycoon 2.zip（01.00.01）
+인형뽑기타이쿤.zip（02.00.03）  ←→  已有：Claw Machine Tycoon.zip（02.00.03）
+치킨타이쿤.zip（01.00.05）  ←→  已有：Chicken Tycoon.zip（01.00.05）
+피자타이쿤2.zip（01.00.04）  ←→  已有：Pizza Tycoon 2.zip（01.00.04）
+Destinia.zip（01.00.01）  ←→  已有：Destinia (lv99 instantly).zip（01.00.01）
+영웅서기4 2.zip（01.00.01）  ←→  已有：Heroes Lore 4.zip（01.00.01）
+영웅서기5 칠흑의계약.zip（01.00.01）  ←→  已有：Heroes Lore 5.zip（01.00.01）
+판타지포에버3.zip（01.00.01）  ←→  已有：Fantasy Forever 3.zip（01.00.01）
+데빌메이크라이.zip（01.00.01）  ←→  已有：Devil May Cry.zip（01.00.01）
+액션퍼즐패밀리2.zip（01.00.03）  ←→  已有：Action Puzzle Family 2.zip（01.00.03）
+Alive.zip（1.0）  ←→  已有：Alive.zip（1.0）
+대해적시대 [版本2].zip（1.0.0）  ←→  已有：The Age of Pirates.zip（1.0.0）
+웰루시아 [版本2].zip（1.7.0）  ←→  已有：Welusia.zip（1.7.0）
+미니동화TING.zip（1.0.0）  ←→  已有：Mini Fairy Tale TING.zip（1.0.0）
+[SKVM]얼라이브.zip（1.0）  ←→  已有：Alive.zip（1.0）
+더팜2 [版本1].zip（1.0.0）  ←→  已有：The Farm 2.zip（1.0.0）
+[LGT 다운타운] 팔콤영웅전설 EP1(큰화).zip（1.0.6）  ←→  已有：15.jar（1.0.6）
+
+== 打不开
+Black Hawk Down.alz：压缩包数据不完整
+생존일기.rar：RAR，本次测试环境缺少解包库，未测
