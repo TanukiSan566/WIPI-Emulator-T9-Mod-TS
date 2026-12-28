@@ -32,18 +32,20 @@ const val SCREEN_MODE_FRAME = 2
 sealed class ImportResult {
     data class Added(val entry: GameEntry) : ImportResult()
 
-    /** 内容相同、版本相同或更旧：不导入 */
+    /** 内容完全相同，或确定是旧版：不导入 */
     data class Refused(val sourceName: String, val existingName: String, val verdict: Verdict, val newVersion: String?, val oldVersion: String?) :
         ImportResult()
 
-    /** 版本更高：等用户决定 */
-    data class Newer(val update: PendingUpdate) : ImportResult()
+    /** 版本更高、版本相同但内容不同、或认不准：等用户决定 */
+    data class Ask(val pending: PendingImport) : ImportResult()
 
     object Failed : ImportResult()
 }
 
-data class PendingUpdate(
+data class PendingImport(
     val uri: Uri,
+    val identity: GameIdentity,
+    val verdict: Verdict,
     val targetId: String,
     val targetName: String,
     val sourceName: String,
@@ -104,7 +106,7 @@ class GameLibrary(context: Context) {
     }
 
     /**
-     * 从 SAF Uri 导入游戏。重复的和旧版本不导入；版本更高的返回 [ImportResult.Newer]，由用户决定。
+     * 从 SAF Uri 导入游戏。内容相同和旧版本不导入；版本更高或有疑问的返回 [ImportResult.Ask]，由用户决定。
      * [keepBoth] 为 true 时不查重直接添加（用户选了“两个都保留”）。在后台线程调用。
      */
     @Synchronized
@@ -117,9 +119,8 @@ class GameLibrary(context: Context) {
             if (match.verdict != Verdict.NEW) {
                 val (id, old) = known[match.index]
                 val name = readMeta(id)?.optString("name").orEmpty()
-                return if (match.verdict == Verdict.NEWER) {
-                    val saves = GameIdentities.sameSaveId(identity.key, old.key)
-                    ImportResult.Newer(PendingUpdate(uri, id, name, pkg.sourceName, identity.version, old.version, saves))
+                return if (match.ask) {
+                    ImportResult.Ask(pendingImport(uri, identity, match, id, old, name, pkg.sourceName))
                 } else {
                     ImportResult.Refused(pkg.sourceName, name, match.verdict, identity.version, old.version)
                 }
@@ -136,12 +137,29 @@ class GameLibrary(context: Context) {
         return load(dir)?.let { ImportResult.Added(it) } ?: ImportResult.Failed
     }
 
+    private fun pendingImport(uri: Uri, identity: GameIdentity, match: Match, id: String, old: GameIdentity, name: String, sourceName: String) =
+        PendingImport(
+            uri, identity, match.verdict, id, name, sourceName, identity.version, old.version,
+            GameIdentities.sameSaveId(identity.key, old.key),
+        )
+
+    /** 每处理完一个询问，剩下的要对照最新的库重新判断；不用再问的返回 null */
+    @Synchronized
+    fun recheck(pending: PendingImport): PendingImport? {
+        val known = knownIdentities()
+        val match = GameIdentities.match(pending.identity, known.map { it.second })
+        if (!match.ask) return null
+        val (id, old) = known[match.index]
+        val name = readMeta(id)?.optString("name").orEmpty()
+        return pendingImport(pending.uri, pending.identity, match, id, old, name, pending.sourceName)
+    }
+
     /**
-     * 用新版替换旧版：旧游戏包删除，游戏名、设置、存档目录和翻译保留。
+     * 用选中的包替换库里的游戏：旧游戏包删除，游戏名、设置、存档目录和翻译保留。
      * 文件名沿用旧的（扩展名跟新包），因为金手指和专用翻译会按文件名匹配。
      */
     @Synchronized
-    fun applyUpdate(update: PendingUpdate): Boolean {
+    fun applyUpdate(update: PendingImport): Boolean {
         val dir = File(root, update.targetId)
         val meta = readMeta(update.targetId) ?: return false
         val pkg = read(update.uri) ?: return false

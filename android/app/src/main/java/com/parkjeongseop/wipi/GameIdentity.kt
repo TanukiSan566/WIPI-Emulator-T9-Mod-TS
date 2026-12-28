@@ -20,8 +20,12 @@ data class GameIdentity(val fingerprint: String, val key: String?, val version: 
 
 enum class Verdict { NEW, SAME_CONTENT, SAME_VERSION, OLDER, NEWER }
 
-/** [index] 是库里对应游戏的下标，NEW 时为 -1 */
-data class Match(val verdict: Verdict, val index: Int)
+/** [index] 是库里对应游戏的下标，NEW 时为 -1。[byNameOnly]：AID 对不上，靠游戏名认出来的 */
+data class Match(val verdict: Verdict, val index: Int, val byNameOnly: Boolean = false) {
+    /** 要不要问用户：内容完全相同和确定是旧版的直接不导入，其余有疑问的都问 */
+    val ask: Boolean
+        get() = verdict == Verdict.NEWER || verdict == Verdict.SAME_VERSION || (verdict == Verdict.OLDER && byNameOnly)
+}
 
 object GameIdentities {
     private val MARKERS = listOf("__adf__", "app_info", ".msd", ".jad", "meta-inf/manifest.mf")
@@ -60,14 +64,14 @@ object GameIdentities {
         var bestVersion: List<Long> = emptyList()
         library.forEachIndexed { i, other ->
             val v = parseVersion(other.version)
-            if (other.key != null && sameGame(key, other.key) && v != null && (best < 0 || compare(v, bestVersion) > 0)) {
+            if (other.key != null && sameGame(key, other.key) && v != null && (best < 0 || compare(v, bestVersion) > 0 || (compare(v, bestVersion) == 0 && other.key == key))) {
                 best = i
                 bestVersion = v
             }
         }
         if (best < 0) return Match(Verdict.NEW, -1)
         val order = compare(version, bestVersion)
-        return Match(if (order > 0) Verdict.NEWER else if (order < 0) Verdict.OLDER else Verdict.SAME_VERSION, best)
+        return Match(if (order > 0) Verdict.NEWER else if (order < 0) Verdict.OLDER else Verdict.SAME_VERSION, best, !sameSaveId(key, library[best].key))
     }
 
     private fun sameGame(a: String, b: String): Boolean {

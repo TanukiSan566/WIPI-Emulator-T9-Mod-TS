@@ -1,5 +1,5 @@
 ﻿导入查重测试报告（按 KTF_WIPI → 韩国KTF → LGT_WIPI → 韩国LGT → SKVM → 韩国SKT → Ez-i → Other → BREW → GVM 的顺序模拟导入）
-共 1249 个包：入库 806，内容完全相同 381，同版本拒绝 49，旧版本拒绝 8，发现新版 3，打不开 2。
+共 1249 个包：入库 806，内容完全相同 381，同版本内容不同 49（询问），旧版本 8（其中 3 个询问、5 个直接拒绝），发现新版 3（询问），打不开 2。
 全部再导一遍：放进来 0 个。
 
 == 发现新版（手机上会弹窗询问）
@@ -7,7 +7,7 @@
 영웅서기3 (1.01ver).zip（01.00.04）  ←→  已有：Heroes Lore 3.zip（01.00.02）
 Dragon Knight II (port).zip（1.0.6）  ←→  已有：[LGT 다운타운] 드래곤나이트2.zip（1.0.0）
 
-== 旧版本，拒绝
+== 旧版本（靠游戏名认出、AID 对不上的 3 个会询问，其余拒绝）
 Master of Sword 2 - Small Screen.zip（01.00.07）  ←→  已有：Master of Sword 2 - Large Screen.zip（01.00.09）
 마스터오브소드2-작은화면.zip（01.00.07）  ←→  已有：Master of Sword 2 - Large Screen.zip（01.00.09）
 에픽크로니클pe.zip（01.00.00）  ←→  已有：Epic Chronicle PE.zip（01.00.02）
@@ -17,7 +17,7 @@ Master of Sword 2 - Small Screen.zip（01.00.07）  ←→  已有：Master of S
 Zenonia 3 - The Midgard Story.zip（01.00.02）  ←→  已有：Zenonia 3 - The Midgard Story (Touch Phones).zip（01.00.03）
 영웅서기3.zip（01.00.02）  ←→  已有：영웅서기3 (1.01ver).zip（01.00.04）
 
-== 版本相同但内容不同，拒绝（想保留哪个请看这里）
+== 版本相同但内容不同（手机上会弹窗询问）
 Skipping Stones.zip（01.00.04）  ←→  已有：Skipping Stones 3.zip（01.00.04）
 Dragon Knight 3.zip（01.00.04）  ←→  已有：Dragon Knight 3 (crack).zip（01.00.04）
 Heroes Lore 4 - Phantasmal Mask.zip（01.00.03）  ←→  已有：Heroes Lore 4 (Touch Phones).zip（01.00.03）

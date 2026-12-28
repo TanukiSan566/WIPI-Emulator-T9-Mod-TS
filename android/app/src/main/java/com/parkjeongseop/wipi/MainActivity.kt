@@ -970,25 +970,29 @@ class MainActivity : ComponentActivity() {
     ) {
         var busy by remember { mutableStateOf<String?>(null) }
         val scope = rememberCoroutineScope()
-        var updates by remember { mutableStateOf(listOf<PendingUpdate>()) } // 版本更高、逐个询问
+        var asks by remember { mutableStateOf(listOf<PendingImport>()) } // 逐个询问
         var notice by remember { mutableStateOf<String?>(null) } // 导入结果说明
 
         fun refusedLine(r: ImportResult.Refused): String = r.sourceName + "\n  → " + when (r.verdict) {
             Verdict.SAME_CONTENT -> tr("已有完全相同的：${r.existingName}", "identical to: ${r.existingName}")
             Verdict.OLDER -> tr("已有更新版本 ${r.oldVersion}（本文件 ${r.newVersion}）：${r.existingName}", "newer ${r.oldVersion} exists (this is ${r.newVersion}): ${r.existingName}")
-            else -> tr("已有同版本 ${r.oldVersion}：${r.existingName}", "same version ${r.oldVersion} exists: ${r.existingName}")
+            else -> r.existingName
         }
 
-        fun resolveUpdate(update: PendingUpdate, replace: Boolean) {
-            updates = updates.drop(1)
-            busy = update.sourceName
+        // replace: true 替换旧版，false 两个都保留
+        fun resolveAsk(pending: PendingImport, replace: Boolean) {
+            val rest = asks.drop(1)
+            asks = emptyList()
+            busy = pending.sourceName
             scope.launch {
-                val ok = withContext(Dispatchers.IO) {
-                    if (replace) library.applyUpdate(update) else library.importGame(update.uri, keepBoth = true) is ImportResult.Added
+                val (ok, remaining) = withContext(Dispatchers.IO) {
+                    val done = if (replace) library.applyUpdate(pending) else library.importGame(pending.uri, keepBoth = true) is ImportResult.Added
+                    done to rest.mapNotNull { library.recheck(it) }
                 }
                 busy = null
+                asks = remaining
                 onRefresh()
-                if (!ok) notice = tr("处理失败：${update.sourceName}", "Failed: ${update.sourceName}")
+                if (!ok) notice = tr("处理失败：${pending.sourceName}", "Failed: ${pending.sourceName}")
             }
         }
 
@@ -999,10 +1003,10 @@ class MainActivity : ComponentActivity() {
                     val r = withContext(Dispatchers.IO) { importFolder(this@MainActivity, tree, library) { busy = it } }
                     busy = null
                     onRefresh()
-                    updates = r.updates
+                    asks = r.asks
                     val counts = tr(
-                        "导入 ${r.added} 个，重复/旧版拒绝 ${r.refused.size} 个，不是游戏 ${r.skipped} 个，失败 ${r.failed} 个，待确认更新 ${r.updates.size} 个",
-                        "Imported ${r.added}, duplicates/older refused ${r.refused.size}, not games ${r.skipped}, failed ${r.failed}, updates to confirm ${r.updates.size}",
+                        "导入 ${r.added} 个，重复/旧版拒绝 ${r.refused.size} 个，不是游戏 ${r.skipped} 个，失败 ${r.failed} 个，待确认 ${r.asks.size} 个",
+                        "Imported ${r.added}, duplicates/older refused ${r.refused.size}, not games ${r.skipped}, failed ${r.failed}, to confirm ${r.asks.size}",
                     )
                     notice = (listOf(counts) + r.refused.map { refusedLine(it) }).joinToString("\n\n")
                 }
@@ -1254,7 +1258,7 @@ class MainActivity : ComponentActivity() {
                     when (result) {
                         is ImportResult.Added -> {}
                         is ImportResult.Refused -> notice = tr("没有导入：", "Not imported:") + "\n\n" + refusedLine(result)
-                        is ImportResult.Newer -> updates = listOf(result.update)
+                        is ImportResult.Ask -> asks = listOf(result.pending)
                         ImportResult.Failed -> importError = readError
                     }
                 }
@@ -1312,7 +1316,7 @@ class MainActivity : ComponentActivity() {
                     GameGrid(
                         games = games,
                         names = names,
-                        keysEnabled = keysEnabled && !addMenu && error == null && menuTarget == null && deleteTarget == null && renumberTarget == null && importError == null && busy == null && notice == null && updates.isEmpty(),
+                        keysEnabled = keysEnabled && !addMenu && error == null && menuTarget == null && deleteTarget == null && renumberTarget == null && importError == null && busy == null && notice == null && asks.isEmpty(),
                         onPlay = onPlay,
                         onMenu = { menuTarget = it },
                         onImportFolder = { folderPicker.launch(null) },
@@ -1403,26 +1407,38 @@ class MainActivity : ComponentActivity() {
                 confirmButton = { TextButton(onClick = { notice = null }) { Text(tr("知道了", "OK")) } },
             )
         }
-        updates.firstOrNull()?.takeIf { notice == null && busy == null }?.let { update ->
-            val warning = if (update.savesKept) {
-                tr("存档和翻译会保留（金手指可能需要重新找）。", "Saves and translations are kept (cheats may need to be redone).")
+        asks.firstOrNull()?.takeIf { notice == null && busy == null }?.let { pending ->
+            val title = when (pending.verdict) {
+                Verdict.NEWER -> tr("发现新版本，是否更新并删除旧版本？", "Newer version found. Replace the old one?")
+                Verdict.OLDER -> tr("版本较旧，但不确定是否同一游戏", "Older version, but may be a different game")
+                else -> tr("版本相同但内容不同", "Same version, different content")
+            }
+            val warning = if (pending.savesKept) {
+                tr("替换会删除旧版游戏包，存档和翻译保留（金手指可能需要重新找）。", "Replacing deletes the old package; saves and translations are kept (cheats may need to be redone).")
             } else {
-                tr("注意：两个包的 AID 不同，更新后旧存档可能读不到。", "Warning: the AID differs, so old saves may not load after updating.")
+                tr("注意：两个包的 AID 不同，替换后旧存档可能读不到。拿不准请选“两个都保留”。", "Warning: the AID differs, so old saves may not load after replacing. If unsure, keep both.")
             }
             AlertDialog(
-                onDismissRequest = { updates = updates.drop(1) },
-                title = { Text(tr("发现新版本，是否更新并删除旧版本？", "Newer version found. Update and delete the old one?")) },
+                onDismissRequest = { asks = asks.drop(1) },
+                title = { Text(title) },
                 text = {
                     Text(
-                        "${update.targetName}\n${update.oldVersion} → ${update.newVersion}\n${update.sourceName}\n\n$warning",
-                        modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                        tr("已有：${pending.targetName}（${pending.oldVersion}）\n导入：${pending.sourceName}（${pending.newVersion}）", "Have: ${pending.targetName} (${pending.oldVersion})\nNew: ${pending.sourceName} (${pending.newVersion})") +
+                            "\n\n$warning" + if (asks.size > 1) tr("\n\n还剩 ${asks.size} 个待确认", "\n\n${asks.size} left") else "",
+                        modifier = Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState()),
                     )
                 },
-                confirmButton = { TextButton(onClick = { resolveUpdate(update, true) }) { Text(tr("更新并删除旧版", "Update")) } },
-                dismissButton = {
-                    Row {
-                        TextButton(onClick = { resolveUpdate(update, false) }) { Text(tr("两个都保留", "Keep both")) }
-                        TextButton(onClick = { updates = updates.drop(1) }) { Text(tr("不导入", "Skip")) }
+                // 竖排，按键机用上下键就能选
+                confirmButton = {
+                    Column(horizontalAlignment = Alignment.End) {
+                        TextButton(onClick = { resolveAsk(pending, true) }) {
+                            Text(if (pending.verdict == Verdict.NEWER) tr("更新并删除旧版", "Update") else tr("替换旧版", "Replace"))
+                        }
+                        TextButton(onClick = { resolveAsk(pending, false) }) { Text(tr("两个都保留", "Keep both")) }
+                        TextButton(onClick = { asks = asks.drop(1) }) { Text(tr("不导入", "Skip")) }
+                        if (asks.size > 1) {
+                            TextButton(onClick = { asks = emptyList() }) { Text(tr("剩下的都不导入", "Skip all remaining")) }
+                        }
                     }
                 },
             )

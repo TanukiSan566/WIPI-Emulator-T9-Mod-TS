@@ -625,16 +625,16 @@ class FolderSummary(
     val skipped: Int, // 不是游戏或太大
     val failed: Int,
     val refused: List<ImportResult.Refused>,
-    val updates: List<PendingUpdate>, // 版本更高、等用户决定的
+    val asks: List<PendingImport>, // 等用户决定的
 )
 
-/** 递归扫描文件夹并导入，重复和旧版本不导入。在后台线程调用。 */
+/** 递归扫描文件夹并导入，内容相同和旧版本不导入，有疑问的留给用户决定。在后台线程调用。 */
 fun importFolder(context: Context, tree: Uri, library: GameLibrary, progress: (String) -> Unit): FolderSummary {
     var added = 0
     var skipped = 0
     var failed = 0
     val refused = ArrayList<ImportResult.Refused>()
-    val updates = LinkedHashMap<String, PendingUpdate>() // 旧游戏 id → 文件夹里版本最高的新版
+    val asks = LinkedHashMap<String, PendingImport>() // 内容指纹 → 待确认（同一内容只问一次）
     val folders = ArrayDeque(listOf(DocumentsContract.getTreeDocumentId(tree)))
     val columns = arrayOf(
         DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -669,13 +669,7 @@ fun importFolder(context: Context, tree: Uri, library: GameLibrary, progress: (S
                         when (val result = library.importGame(uri)) {
                             is ImportResult.Added -> added++
                             is ImportResult.Refused -> refused.add(result)
-                            is ImportResult.Newer -> {
-                                val update = result.update
-                                val pending = updates[update.targetId]?.newVersion
-                                val best = GameIdentities.parseVersion(pending).orEmpty()
-                                val mine = GameIdentities.parseVersion(update.newVersion).orEmpty()
-                                if (pending == null || newerThan(mine, best)) updates[update.targetId] = update
-                            }
+                            is ImportResult.Ask -> asks.putIfAbsent(result.pending.identity.fingerprint, result.pending)
                             ImportResult.Failed -> failed++
                         }
                     } catch (e: Exception) {
@@ -689,5 +683,11 @@ fun importFolder(context: Context, tree: Uri, library: GameLibrary, progress: (S
             failed++
         }
     }
-    return FolderSummary(added, skipped, failed, refused, updates.values.toList())
+    // 版本高的先问：用户更新之后，同一游戏的较旧版本会被 recheck 去掉
+    val order = Comparator<PendingImport> { a, b ->
+        val x = GameIdentities.parseVersion(a.newVersion).orEmpty()
+        val y = GameIdentities.parseVersion(b.newVersion).orEmpty()
+        if (newerThan(x, y)) -1 else if (newerThan(y, x)) 1 else 0
+    }
+    return FolderSummary(added, skipped, failed, refused, asks.values.sortedWith(order))
 }
