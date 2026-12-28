@@ -42,6 +42,9 @@ sealed class ImportResult {
     object Failed : ImportResult()
 }
 
+/** “全部替换”的结果。[remaining] 是有风险、仍要逐个问的 */
+class BulkReplace(val replaced: Int, val skipped: List<String>, val failed: List<String>, val remaining: List<PendingImport>)
+
 data class PendingImport(
     val uri: Uri,
     val identity: GameIdentity,
@@ -153,6 +156,35 @@ class GameLibrary(context: Context) {
         val name = readMeta(id)?.optString("name").orEmpty()
         return pendingImport(pending.uri, pending.identity, match, id, old, name, pending.sourceName)
     }
+
+    /**
+     * 全部替换。两种情况会丢东西，不自动替换：版本比库里的旧；AID 不同而旧游戏已经有存档。
+     * 同一个游戏只替换一次（列表里版本高的在前），其余的记进 skipped。在后台线程调用。
+     */
+    @Synchronized
+    fun replaceAll(pendings: List<PendingImport>): BulkReplace {
+        val done = HashSet<String>()
+        var replaced = 0
+        val skipped = ArrayList<String>()
+        val failed = ArrayList<String>()
+        val risky = ArrayList<PendingImport>()
+        for (pending in pendings) {
+            val current = recheck(pending)
+            when {
+                current == null || current.targetId in done -> skipped.add(pending.sourceName)
+                current.verdict == Verdict.OLDER || (!current.savesKept && hasData(current.targetId)) -> risky.add(current)
+                applyUpdate(current) -> {
+                    replaced++
+                    done.add(current.targetId)
+                }
+                else -> failed.add(current.sourceName)
+            }
+        }
+        val remaining = risky.mapNotNull { recheck(it) }.filter { it.targetId !in done }
+        return BulkReplace(replaced, skipped, failed, remaining)
+    }
+
+    private fun hasData(id: String) = File(File(root, id), "data").walk().any { it.isFile }
 
     /**
      * 用选中的包替换库里的游戏：旧游戏包删除，游戏名、设置、存档目录和翻译保留。

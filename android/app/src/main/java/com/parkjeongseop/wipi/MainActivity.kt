@@ -66,6 +66,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -996,6 +997,25 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        fun replaceAllAsks() {
+            val all = asks
+            asks = emptyList()
+            busy = ""
+            scope.launch {
+                val r = withContext(Dispatchers.IO) { library.replaceAll(all) }
+                busy = null
+                asks = r.remaining
+                onRefresh()
+                val lines = mutableListOf(tr("已替换 ${r.replaced} 个", "Replaced ${r.replaced}"))
+                if (r.remaining.isNotEmpty()) {
+                    lines.add(tr("还有 ${r.remaining.size} 个有风险（版本较旧，或会读不到现有存档），接下来逐个确认", "${r.remaining.size} are risky (older, or existing saves would not load); you will be asked one by one"))
+                }
+                if (r.skipped.isNotEmpty()) lines.add(tr("跳过（同一游戏已替换过或无需处理）：", "Skipped:") + "\n" + r.skipped.joinToString("\n"))
+                if (r.failed.isNotEmpty()) lines.add(tr("失败：", "Failed:") + "\n" + r.failed.joinToString("\n"))
+                notice = lines.joinToString("\n\n")
+            }
+        }
+
         val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
             if (tree != null) {
                 busy = ""
@@ -1418,24 +1438,35 @@ class MainActivity : ComponentActivity() {
             } else {
                 tr("注意：两个包的 AID 不同，替换后旧存档可能读不到。拿不准请选“两个都保留”。", "Warning: the AID differs, so old saves may not load after replacing. If unsure, keep both.")
             }
+            var all by remember { mutableStateOf(false) } // 勾选后“替换旧版”处理全部
             AlertDialog(
                 onDismissRequest = { asks = asks.drop(1) },
-                title = { Text(title) },
+                title = { Text(title, fontSize = 18.sp) },
                 text = {
                     Text(
                         tr("已有：${pending.targetName}（${pending.oldVersion}）\n导入：${pending.sourceName}（${pending.newVersion}）", "Have: ${pending.targetName} (${pending.oldVersion})\nNew: ${pending.sourceName} (${pending.newVersion})") +
                             "\n\n$warning" + if (asks.size > 1) tr("\n\n还剩 ${asks.size} 个待确认", "\n\n${asks.size} left") else "",
+                        fontSize = 13.sp,
                         modifier = Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState()),
                     )
                 },
-                // 竖排，按键机用上下键就能选
+                // 两个一行，小屏幕上给说明文字留出高度
                 confirmButton = {
                     Column(horizontalAlignment = Alignment.End) {
-                        TextButton(onClick = { resolveAsk(pending, true) }) {
-                            Text(if (pending.verdict == Verdict.NEWER) tr("更新并删除旧版", "Update") else tr("替换旧版", "Replace"))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (asks.size > 1) Checkbox(checked = all, onCheckedChange = { all = it })
+                            TextButton(onClick = { if (all && asks.size > 1) replaceAllAsks() else resolveAsk(pending, true) }) {
+                                Text(
+                                    if (all && asks.size > 1) tr("全部替换（${asks.size}）", "Replace all (${asks.size})")
+                                    else if (pending.verdict == Verdict.NEWER) tr("更新并删除旧版", "Update")
+                                    else tr("替换旧版", "Replace"),
+                                )
+                            }
                         }
-                        TextButton(onClick = { resolveAsk(pending, false) }) { Text(tr("两个都保留", "Keep both")) }
-                        TextButton(onClick = { asks = asks.drop(1) }) { Text(tr("不导入", "Skip")) }
+                        Row {
+                            TextButton(onClick = { resolveAsk(pending, false) }) { Text(tr("两个都保留", "Keep both")) }
+                            TextButton(onClick = { asks = asks.drop(1) }) { Text(tr("不导入", "Skip")) }
+                        }
                         if (asks.size > 1) {
                             TextButton(onClick = { asks = emptyList() }) { Text(tr("剩下的都不导入", "Skip all remaining")) }
                         }
