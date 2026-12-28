@@ -249,6 +249,7 @@ class MainActivity : ComponentActivity() {
         var pretrProgress by remember { mutableStateOf(0f) }
         var pretrText by remember { mutableStateOf("") }
         var pretrNever by remember { mutableStateOf(false) }
+        var translationGame by remember { mutableStateOf<GameEntry?>(null) }
         var pretrFull by remember { mutableStateOf(false) } // 长按菜单里的“翻译全文”：先把游戏里的全部文字翻完再玩
         val pretrScope = rememberCoroutineScope()
 
@@ -387,9 +388,10 @@ class MainActivity : ComponentActivity() {
                         games = library.list()
                     },
                     onSettings = { showSettings = true },
-                    keysEnabled = !showSettings && !askStorage && pretr == null,
+                    keysEnabled = !showSettings && translationGame == null && !askStorage && pretr == null,
                     onRefresh = { games = library.list() },
                     onTranslateFull = { entry -> translateFull(entry) },
+                    onTranslateSettings = { entry -> translationGame = entry },
                 )
 
                 Screen.Emulator -> EmulatorScreen(
@@ -416,6 +418,11 @@ class MainActivity : ComponentActivity() {
                     onSpeedChanged = { WipiNative.nativeSetSpeed(settings.gameSpeed) },
                     onClose = { showSettings = false },
                 )
+            }
+
+            // 游戏菜单里的“翻译设置”：直接打开这个游戏的原文页
+            translationGame?.let { game ->
+                GameTranslationFlow(settings.translation, game, games, onClose = { translationGame = null })
             }
 
             // 치트도 오버레이 — 일시정지 메뉴에서 열고, 닫으면 일시정지 메뉴로 돌아간다
@@ -968,6 +975,7 @@ class MainActivity : ComponentActivity() {
         keysEnabled: Boolean,
         onRefresh: () -> Unit,
         onTranslateFull: (GameEntry) -> Unit = {},
+        onTranslateSettings: (GameEntry) -> Unit = {},
     ) {
         var busy by remember { mutableStateOf<String?>(null) }
         val scope = rememberCoroutineScope()
@@ -1345,6 +1353,7 @@ class MainActivity : ComponentActivity() {
                     ) { game ->
                                 // 菜单项（实体键和触摸共用）：上下键选择、确认键执行
                                 val entries = buildList {
+                                    add(GameMenuEntry(tr("翻译设置", "Translation settings")) { onTranslateSettings(game) })
                                     add(GameMenuEntry(tr("翻译全文（翻完再玩）", "Translate all text, then play")) { onTranslateFull(game) })
                                     add(GameMenuEntry(tr("导出原文", "Export source text")) { exportText(game) })
                                     add(GameMenuEntry(tr("导入翻译", "Import translation")) {

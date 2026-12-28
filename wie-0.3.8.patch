@@ -1926,7 +1926,7 @@ new file mode 100644
 index 00000000..6bb8b0db
 --- /dev/null
 +++ b/wie-lgt/src/runtime/game_rules.rs
-@@ -0,0 +1,568 @@
+@@ -0,0 +1,653 @@
 +//! 游戏专属文字替换：规则来自 Game_translate_profile/<游戏>/<游戏>_Code.txt，这里不写死任何游戏。
 +//! 三种规则：[draw] 整句画字函数（改字面量池里的函数指针）、[dialog] 逐字打字的对话函数（整段接管）、
 +//! [line] Thumb 里“画一行”的调用点。所有 check 指纹都对得上才会改游戏内存。
@@ -2020,6 +2020,30 @@ index 00000000..6bb8b0db
 +    checked >= 4
 +}
 +
++/// Thumb 函数在字面量池里存的是「地址 + 1」。规则里写成偶数地址时，扫描范围里找不到原值就改用带 1 的值，
++/// 否则一处都替换不到，整个游戏不翻译
++fn thumb_bit(core: &ArmCore, own: &mut Section) -> Result<()> {
++    let Some(function) = own.get("function").filter(|f| f & 1 == 0) else { return Ok(()) };
++    let range: Vec<u32> = own.text("scan").map(|v| v.split('-').filter_map(number).collect()).unwrap_or_default();
++    let [start, end] = range[..] else { return Ok(()) };
++    let (mut even, mut odd) = (false, false);
++    let mut address = start;
++    while address < end && end - address >= 4 {
++        let value: u32 = read_generic(core, address)?;
++        even |= value == function;
++        odd |= value == function | 1;
++        address += 4;
++    }
++    if !even && odd {
++        for (key, value) in own.values.iter_mut() {
++            if key == "function" {
++                *value = alloc::format!("{:#x}", function | 1);
++            }
++        }
++    }
++    Ok(())
++}
++
 +struct Rule {
 +    global: Arc<Section>,
 +    own: Section,
@@ -2040,7 +2064,10 @@ index 00000000..6bb8b0db
 +    }
 +
 +    let (mut draws, mut dialogs, mut lines) = (0, 0, 0);
-+    for own in sections {
++    for mut own in sections {
++        if own.kind == "draw" {
++            thumb_bit(core, &mut own)?;
++        }
 +        let rule = Arc::new(Rule { global: global.clone(), own });
 +        let context = (system.clone(), jvm.clone(), rule.clone());
 +        let own = &rule.own;
@@ -2120,12 +2147,36 @@ index 00000000..6bb8b0db
 +            }
 +            bytes.push(byte[0]);
 +        }
-+        Ok((EUC_KR.decode(&bytes).0.into_owned(), bytes.len() as u32))
++        // 按字节推进的打字机会把韩文切掉半个字：去掉末尾解不出来的部分
++        let text = EUC_KR.decode(&bytes).0.trim_end_matches('\u{fffd}').into();
++        Ok((text, bytes.len() as u32))
 +    }
 +}
 +
 +fn is_utf16(rule: &Section) -> bool {
 +    rule.text("encoding") == Some("utf16")
++}
++
++/// 打字机：同一坐标上文字停住多久才算打完
++const SETTLE_MS: u64 = 250;
++/// 每个画字坐标上最近一次的原文和它出现的时间
++static TYPING: Mutex<BTreeMap<(i32, i32), (String, u64, bool)>> = Mutex::new(BTreeMap::new());
++
++/// 这段文字是不是还在逐字打出。刚换的内容要停住 [`SETTLE_MS`] 才显示；
++/// `known`（整句正好有译文）且不是在上一段后面接着长出来的，立刻显示
++fn still_typing(position: (i32, i32), text: &str, now: u64, known: bool) -> bool {
++    let mut seen = TYPING.lock();
++    if seen.len() > 512 {
++        seen.clear();
++    }
++    let entry = seen.entry(position).or_insert_with(|| (String::new(), 0, false));
++    if entry.0 != text {
++        let growing = !entry.0.is_empty() && text.starts_with(entry.0.as_str());
++        *entry = (text.into(), now, !known || growing);
++    } else if entry.2 && now.saturating_sub(entry.1) >= SETTLE_MS {
++        entry.2 = false;
++    }
++    entry.2
 +}
 +
 +fn lookup(text: &str) -> Option<(String, Font)> {
@@ -2193,7 +2244,21 @@ index 00000000..6bb8b0db
 +        return Ok(original_function);
 +    }
 +    let (original, _) = read_text(core, address, is_utf16(own))?;
-+    let Some((translated, font)) = lookup(&original) else {
++    let found = lookup(&original);
++    // typewriter = 1：这个函数每帧画一次“目前打出来的部分”。打完之前什么都不画，免得闪韩文和半句译文
++    if own.or("typewriter", 0) == 1
++        && GAME_TEXT_ENABLED.load(Ordering::Relaxed)
++        && original.chars().any(|c| ('가'..='힣').contains(&c))
++    {
++        let position = (
++            core.read_param(own.or("x_param", 2) as usize)? as i32,
++            core.read_param(own.or("y_param", 3) as usize)? as i32,
++        );
++        if still_typing(position, &original, system.platform().now().raw(), found.is_some()) {
++            return Ok(Jump(lr));
++        }
++    }
++    let Some((translated, font)) = found else {
 +        return Ok(original_function);
 +    };
 +
@@ -2263,11 +2328,31 @@ index 00000000..6bb8b0db
 +        top -= size as i32;
 +    }
 +
++    // origin_x_globals / origin_y_globals = 游戏画字时额外加在坐标上的偏移（各地址里的值相加）。
++    // 边界限制按游戏自己的坐标算完之后再平移
++    let offset = |key: &str| -> Result<i32> {
++        let mut sum = 0i32;
++        for address in own.list(key) {
++            sum = sum.wrapping_add(read_generic::<i32, _>(core, address)?);
++        }
++        Ok(sum)
++    };
++    left += offset("origin_x_globals")?;
++    top += offset("origin_y_globals")?;
++
 +    let mut wipic = LgtWIPICContext::new(core.clone(), system.clone(), jvm.clone());
 +    let line_height = own.or("line_height", size as u32 + 3) as i32;
 +    for (i, line) in lines.into_iter().enumerate() {
 +        let line_top = top + i as i32 * line_height;
-+        draw_replacement_at(&mut wipic, WIPICIndirectPtr(buffer), font.clone(), line, left, line_top, color(rgb), size).await?;
++        let drawn = draw_replacement_at(&mut wipic, WIPICIndirectPtr(buffer), font.clone(), line, left, line_top, color(rgb), size).await;
++        if let Err(error) = drawn {
++            // 每帧都会走到这里，只记一次
++            static WARNED: AtomicU32 = AtomicU32::new(0);
++            if WARNED.fetch_add(1, Ordering::Relaxed) == 0 {
++                tracing::warn!("GAMETEXT profile: 画不到 screen_buffers 指向的缓冲区，改画原文：{error}");
++            }
++            return Ok(original_function);
++        }
 +    }
 +
 +    Ok(Jump(lr))

@@ -1,0 +1,29 @@
+# 齐客2（Zic II / 지크2）文字替换规则。改完重新启动游戏生效。“#”后面是注释。
+format = 1
+match = 齐客2, 齐客2--Zic II_免下载版, Zic II, 지크2, 0002A52B
+
+# 指纹：全部对得上才会改游戏（地址: 字节）
+check = 0xf130: f0 b5 8c b0 0b 90 00 20 09 93 06 90 0a 92 0b 98
+
+# 屏幕结构：+0x3c 是帧缓冲对象（+0x40 是裸像素指针，模拟器画不上去）
+screen = 0x1500014
+screen_width = 0x8c
+screen_height = 0x90
+screen_buffers = 0x3c, 0x3c
+font_size = 11
+
+# 整句画字函数 draw_text(文字, x, y, 颜色)
+# 本游戏是 Thumb-1，函数指针最低位是 1，所以写 0xf131
+[draw]
+function = 0xf131
+scan = 0x1000-0x79e37
+encoding = cp949
+text_param = 0
+x_param = 1
+y_param = 2
+color_param = 3
+# 游戏画字时额外加的屏幕偏移（需要新版模拟器）
+origin_x_globals = 0x15000b0
+origin_y_globals = 0x15000b4, 0x15000d0
+# 对话是逐字打出的：打完一行再显示译文
+typewriter = 1

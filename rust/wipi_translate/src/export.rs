@@ -322,10 +322,11 @@ const MAX_BAD_PERCENT: usize = 20;
 /// 导入带编号的译文（可以只含一部分、顺序可打乱）。返回 (写入条数, 认出的条数)。
 pub fn import_numbered(data_dir: &Path, target: &str, path: &Path) -> Result<(usize, usize)> {
     let index: Vec<String> = fs::read_to_string(index_path(data_dir)).map(|t| t.lines().map(unescape).collect()).unwrap_or_default();
-    if index.is_empty() {
+    let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+    // `@原文=译文` 自带原文，不需要编号清单；只有编号行（`0.0001=`）才必须先导出过原文
+    if index.is_empty() && (text.lines().any(|l| parse_line(l).is_some()) || !text.lines().any(|l| parse_glossary(l).is_some())) {
         bail!("export the source text of this game first");
     }
-    let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
     check_alignment(&index, &text)?;
     let cache = Cache::open(data_dir, target);
     let (mut changed, mut matched) = (0, 0);
@@ -721,5 +722,19 @@ mod tests {
         assert_eq!(fs::read_to_string(index_path(&empty)).unwrap(), "OK\n");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn glossary_only_file_imports_without_numbered_index() {
+        let dir = std::env::temp_dir().join(format!("wipi_glossary_only_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("in.txt");
+        std::fs::write(&file, "# 注释\n@제프=杰夫\n@예=是\n").unwrap();
+        assert_eq!(super::import_numbered(&dir, "zh-CN", &file).unwrap().0, 2);
+        std::fs::write(&file, "0.0001=杰夫\n@예=是\n").unwrap();
+        let empty = dir.join("none");
+        assert!(super::import_numbered(&empty, "zh-CN", &file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

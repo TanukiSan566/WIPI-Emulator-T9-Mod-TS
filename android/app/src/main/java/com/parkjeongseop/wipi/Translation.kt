@@ -3,6 +3,10 @@
 
 package com.parkjeongseop.wipi
 
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Surface
+import androidx.compose.foundation.layout.fillMaxSize
 import android.content.SharedPreferences
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -207,6 +211,22 @@ fun TranslationFlow(p: TranslationPrefs, games: List<GameEntry>, onBack: () -> U
     }
 }
 
+/** 从游戏菜单进来：先显示这个游戏的原文页（翻译、导入导出、清除缓存），返回键回到游戏列表 */
+@Composable
+fun GameTranslationFlow(p: TranslationPrefs, game: GameEntry, games: List<GameEntry>, onClose: () -> Unit) {
+    var general by remember { mutableStateOf(false) }
+    Surface(Modifier.fillMaxSize()) {
+        if (general) {
+            // TranslationFlow 自己处理子页面的返回；在它的首页按返回回到这个游戏的页面
+            BackHandler { general = false }
+            TranslationFlow(p, games) { general = false }
+        } else {
+            BackHandler(onBack = onClose)
+            GameSourcePage(p, game, onBack = onClose, onGeneralSettings = { general = true })
+        }
+    }
+}
+
 @Composable
 private fun SwitchItem(title: String, desc: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
     ListItem(
@@ -388,7 +408,7 @@ private fun SourcePage(p: TranslationPrefs, games: List<GameEntry>, onBack: () -
 }
 
 @Composable
-private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, onBack: () -> Unit) {
+private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, onBack: () -> Unit, onGeneralSettings: (() -> Unit)? = null) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val dir = game.dataDir.absolutePath
@@ -396,6 +416,7 @@ private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, onBack: () -> U
     var message by remember { mutableStateOf("") }
     var running by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(0f) }
+    var confirmClear by remember { mutableStateOf(false) }
     val stats = remember(tick, p.target) { WipiNative.nativeTranslateStats(dir, p.target) }
     val tdir = File(game.dataDir, "translate")
 
@@ -442,6 +463,23 @@ private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, onBack: () -> U
         }
     }
 
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text(tr("清除译文缓存？", "Clear translations?")) },
+            text = { Text(tr("这个游戏在模拟器里的译文会被删除，原文保留。共享文件夹里的译文文件不会删除，下次启动游戏时会重新导入。", "Deletes this game's cached translations; source text is kept. Translation files in the shared folder are not deleted and are imported again on the next start.")) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClear = false
+                    val n = WipiNative.nativeTranslateClear(dir)
+                    message = tr("已清除译文缓存（$n 个文件），原文保留", "Cleared $n cache files; source kept")
+                    tick++
+                }) { Text(tr("清除", "Clear")) }
+            },
+            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text(tr("取消", "Cancel")) } },
+        )
+    }
+
     SettingsScaffold(title = game.name, onBack = onBack) { modifier ->
         Column(modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             ListItem(
@@ -469,11 +507,10 @@ private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, onBack: () -> U
                 OutlinedButton(enabled = !running, onClick = { saveSource.launch("${game.name}-source.txt") }, modifier = Modifier.fillMaxWidth()) { Text(tr("导出原文文件（给外部 AI 翻译）", "Export source file")) }
                 OutlinedButton(enabled = !running, onClick = { openTranslated.launch(arrayOf("text/*")) }, modifier = Modifier.fillMaxWidth()) { Text(tr("导入译文文件（行数须与原文一致）", "Import translated file (same line count)")) }
                 OutlinedButton(enabled = !running, onClick = { saveTranslated.launch("${game.name}-${p.target}.txt") }, modifier = Modifier.fillMaxWidth()) { Text(tr("导出当前译文文件", "Export translated file")) }
-                OutlinedButton(enabled = !running, onClick = {
-                    val n = WipiNative.nativeTranslateClear(dir)
-                    message = tr("已清除译文缓存（$n 个文件），原文保留", "Cleared $n cache files; source kept")
-                    tick++
-                }, modifier = Modifier.fillMaxWidth()) { Text(tr("清除译文缓存", "Clear translations")) }
+                OutlinedButton(enabled = !running, onClick = { confirmClear = true }, modifier = Modifier.fillMaxWidth()) { Text(tr("清除译文缓存", "Clear translations")) }
+                if (onGeneralSettings != null) {
+                    OutlinedButton(enabled = !running, onClick = onGeneralSettings, modifier = Modifier.fillMaxWidth()) { Text(tr("翻译引擎与开关（全部游戏通用）", "Engine and switches (all games)")) }
+                }
             }
             HorizontalDivider(Modifier.padding(vertical = 12.dp))
             Text(
