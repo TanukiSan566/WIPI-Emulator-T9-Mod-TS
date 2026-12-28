@@ -199,30 +199,42 @@ private fun <T> mutableStateOf0(initial: T, save: (T) -> Unit): kotlin.propertie
 
 private enum class TrPage { Home, Machine, Ai, Source }
 
+/** 原文页用到的游戏库信息和操作 */
+class SourceGameActions(
+    /** 原名 → 译名（共享文件夹的 Game list_xx.txt） */
+    val names: Map<String, String> = emptyMap(),
+    /** 回到游戏列表并把光标移到这个游戏；游戏运行中没有列表可回，为 null */
+    val locate: ((GameEntry) -> Unit)? = null,
+    /** 打开游戏文件所在的文件夹 */
+    val openFile: ((GameEntry) -> Unit)? = null,
+) {
+    fun shown(game: GameEntry): String = names[game.name] ?: game.name
+}
+
 @Composable
-fun TranslationFlow(p: TranslationPrefs, games: List<GameEntry>, onBack: () -> Unit) {
+fun TranslationFlow(p: TranslationPrefs, games: List<GameEntry>, actions: SourceGameActions, onBack: () -> Unit) {
     var page by remember { mutableStateOf(TrPage.Home) }
     BackHandler(enabled = page != TrPage.Home) { page = TrPage.Home }
     when (page) {
         TrPage.Home -> TranslationHome(p, onBack, { page = it })
         TrPage.Machine -> MachinePage(p) { page = TrPage.Home }
         TrPage.Ai -> AiPage(p) { page = TrPage.Home }
-        TrPage.Source -> SourcePage(p, games) { page = TrPage.Home }
+        TrPage.Source -> SourcePage(p, games, actions) { page = TrPage.Home }
     }
 }
 
 /** 从游戏菜单进来：先显示这个游戏的原文页（翻译、导入导出、清除缓存），返回键回到游戏列表 */
 @Composable
-fun GameTranslationFlow(p: TranslationPrefs, game: GameEntry, games: List<GameEntry>, onClose: () -> Unit) {
+fun GameTranslationFlow(p: TranslationPrefs, game: GameEntry, games: List<GameEntry>, actions: SourceGameActions, onClose: () -> Unit) {
     var general by remember { mutableStateOf(false) }
     Surface(Modifier.fillMaxSize()) {
         if (general) {
             // TranslationFlow 自己处理子页面的返回；在它的首页按返回回到这个游戏的页面
             BackHandler { general = false }
-            TranslationFlow(p, games) { general = false }
+            TranslationFlow(p, games, actions) { general = false }
         } else {
             BackHandler(onBack = onClose)
-            GameSourcePage(p, game, onBack = onClose, onGeneralSettings = { general = true })
+            GameSourcePage(p, game, actions, onBack = onClose, onGeneralSettings = { general = true })
         }
     }
 }
@@ -388,7 +400,7 @@ private fun AiPage(p: TranslationPrefs, onBack: () -> Unit) {
 }
 
 @Composable
-private fun SourcePage(p: TranslationPrefs, games: List<GameEntry>, onBack: () -> Unit) {
+private fun SourcePage(p: TranslationPrefs, games: List<GameEntry>, actions: SourceGameActions, onBack: () -> Unit) {
     var selected by remember { mutableStateOf<GameEntry?>(null) }
     BackHandler(enabled = selected != null) { selected = null }
     val g = selected
@@ -398,17 +410,19 @@ private fun SourcePage(p: TranslationPrefs, games: List<GameEntry>, onBack: () -
                 if (games.isEmpty()) Text(tr("还没有游戏。", "No games yet."), Modifier.padding(16.dp))
                 games.forEach { game ->
                     val stats = remember(game.id, p.target) { WipiNative.nativeTranslateStats(game.dataDir.absolutePath, p.target) }
-                    NavItem(game.name, tr("原文 ${stats[0]} 句，已翻译 ${stats[1]} 句", "${stats[0]} lines, ${stats[1]} translated")) { selected = game }
+                    val count = tr("原文 ${stats[0]} 句，已翻译 ${stats[1]} 句", "${stats[0]} lines, ${stats[1]} translated")
+                    val shown = actions.shown(game)
+                    NavItem(shown, if (shown == game.name) count else "${game.name}\n$count") { selected = game }
                 }
             }
         }
     } else {
-        GameSourcePage(p, g) { selected = null }
+        GameSourcePage(p, g, actions, onBack = { selected = null })
     }
 }
 
 @Composable
-private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, onBack: () -> Unit, onGeneralSettings: (() -> Unit)? = null) {
+private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, actions: SourceGameActions, onBack: () -> Unit, onGeneralSettings: (() -> Unit)? = null) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val dir = game.dataDir.absolutePath
@@ -480,11 +494,16 @@ private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, onBack: () -> U
         )
     }
 
-    SettingsScaffold(title = game.name, onBack = onBack) { modifier ->
+    SettingsScaffold(title = actions.shown(game), onBack = onBack) { modifier ->
         Column(modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             ListItem(
                 headlineContent = { Text(tr("原文 ${stats[0]} 句，已翻译 ${stats[1]} 句", "${stats[0]} lines, ${stats[1]} translated")) },
-                supportingContent = { Text(tr("目标语言：${languageLabel(p.target)}　方式：${if (p.translator == "ai") "AI" else engineLabel(p.engine).substringBefore('（')}", "Target: ${languageLabel(p.target)}")) },
+                supportingContent = {
+                    Column {
+                        if (actions.shown(game) != game.name) Text(tr("原名：${game.name}", "Original name: ${game.name}"))
+                        Text(tr("目标语言：${languageLabel(p.target)}　方式：${if (p.translator == "ai") "AI" else engineLabel(p.engine).substringBefore('（')}", "Target: ${languageLabel(p.target)}"))
+                    }
+                },
             )
             if (running) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
             if (message.isNotEmpty()) Text(message, Modifier.padding(16.dp, 8.dp))
@@ -508,6 +527,12 @@ private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, onBack: () -> U
                 OutlinedButton(enabled = !running, onClick = { openTranslated.launch(arrayOf("text/*")) }, modifier = Modifier.fillMaxWidth()) { Text(tr("导入译文文件（行数须与原文一致）", "Import translated file (same line count)")) }
                 OutlinedButton(enabled = !running, onClick = { saveTranslated.launch("${game.name}-${p.target}.txt") }, modifier = Modifier.fillMaxWidth()) { Text(tr("导出当前译文文件", "Export translated file")) }
                 OutlinedButton(enabled = !running, onClick = { confirmClear = true }, modifier = Modifier.fillMaxWidth()) { Text(tr("清除译文缓存", "Clear translations")) }
+                actions.locate?.let { locate ->
+                    OutlinedButton(enabled = !running, onClick = { locate(game) }, modifier = Modifier.fillMaxWidth()) { Text(tr("在游戏列表中定位", "Show in game list")) }
+                }
+                actions.openFile?.let { openFile ->
+                    OutlinedButton(enabled = !running, onClick = { openFile(game) }, modifier = Modifier.fillMaxWidth()) { Text(tr("打开游戏文件所在位置", "Open game file location")) }
+                }
                 if (onGeneralSettings != null) {
                     OutlinedButton(enabled = !running, onClick = onGeneralSettings, modifier = Modifier.fillMaxWidth()) { Text(tr("翻译引擎与开关（全部游戏通用）", "Engine and switches (all games)")) }
                 }

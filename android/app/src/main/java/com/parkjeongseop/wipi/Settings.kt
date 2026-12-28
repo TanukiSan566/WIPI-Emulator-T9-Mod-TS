@@ -255,7 +255,7 @@ val GAME_SPEEDS = listOf(50, 100, 150, 200, 300)
 private enum class SettingsPage { Settings, Controls, Translation, Licenses }
 
 @Composable
-fun SettingsFlow(settings: Settings, games: List<GameEntry>, onVolumeChanged: () -> Unit, onSpeedChanged: () -> Unit, onClose: () -> Unit) {
+fun SettingsFlow(settings: Settings, games: List<GameEntry>, sourceActions: SourceGameActions, onVolumeChanged: () -> Unit, onSpeedChanged: () -> Unit, onClose: () -> Unit) {
     var page by remember { mutableStateOf(SettingsPage.Settings) }
     var detail by remember { mutableStateOf<License?>(null) }
 
@@ -274,7 +274,7 @@ fun SettingsFlow(settings: Settings, games: List<GameEntry>, onVolumeChanged: ()
             onBack = { page = SettingsPage.Settings },
         )
         page == SettingsPage.Controls -> ControlsPage(settings, onBack = { page = SettingsPage.Settings })
-        page == SettingsPage.Translation -> TranslationFlow(settings.translation, games, onBack = { page = SettingsPage.Settings })
+        page == SettingsPage.Translation -> TranslationFlow(settings.translation, games, sourceActions, onBack = { page = SettingsPage.Settings })
         else -> SettingsPage(
             settings = settings,
             onVolumeChanged = onVolumeChanged,

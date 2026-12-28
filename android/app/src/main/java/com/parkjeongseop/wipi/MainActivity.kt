@@ -250,6 +250,8 @@ class MainActivity : ComponentActivity() {
         var pretrText by remember { mutableStateOf("") }
         var pretrNever by remember { mutableStateOf(false) }
         var translationGame by remember { mutableStateOf<GameEntry?>(null) }
+        var locateId by remember { mutableStateOf<String?>(null) } // 原文页点“在游戏列表中定位”的游戏
+        var openingFile by remember { mutableStateOf<String?>(null) } // 正在为“打开文件位置”复制游戏
         var pretrFull by remember { mutableStateOf(false) } // 长按菜单里的“翻译全文”：先把游戏里的全部文字翻完再玩
         val pretrScope = rememberCoroutineScope()
 
@@ -369,6 +371,21 @@ class MainActivity : ComponentActivity() {
             if (EmulatorHooks.overlay) releaseAllSources()
         }
 
+        val sourceActions = SourceGameActions(
+            names = displayNames,
+            // 游戏运行中（从游戏里打开设置）没有列表可回，不显示定位按钮
+            locate = if (screen == Screen.Library) {
+                { entry ->
+                    showSettings = false
+                    translationGame = null
+                    locateId = entry.id
+                }
+            } else {
+                null
+            },
+            openFile = { entry -> openGameLocation(entry, pretrScope) { openingFile = it } },
+        )
+
         Box(modifier = Modifier.fillMaxSize()) {
             when (screen) {
                 Screen.Library -> LibraryScreen(
@@ -392,6 +409,8 @@ class MainActivity : ComponentActivity() {
                     onRefresh = { games = library.list() },
                     onTranslateFull = { entry -> translateFull(entry) },
                     onTranslateSettings = { entry -> translationGame = entry },
+                    locateId = locateId,
+                    onLocated = { locateId = null },
                 )
 
                 Screen.Emulator -> EmulatorScreen(
@@ -411,6 +430,7 @@ class MainActivity : ComponentActivity() {
                 SettingsFlow(
                     settings = settings,
                     games = games,
+                    sourceActions = sourceActions,
                     onVolumeChanged = {
                         val (pcm, midi) = settings.effectiveVolumes()
                         WipiNative.nativeSetVolume(pcm, midi)
@@ -422,7 +442,10 @@ class MainActivity : ComponentActivity() {
 
             // 游戏菜单里的“翻译设置”：直接打开这个游戏的原文页
             translationGame?.let { game ->
-                GameTranslationFlow(settings.translation, game, games, onClose = { translationGame = null })
+                GameTranslationFlow(settings.translation, game, games, sourceActions, onClose = { translationGame = null })
+            }
+            openingFile?.let {
+                AlertDialog(onDismissRequest = {}, confirmButton = {}, title = { Text(tr("正在处理…", "Working…")) }, text = { Text(it) })
             }
 
             // 치트도 오버레이 — 일시정지 메뉴에서 열고, 닫으면 일시정지 메뉴로 돌아간다
@@ -958,6 +981,47 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 把游戏文件复制到共享文件夹的 games/ 并打开那个文件夹（应用私有目录别的程序打不开） */
+    private fun openGameLocation(game: GameEntry, scope: kotlinx.coroutines.CoroutineScope, onBusy: (String?) -> Unit) {
+        fun toast(text: String) = Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
+        if (!SharedFiles.ensureDirs(this@MainActivity)) {
+            toast(tr("请先授权访问存储，再操作一次", "Grant storage access, then try again"))
+            SharedFiles.requestAccess(this@MainActivity)
+            return
+        }
+        onBusy(game.name)
+        scope.launch {
+            val dir = File(SharedFiles.root(), "games")
+            val dest = File(dir, game.filename)
+            val copied = withContext(Dispatchers.IO) {
+                try {
+                    dir.mkdirs()
+                    if (!dest.exists() || dest.length() != game.gameFile.length()) game.gameFile.copyTo(dest, overwrite = true)
+                    true
+                } catch (e: Exception) {
+                    AppLog.i("open location: copy failed: ${e.message}")
+                    false
+                }
+            }
+            onBusy(null)
+            if (!copied) {
+                toast(tr("复制游戏文件失败", "Could not copy the game file"))
+                return@launch
+            }
+            val uri = android.net.Uri.parse("content://com.android.externalstorage.documents/document/primary%3A" + android.net.Uri.encode("${SharedFiles.root().name}/games"))
+            val opened = try {
+                startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW).setDataAndType(uri, "vnd.android.document/directory").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            } catch (e: Exception) {
+                false
+            }
+            toast(
+                if (opened) tr("游戏文件：${dest.absolutePath}", "Game file: ${dest.absolutePath}")
+                else tr("已复制到：${dest.absolutePath}（请用文件管理器打开）", "Copied to: ${dest.absolutePath} (open it with a file manager)"),
+            )
+        }
+    }
+
     // ── 게임 라이브러리 화면 (iOS LibraryView가 명세) ──
 
     @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
@@ -976,6 +1040,8 @@ class MainActivity : ComponentActivity() {
         onRefresh: () -> Unit,
         onTranslateFull: (GameEntry) -> Unit = {},
         onTranslateSettings: (GameEntry) -> Unit = {},
+        locateId: String? = null,
+        onLocated: () -> Unit = {},
     ) {
         var busy by remember { mutableStateOf<String?>(null) }
         val scope = rememberCoroutineScope()
@@ -1197,45 +1263,6 @@ class MainActivity : ComponentActivity() {
         }
 
         // 游戏文件存在应用私有目录，文件管理器进不去：复制一份到「WIPI Emulator/games」再打开该文件夹
-        fun openGameLocation(game: GameEntry) {
-            if (!SharedFiles.ensureDirs(this@MainActivity)) {
-                toast(tr("请先授权访问存储，再操作一次", "Grant storage access, then try again"))
-                SharedFiles.requestAccess(this@MainActivity)
-                return
-            }
-            busy = game.name
-            scope.launch {
-                val dir = File(SharedFiles.root(), "games")
-                val dest = File(dir, game.filename)
-                val copied = withContext(Dispatchers.IO) {
-                    try {
-                        dir.mkdirs()
-                        if (!dest.exists() || dest.length() != game.gameFile.length()) game.gameFile.copyTo(dest, overwrite = true)
-                        true
-                    } catch (e: Exception) {
-                        AppLog.i("open location: copy failed: ${e.message}")
-                        false
-                    }
-                }
-                busy = null
-                if (!copied) {
-                    toast(tr("复制游戏文件失败", "Could not copy the game file"))
-                    return@launch
-                }
-                val uri = android.net.Uri.parse("content://com.android.externalstorage.documents/document/primary%3A" + android.net.Uri.encode("${SharedFiles.root().name}/games"))
-                val opened = try {
-                    startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW).setDataAndType(uri, "vnd.android.document/directory").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-                    true
-                } catch (e: Exception) {
-                    false
-                }
-                toast(
-                    if (opened) tr("游戏文件：${dest.absolutePath}", "Game file: ${dest.absolutePath}")
-                    else tr("已复制到：${dest.absolutePath}（请用文件管理器打开）", "Copied to: ${dest.absolutePath} (open it with a file manager)"),
-                )
-            }
-        }
-
         var importTextId by rememberSaveable { mutableStateOf<String?>(null) }
         val textPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             val game = games.firstOrNull { it.id == importTextId }
@@ -1350,6 +1377,8 @@ class MainActivity : ComponentActivity() {
                         onImportFolder = { folderPicker.launch(null) },
                         onAddGame = { picker.launch(GAME_MIME_TYPES) },
                         onSettings = onSettings,
+                        locateId = locateId,
+                        onLocated = onLocated,
                     ) { game ->
                                 // 菜单项（实体键和触摸共用）：上下键选择、确认键执行
                                 val entries = buildList {
@@ -1363,7 +1392,7 @@ class MainActivity : ComponentActivity() {
                                     add(GameMenuEntry(tr("导出翻译（译文 + 对照）", "Export translation (numbered + debug)")) { exportDebug(game) })
                                     add(GameMenuEntry(tr("重新编号", "Renumber source text")) { renumberTarget = game })
                                     add(GameMenuEntry(tr("测试声音", "Test sound")) { testSound() })
-                                    add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game) })
+                                    add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game, scope) { busy = it } })
                                     add(GameMenuEntry(stringResource(R.string.action_delete), danger = true, dividerBefore = true) { deleteTarget = game })
                                 }
                                 // 菜单比屏幕高时会滚动：按键移动选中项后要把它滚进可见范围，否则光标跑到屏幕外

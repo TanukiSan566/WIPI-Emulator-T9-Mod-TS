@@ -156,6 +156,9 @@ fun GameGrid(
     onSettings: () -> Unit = {},
     /** 原名 → 译名（Game list_xx.txt）。有译名的游戏优先显示译名 */
     names: Map<String, String> = emptyMap(),
+    /** 要把光标移过去的游戏 id（原文页的“在游戏列表中定位”），移完调用 [onLocated] */
+    locateId: String? = null,
+    onLocated: () -> Unit = {},
     menu: @Composable (GameEntry) -> Unit,
 ) {
     fun shown(g: GameEntry): String = names[g.name] ?: g.name
@@ -224,6 +227,17 @@ fun GameGrid(
     fun openTextInput() {
         searching = true
         focusRequest = true
+    }
+    LaunchedEffect(locateId) {
+        val id = locateId ?: return@LaunchedEffect
+        val at = sorted.indexOfFirst { it.id == id }
+        if (at >= 0) {
+            closeSearch() // 搜索结果里可能没有这个游戏
+            markLast(sorted[at])
+            selectedId = id
+            fallback = at
+        }
+        onLocated()
     }
     var mainMenu by remember { mutableStateOf(false) }
     var jumpDialog by remember { mutableStateOf(false) }
