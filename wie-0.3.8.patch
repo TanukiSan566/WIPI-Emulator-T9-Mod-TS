@@ -1962,7 +1962,7 @@ new file mode 100644
 index 0000000..144a295
 --- /dev/null
 +++ b/wie-lgt/src/runtime/game_rules.rs
-@@ -0,0 +1,703 @@
+@@ -0,0 +1,794 @@
 +//! 游戏专属文字替换：规则来自 Game_translate_profile/<游戏>/<游戏>_Code.txt，这里不写死任何游戏。
 +//! 三种规则：[draw] 整句画字函数（改字面量池里的函数指针）、[dialog] 逐字打字的对话函数（整段接管）、
 +//! [line] Thumb 里“画一行”的调用点。所有 check 指纹都对得上才会改游戏内存。
@@ -2351,8 +2351,24 @@ index 0000000..144a295
 +            size = (size * wrap_width as f32 / longest * 0.98).max(8.0);
 +        }
 +    }
++    // rows_param / start_param：分页对话框（一页几行、从原文第几行画起）。要和 width_param 一起用
++    let paged = match (own.get("rows_param"), own.get("start_param")) {
++        (Some(rows), Some(start)) => Some((
++            (core.read_param(rows as usize)? as i32).clamp(1, 40) as usize,
++            (core.read_param(start as usize)? as i32).clamp(0, 10_000) as usize,
++        )),
++        _ => None,
++    };
 +    let lines = if (24..=width).contains(&wrap_width) {
-+        let lines = wrap(&font, &translated, wrap_width as f32, size);
++        let mut lines = wrap(&font, &translated, wrap_width as f32, size);
++        if let Some((rows, start)) = paged {
++            let pages = original_rows(&original, wrap_width).div_ceil(rows).max(1);
++            while lines.len() > pages * rows && size > 8.0 {
++                size -= 1.0;
++                lines = wrap(&font, &translated, wrap_width as f32, size);
++            }
++            lines = page_of(lines, rows, start / rows, pages);
++        }
 +        text_width = lines.iter().map(|l| string_width(&font, l, size)).fold(0.0, f32::max);
 +        lines
 +    } else if text_width > limit {
@@ -2470,6 +2486,34 @@ index 0000000..144a295
 +        }
 +    }
 +    out
++}
++
++/// 原文在 width 像素里大约占几行。字宽故意取小一点：页数估多了，译文末尾会永远翻不到
++fn original_rows(text: &str, width: i32) -> usize {
++    text.split('\n')
++        .map(|l| {
++            let w: i32 = l.chars().map(|c| if c.is_ascii() { 5 } else { 11 }).sum();
++            (w as usize).div_ceil(width.max(1) as usize).max(1)
++        })
++        .sum()
++}
++
++/// 把折好行的译文摊到原文的 `pages` 页里，取第 `page` 页。
++/// 最后一页收下剩余的全部行；原文页数比译文多时重复最后一段，不出现空白页
++fn page_of(mut lines: Vec<String>, rows: usize, page: usize, pages: usize) -> Vec<String> {
++    if lines.is_empty() {
++        return lines;
++    }
++    let per_page = lines.len().div_ceil(pages.max(1)).clamp(1, rows.max(1));
++    let last = (lines.len() - 1) / per_page;
++    // 游戏翻到了估计之外的页：按最后一页处理
++    let page = page.min(pages.saturating_sub(1));
++    let from = page.min(last) * per_page;
++    let mut rest = lines.split_off(from);
++    if page + 1 < pages {
++        rest.truncate(per_page);
++    }
++    rest
 +}
 +
 +fn wrap(font: &Font, text: &str, width: f32, size: f32) -> Vec<String> {
@@ -2665,6 +2709,53 @@ index 0000000..144a295
 +    }
 +
 +    Ok(Return { value, next })
++}
++
++#[cfg(test)]
++mod tests {
++    use alloc::{string::String, vec::Vec};
++
++    use super::{original_rows, page_of};
++
++    fn lines(n: usize) -> Vec<String> {
++        (0..n).map(|i| alloc::format!("{i}")).collect()
++    }
++
++    #[test]
++    fn single_page_keeps_everything() {
++        assert_eq!(page_of(lines(3), 10, 0, 1), lines(3));
++        assert_eq!(page_of(lines(14), 10, 0, 1), lines(14));
++    }
++
++    #[test]
++    fn split_evenly_and_never_blank() {
++        assert_eq!(page_of(lines(5), 3, 0, 2), ["0", "1", "2"]);
++        assert_eq!(page_of(lines(5), 3, 1, 2), ["3", "4"]);
++        // 译文很短、原文两页：第二页重复，不留空框
++        assert_eq!(page_of(lines(1), 3, 1, 2), ["0"]);
++        // 游戏翻到了估计之外的页
++        assert_eq!(page_of(lines(5), 3, 7, 2), ["3", "4"]);
++    }
++
++    #[test]
++    fn every_line_is_reachable() {
++        for total in 1..40 {
++            for pages in 1..6 {
++                let mut seen: Vec<String> = (0..pages).flat_map(|p| page_of(lines(total), 4, p, pages)).collect();
++                // 原文页数多于译文时会重复最后一段（不相邻），所以按“第一次出现”去重
++                let mut first = Vec::new();
++                seen.retain(|l| !first.contains(l) && { first.push(l.clone()); true });
++                assert_eq!(seen, lines(total), "total={total} pages={pages}");
++            }
++        }
++    }
++
++    #[test]
++    fn row_estimate() {
++        assert_eq!(original_rows("가나다라", 44), 1);
++        assert_eq!(original_rows("가나다라마", 44), 2);
++        assert_eq!(original_rows("가\n\n나", 44), 3);
++    }
 +}
 diff --git a/wie-lgt/src/runtime/init.rs b/wie-lgt/src/runtime/init.rs
 index a542ace..2233229 100644
