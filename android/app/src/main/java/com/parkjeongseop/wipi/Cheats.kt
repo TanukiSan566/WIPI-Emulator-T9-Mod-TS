@@ -475,6 +475,8 @@ fun CheatScreen(state: CheatState, onClose: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var selectedTab by rememberSaveable { mutableIntStateOf(if (state.presetFile?.entries?.isNotEmpty() == true) 0 else 1) }
     var userPickedTab by rememberSaveable { mutableStateOf(false) }
+    // 每点一次「预设列表」标签加 1，用来临时展开预设页顶部信息
+    var presetTabTaps by remember { mutableIntStateOf(0) }
     LaunchedEffect(state.presetFile) {
         if (!userPickedTab && state.presetFile?.entries?.isNotEmpty() == true) {
             selectedTab = 0
@@ -511,6 +513,7 @@ fun CheatScreen(state: CheatState, onClose: () -> Unit) {
                         onClick = {
                             userPickedTab = true
                             selectedTab = index
+                            if (index == 0) presetTabTaps++
                         },
                         shape = SegmentedButtonDefaults.itemShape(index, tabTitles.size),
                         icon = {},
@@ -518,7 +521,7 @@ fun CheatScreen(state: CheatState, onClose: () -> Unit) {
                 }
             }
             if (selectedTab == 0) {
-                CheatPresetTab(state)
+                CheatPresetTab(state, presetTabTaps)
             } else {
                 when (state.supported) {
                     null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }

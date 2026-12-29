@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import java.io.File
+import kotlinx.coroutines.delay
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -846,7 +848,7 @@ private fun formatPresetStatus(status: String): String = when {
 }
 
 @Composable
-fun CheatPresetTab(state: CheatState) {
+fun CheatPresetTab(state: CheatState, headerTaps: Int) {
     val context = LocalContext.current
     val hasAccess = remember(state.presetReloadTick) { SharedFiles.hasAccess(context) }
     var showPicker by remember { mutableStateOf(false) }
@@ -860,49 +862,77 @@ fun CheatPresetTab(state: CheatState) {
 
     val presetFile = state.presetFile
 
+    // 顶部信息默认收起；点「预设列表」标签后显示 3 秒。滑动列表不会触发。
+    var headerShown by remember { mutableStateOf(false) }
+    LaunchedEffect(headerTaps) {
+        if (headerTaps > 0) {
+            headerShown = true
+            delay(3_000)
+            headerShown = false
+        }
+    }
+    // 没有可用条目或还没授权时保持显示，否则找不到「刷新」「选文件」
+    val collapsible = hasAccess && presetFile != null && presetFile.entries.isNotEmpty()
+
     Column(modifier = Modifier.fillMaxSize()) {
-        // 顶部状态栏（适配窄屏：标题与操作按钮分行显示）
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                presetFile?.let { it.title.ifEmpty { it.displayName } }
-                    ?: tr("未找到匹配的作弊文件", "No matching cheat file"),
-                style = MaterialTheme.typography.titleSmall,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                presetFile?.let { "${it.displayName} · ${it.entries.size} " + tr("项", "entries") }
-                    ?: "${SharedFiles.cheatDir().absolutePath}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+        if (!collapsible || headerShown) {
+            // 顶部状态栏（适配窄屏：标题与操作按钮分行显示）
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                TextButton(onClick = { state.reloadPresets(context) }) {
-                    Text(tr("刷新", "Reload"), maxLines = 1, softWrap = false)
+                Text(
+                    presetFile?.let { it.title.ifEmpty { it.displayName } }
+                        ?: tr("未找到匹配的作弊文件", "No matching cheat file"),
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    presetFile?.let { "${it.displayName} · ${it.entries.size} " + tr("项", "entries") }
+                        ?: "${SharedFiles.cheatDir().absolutePath}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                // 作者/说明也收进顶部信息里，不再占用列表空间
+                val metaLine = listOfNotNull(
+                    presetFile?.author?.takeIf { it.isNotEmpty() }?.let { tr("作者：$it", "Author: $it") },
+                    presetFile?.desc?.takeIf { it.isNotEmpty() },
+                ).joinToString(" · ")
+                if (metaLine.isNotEmpty()) {
+                    Text(
+                        metaLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                TextButton(onClick = {
-                    availableFiles = CheatFileLocator.listCheatFiles()
-                    showPicker = true
-                }) {
-                    Text(tr("选文件", "Pick"), maxLines = 1, softWrap = false)
-                }
-                if (state.presetEnabled.isNotEmpty()) {
-                    TextButton(onClick = { state.clearAllPresets() }) {
-                        Text(tr("全关", "All off"), maxLines = 1, softWrap = false)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = { state.reloadPresets(context) }) {
+                        Text(tr("刷新", "Reload"), maxLines = 1, softWrap = false)
+                    }
+                    TextButton(onClick = {
+                        availableFiles = CheatFileLocator.listCheatFiles()
+                        showPicker = true
+                    }) {
+                        Text(tr("选文件", "Pick"), maxLines = 1, softWrap = false)
+                    }
+                    if (state.presetEnabled.isNotEmpty()) {
+                        TextButton(onClick = { state.clearAllPresets() }) {
+                            Text(tr("全关", "All off"), maxLines = 1, softWrap = false)
+                        }
                     }
                 }
             }
-        }
-        HorizontalDivider()
+            HorizontalDivider()
 
+        }
         if (!hasAccess) {
             Surface(
                 shape = RoundedCornerShape(10.dp),
@@ -985,18 +1015,6 @@ fun CheatPresetTab(state: CheatState) {
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (presetFile.desc.isNotEmpty() || presetFile.author.isNotEmpty()) {
-                    item(key = "meta") {
-                        val metaLine = buildString {
-                            if (presetFile.author.isNotEmpty()) append(tr("作者：${presetFile.author}", "Author: ${presetFile.author}"))
-                            if (presetFile.desc.isNotEmpty()) {
-                                if (isNotEmpty()) append(" · ")
-                                append(presetFile.desc)
-                            }
-                        }
-                        Text(metaLine, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
                 grouped.forEach { (group, entries) ->
                     item(key = "grp-$group") {
                         Text(
