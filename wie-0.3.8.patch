@@ -1962,7 +1962,7 @@ new file mode 100644
 index 0000000..144a295
 --- /dev/null
 +++ b/wie-lgt/src/runtime/game_rules.rs
-@@ -0,0 +1,794 @@
+@@ -0,0 +1,797 @@
 +//! 游戏专属文字替换：规则来自 Game_translate_profile/<游戏>/<游戏>_Code.txt，这里不写死任何游戏。
 +//! 三种规则：[draw] 整句画字函数（改字面量池里的函数指针）、[dialog] 逐字打字的对话函数（整段接管）、
 +//! [line] Thumb 里“画一行”的调用点。所有 check 指纹都对得上才会改游戏内存。
@@ -2347,7 +2347,10 @@ index 0000000..144a295
 +    // 框内文字（有 center_param 的规则）只超出框宽一点时缩小字号，避免折出一两个孤字
 +    if own.get("center_param").is_some() && (24..=width).contains(&wrap_width) {
 +        let longest = translated.split('\n').map(|l| string_width(&font, l, size)).fold(0.0, f32::max);
-+        if longest > wrap_width as f32 && longest <= wrap_width as f32 * 1.3 {
++        // 短标签（`[前置技能]`）折开会从词中间断开，允许缩得更多一点；长句照旧折行
++        let label = translated.chars().count() <= 8 && !translated.contains([' ', '\n']);
++        let reach = if label { 1.5 } else { 1.3 };
++        if longest > wrap_width as f32 && longest <= wrap_width as f32 * reach {
 +            size = (size * wrap_width as f32 / longest * 0.98).max(8.0);
 +        }
 +    }
