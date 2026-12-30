@@ -1959,10 +1959,10 @@ index 7c989c6..adbc007 100644
  mod stdlib;
 diff --git a/wie-lgt/src/runtime/game_rules.rs b/wie-lgt/src/runtime/game_rules.rs
 new file mode 100644
-index 0000000..144a295
+new file mode 100644
 --- /dev/null
 +++ b/wie-lgt/src/runtime/game_rules.rs
-@@ -0,0 +1,797 @@
+@@ -0,0 +1,812 @@
 +//! 游戏专属文字替换：规则来自 Game_translate_profile/<游戏>/<游戏>_Code.txt，这里不写死任何游戏。
 +//! 三种规则：[draw] 整句画字函数（改字面量池里的函数指针）、[dialog] 逐字打字的对话函数（整段接管）、
 +//! [line] Thumb 里“画一行”的调用点。所有 check 指纹都对得上才会改游戏内存。
@@ -2362,6 +2362,12 @@ index 0000000..144a295
 +        )),
 +        _ => None,
 +    };
++    // 原文开头的换行是版面的一部分（任务框靠它把首行让出标题栏），查译文时会被裁掉，这里补回来
++    let translated = if (24..=width).contains(&wrap_width) {
++        keep_leading_newlines(&original, translated)
++    } else {
++        translated
++    };
 +    let lines = if (24..=width).contains(&wrap_width) {
 +        let mut lines = wrap(&font, &translated, wrap_width as f32, size);
 +        if let Some((rows, start)) = paged {
@@ -2488,6 +2494,15 @@ index 0000000..144a295
 +            _ => out.push(c),
 +        }
 +    }
++    out
++}
++
++/// 让译文开头的换行数和原文一致（原文开头可能夹着颜色控制码）
++fn keep_leading_newlines(original: &str, translated: String) -> String {
++    let wanted = strip_color_controls(original).chars().take_while(|&c| c == '\n').count();
++    let have = translated.chars().take_while(|&c| c == '\n').count();
++    let mut out = "\n".repeat(wanted.saturating_sub(have));
++    out.push_str(&translated);
 +    out
 +}
 +
