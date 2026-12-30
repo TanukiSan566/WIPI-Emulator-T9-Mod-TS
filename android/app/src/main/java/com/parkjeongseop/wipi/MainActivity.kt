@@ -1436,8 +1436,8 @@ class MainActivity : ComponentActivity() {
                                         importTextId = game.id
                                         textPicker.launch(arrayOf("text/*", "application/octet-stream"))
                                     })
-                                    add(GameMenuEntry(tr("导出翻译（译文 + 对照）", "Export translation (numbered + debug)")) { exportDebug(game) })
                                     add(GameMenuEntry(tr("导出存档", "Export save files")) { exportSave(game) })
+                                    add(GameMenuEntry(tr("导出翻译（译文 + 对照）", "Export translation (numbered + debug)")) { exportDebug(game) })
                                     add(GameMenuEntry(tr("重新编号", "Renumber source text")) { renumberTarget = game })
                                     add(GameMenuEntry(tr("测试声音", "Test sound")) { testSound() })
                                     add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game, scope) { busy = it } })
