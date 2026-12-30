@@ -44,6 +44,8 @@ object SharedFiles {
 
     fun cheatDir(): File = File(root(), "Cheat")
 
+    fun saveDir(): File = File(root(), "save")
+
     fun hasAccess(context: Context): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
@@ -142,6 +144,7 @@ object SharedFiles {
             tr(
                 "WIPI 模拟器 共享文件夹\n\n" +
                     "log/  每次玩游戏的日志和崩溃记录。出问题时，把里面最新的文件发给开发者。\n" +
+                    "save/  游戏菜单「导出存档」的结果，每个游戏一个「译名 (原名) (SAVE)」文件夹。\n" +
                     "Game list_KR.txt / Game list_CN.txt  游戏列表：前者是原名，后者是译名（CN 随设置里的“游戏名语言”变，默认跟随系统），每行「编号=名字」，按编号对应，不看行号。在译名文件里填好后，游戏库优先显示译名；光标停留 3 秒后名字滚动并显示「译名 (原名)」。\n" +
                     "txt/  游戏原文和译文：\n" +
                     "  游戏名.txt          （Game list 译名文件里填了译名就用译名，否则用原名）游戏运行中出现过的原文，每行一句（句内换行写成 \\n），程序自动追加。\n" +
@@ -151,6 +154,7 @@ object SharedFiles {
                     "请不要在译文文件里增删行，否则译文会错位。\n",
                 "WIPI Emulator shared folder\n\n" +
                     "log/  A log for every play session, plus crash reports. If something goes wrong, send the newest file to the developer.\n" +
+                    "save/  Created by \"Export save files\" in the game menu: one \"translation (original) (SAVE)\" folder per game.\n" +
                     "Game list_KR.txt / Game list_CN.txt  Your game library: original names and translated names (CN follows Settings > Game name language, which defaults to the system language), one per line as \"number=name\"; the two files are matched by number, not by line. Fill in names in the translated file and the library shows them first; after 3 seconds on an item the name scrolls and shows \"translation (original)\".\n" +
                     "txt/  Game source text and translations:\n" +
                     "  GameName.txt          (named after the translated game name if you filled one in Game list, otherwise the original name) Source text seen while playing, one sentence per line (line breaks inside a sentence are written as \\n). Appended automatically.\n" +
@@ -479,6 +483,28 @@ object GameProfiles {
         }
     }
 
+    /**
+     * 游戏库标记用：和这个游戏匹配的专属译文文件（只读，不创建任何文件）。
+     * [rules] 是 [readRules] 的结果，整个库只读一次。
+     */
+    fun translationFor(rules: List<Pair<File, List<String>>>, entry: GameEntry, translated: String?): File? {
+        val ids = listOf(entry.name, entry.filename, translated.orEmpty()).joinToString("\n")
+        val dir = rules.firstOrNull { (_, marks) -> marks.any { ids.contains(it, ignoreCase = true) } }?.first ?: return null
+        return LocalizedFiles.translationFile(dir)
+    }
+
+    /** 每个专属配置文件夹和它的 match 列表 */
+    fun readRules(): List<Pair<File, List<String>>> =
+        File(SharedFiles.root(), DIR).listFiles().orEmpty().filter { it.isDirectory }.sortedBy { it.name }.mapNotNull { dir ->
+            val code = File(dir, "${dir.name}_Code.txt")
+            if (!code.isFile) return@mapNotNull null
+            dir to matchMarks(code.readText().removePrefix("\uFEFF"))
+        }
+
+    private fun matchMarks(code: String): List<String> = code.lineSequence().map { it.substringBefore('#') }
+        .firstOrNull { it.substringBefore('=').trim() == "match" }
+        ?.substringAfter('=')?.split(',', '，')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+
     /** 这个游戏的导入导出是否只走专用文件夹：是就返回该文件夹。专用译文只支持简体中文目标 */
     fun exclusiveDir(context: Context, settings: Settings, entry: GameEntry): File? =
         if (settings.translation.target == "zh-CN") dirFor(context, settings, entry) else null
@@ -520,9 +546,7 @@ object GameProfiles {
             val codeFile = File(dir, "${dir.name}_Code.txt")
             if (!codeFile.isFile) continue
             val code = codeFile.readText().removePrefix("\uFEFF")
-            val marks = code.lineSequence().map { it.substringBefore('#') }
-                .firstOrNull { it.substringBefore('=').trim() == "match" }
-                ?.substringAfter('=')?.split(',', '，')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+            val marks = matchMarks(code)
             if (marks.any { ids.contains(it, ignoreCase = true) }) return dir to code
         }
         return null

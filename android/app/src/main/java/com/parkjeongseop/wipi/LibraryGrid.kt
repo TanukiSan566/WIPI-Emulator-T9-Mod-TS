@@ -106,7 +106,7 @@ private fun sortKey(name: String): Pair<Char, String> {
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun GameTitle(shown: String, original: String, selected: Boolean, modifier: Modifier) {
+private fun GameTitle(shown: String, original: String, mark: String, selected: Boolean, modifier: Modifier) {
     var scrolling by remember { mutableStateOf(false) }
     LaunchedEffect(selected, shown) {
         scrolling = false
@@ -115,7 +115,7 @@ private fun GameTitle(shown: String, original: String, selected: Boolean, modifi
             scrolling = true
         }
     }
-    val text = if (scrolling && shown != original) "$shown ($original)" else shown
+    val text = mark + if (scrolling && shown != original) "$shown ($original)" else shown
     Text(
         text,
         fontSize = 14.sp,
@@ -156,6 +156,8 @@ fun GameGrid(
     onSettings: () -> Unit = {},
     /** 原名 → 译名（Game list_xx.txt）。有译名的游戏优先显示译名 */
     names: Map<String, String> = emptyMap(),
+    /** 游戏 id → 已有译文的语言代码 */
+    badges: Map<String, List<String>> = emptyMap(),
     /** 要把光标移过去的游戏 id（原文页的“在游戏列表中定位”），移完调用 [onLocated] */
     locateId: String? = null,
     onLocated: () -> Unit = {},
@@ -491,12 +493,26 @@ fun GameGrid(
                                     Image(it.asImageBitmap(), null, Modifier.fillMaxSize().padding(3.dp), filterQuality = FilterQuality.None)
                                 } ?: Text(sortKey(shown(game)).first.toString())
                             }
-                            GameTitle(
-                                shown = shown(game),
-                                original = game.name,
-                                selected = isSelected,
-                                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-                            )
+                            val languages = badges[game.id]
+                            Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+                                GameTitle(
+                                    shown = shown(game),
+                                    original = game.name,
+                                    mark = if (languages != null) "* " else "",
+                                    selected = isSelected,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                if (languages != null) {
+                                    Text(
+                                        TranslationBadges.label(languages),
+                                        fontSize = 11.sp,
+                                        lineHeight = 13.sp,
+                                        color = accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                             Text(formatSize(game.gameFile.length()), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                         }
                         menu(game)

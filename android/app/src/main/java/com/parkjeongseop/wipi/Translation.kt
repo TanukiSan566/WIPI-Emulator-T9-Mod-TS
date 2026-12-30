@@ -150,6 +150,13 @@ class TranslationPrefs(private val prefs: SharedPreferences) {
     /** 开始游戏前询问是否先预翻译已记录的原文 */
     var askPretranslate by mutableStateOf0(flag("askPretranslate", true)) { putFlag("askPretranslate", it) }
 
+    /** 游戏库里显示「* + 译文语言」标记 */
+    var showBadge by mutableStateOf0(flag("showBadge", true)) { putFlag("showBadge", it) }
+
+    /** 单个游戏手动指定的标记语言；"auto" = 按已有的译文文件判断 */
+    fun badgeLanguage(gameId: String): String = str("badge_$gameId", "auto")
+    fun setBadgeLanguage(gameId: String, code: String) = put("badge_$gameId", code)
+
     /** 程序替换翻译（专用适配） */
     var gameText by mutableStateOf0(flag("gameText", true)) { putFlag("gameText", it) }
 
@@ -295,6 +302,12 @@ private fun TranslationHome(p: TranslationPrefs, onBack: () -> Unit, go: (TrPage
             NavItem(tr("AI 翻译设置", "AI translation"), providerLabel(p.aiProvider)) { go(TrPage.Ai) }
             SwitchItem(tr("失败时自动改用备用翻译", "Fall back automatically"), tr("打开后总是优先在线翻译（即使引擎选的是本地），联不上时等 2 秒重试，再失败换本地模型 / ML Kit；约 20 秒后自动回到在线。被限流时歇得更久。", "Online first (even if a local engine is selected), retry after 2s, then fall back to on-device; goes back online after ~20s."), p.fallback) { p.fallback = it }
             SwitchItem(tr("先等译文再显示（可能卡顿）", "Wait for translation (may stutter)"), tr("打开后新句子最多让游戏停顿约 1 秒等译文；默认关闭：译文没到时先留空，到了立刻换上，游戏不卡。", "Pauses the game up to ~1s per new line. Off by default: text stays blank until the translation arrives."), p.waitOnMiss) { p.waitOnMiss = it }
+
+            SwitchItem(
+                tr("游戏列表显示译文标记", "Mark translated games in the list"),
+                tr("已有译文的游戏名前加 *，名字下面显示译文语言。", "Adds * before games that have a translation, and shows the translation language under the name."),
+                p.showBadge,
+            ) { p.showBadge = it }
 
             CategoryHeader(tr("游戏原文", "Game source text"))
             SwitchItem(tr("开始游戏前询问预翻译", "Ask to pre-translate before playing"), tr("还有未翻译的原文时，开始游戏前问你要不要先翻一部分（约 20% 或全部），避免进游戏后卡顿。", "Offer to pre-translate recorded text before starting a game."), p.askPretranslate) { p.askPretranslate = it }
@@ -505,6 +518,17 @@ private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, actions: Source
                     }
                 },
             )
+            var badge by remember(game.id) { mutableStateOf(p.badgeLanguage(game.id)) }
+            ChoiceItem(
+                tr("列表里的译文语言", "Translation language label"),
+                tr("自动：按这个游戏已有的译文判断。如果导入的译文语言和目标语言不一样，在这里手动指定。只影响列表里的标记。",
+                    "Automatic: detected from this game's translation files. Choose a language if an imported file is in a different language from the target. Only changes the label in the list."),
+                listOf("auto") + TARGET_LANGUAGES.filter { it != "ko" }, badge,
+                { if (it == "auto") tr("自动", "Automatic") else TranslationBadges.languageName(it) },
+            ) {
+                badge = it
+                p.setBadgeLanguage(game.id, it)
+            }
             if (running) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
             if (message.isNotEmpty()) Text(message, Modifier.padding(16.dp, 8.dp))
 

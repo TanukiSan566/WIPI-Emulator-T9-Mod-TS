@@ -209,6 +209,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        // 译文标记：导入/翻译/玩过之后重新扫描
+        var badges by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+        var badgeTick by remember { mutableStateOf(0) }
         LaunchedEffect(Unit) {
             if (!SharedFiles.hasAccess(this@MainActivity) && !settings.storagePrompted) askStorage = true
         }
@@ -229,6 +232,7 @@ class MainActivity : ComponentActivity() {
                     AppLog.endSession("game closed")
                 },
                 idle = {
+                    badgeTick++
                     // 每关一个游戏约有几十 MB 释放不掉，累积到约 1GB 会闪退：
                     // 占用偏高时重启进程，内存整个还给系统（有错误提示时不重启，免得提示丢失）
                     // 要等导出做完再重启，否则文件只写了一半
@@ -365,6 +369,14 @@ class MainActivity : ComponentActivity() {
             runPretranslate(entry, 100)
         }
 
+        LaunchedEffect(games, displayNames, resumeTick, showSettings, translationGame, pretr, screen, badgeTick) {
+            if (screen == Screen.Library) {
+                badges = if (!settings.translation.showBadge) emptyMap() else withContext(Dispatchers.IO) {
+                    TranslationBadges.load(this@MainActivity, settings, games, displayNames)
+                }
+            }
+        }
+
         emulatorActive = screen == Screen.Emulator
         androidx.compose.runtime.SideEffect {
             EmulatorHooks.overlay = showSettings || showCheats
@@ -391,6 +403,8 @@ class MainActivity : ComponentActivity() {
                 Screen.Library -> LibraryScreen(
                     games = games,
                     names = displayNames,
+                    badges = badges,
+                    onTranslationsChanged = { badgeTick++ },
                     error = errorMessage,
                     onDismissError = { errorMessage = null },
                     onPlay = { entry -> playRequested(entry) },
@@ -1029,6 +1043,8 @@ class MainActivity : ComponentActivity() {
     private fun LibraryScreen(
         games: List<GameEntry>,
         names: Map<String, String> = emptyMap(),
+        badges: Map<String, List<String>> = emptyMap(),
+        onTranslationsChanged: () -> Unit = {},
         error: String?,
         onDismissError: () -> Unit,
         onPlay: (GameEntry) -> Unit,
@@ -1248,6 +1264,35 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // 导出存档到 共享文件夹/save/<译名> (<原名>) (SAVE)/
+        fun exportSave(game: GameEntry) {
+            if (!SharedFiles.ensureDirs(this@MainActivity)) {
+                toast(tr("请先授权访问存储，再导出一次", "Grant storage access, then export again"))
+                SharedFiles.requestAccess(this@MainActivity)
+                return
+            }
+            busy = game.name
+            scope.launch {
+                val twins = games.count { it.name == game.name } > 1
+                val folder = SaveExport.folderName(game.name, names[game.name], if (twins) game.id.take(4) else null)
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { SaveExport.export(game.dataDir, SharedFiles.saveDir(), folder) }
+                }
+                busy = null
+                val path = File(SharedFiles.saveDir(), folder).absolutePath
+                AppLog.i("save export: ${game.name} -> $result")
+                toast(
+                    result.fold(
+                        { n ->
+                            if (n == 0) tr("这个游戏还没有存档", "This game has no save files yet")
+                            else tr("已导出 $n 个存档文件：$path", "Exported $n save files: $path")
+                        },
+                        { e -> tr("导出存档失败：${e.message}", "Save export failed: ${e.message}") },
+                    ),
+                )
+            }
+        }
+
         // 测试声音：不经过游戏，直接放三声哔（约 1.6 秒）。听得到 = 输出通路没问题；听不到 = 手机媒体音量/静音/输出设备
         fun testSound() {
             val r = try {
@@ -1293,6 +1338,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     busy = null
+                    onTranslationsChanged()
                     AppLog.i("txt: numbered import game=${game.name} id=${game.id} target=$target -> $r; recorded-with-translation=${lastImportStat.removePrefix("ok:")}")
                     toast(
                         if (r.startsWith("ok:")) tr("导入完成（写入/认出）：${r.removePrefix("ok:")}；已记录原文中有译文：${lastImportStat.removePrefix("ok:")}", "Imported (changed/matched): ${r.removePrefix("ok:")}; recorded lines with translation: ${lastImportStat.removePrefix("ok:")}")
@@ -1371,6 +1417,7 @@ class MainActivity : ComponentActivity() {
                     GameGrid(
                         games = games,
                         names = names,
+                        badges = badges,
                         keysEnabled = keysEnabled && !addMenu && error == null && menuTarget == null && deleteTarget == null && renumberTarget == null && importError == null && busy == null && notice == null && asks.isEmpty(),
                         onPlay = onPlay,
                         onMenu = { menuTarget = it },
@@ -1390,6 +1437,7 @@ class MainActivity : ComponentActivity() {
                                         textPicker.launch(arrayOf("text/*", "application/octet-stream"))
                                     })
                                     add(GameMenuEntry(tr("导出翻译（译文 + 对照）", "Export translation (numbered + debug)")) { exportDebug(game) })
+                                    add(GameMenuEntry(tr("导出存档", "Export save files")) { exportSave(game) })
                                     add(GameMenuEntry(tr("重新编号", "Renumber source text")) { renumberTarget = game })
                                     add(GameMenuEntry(tr("测试声音", "Test sound")) { testSound() })
                                     add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game, scope) { busy = it } })
