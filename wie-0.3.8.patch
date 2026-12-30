@@ -3758,10 +3758,47 @@ index 6f171c0..e3ed123 100644
      }
  
 diff --git a/wie-wipi-c/src/api/media.rs b/wie-wipi-c/src/api/media.rs
-index f9e41a3..9876d09 100644
+index f9e41a3..0f4a07c 100644
 --- a/wie-wipi-c/src/api/media.rs
 +++ b/wie-wipi-c/src/api/media.rs
-@@ -427,19 +427,34 @@ pub async fn record(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<
+@@ -109,14 +109,10 @@ impl MethodBody for ClipNotification {
+         if find_clip_link(context, self.ptr)?.is_none() {
+             return Ok(result);
+         }
+-        let mut clip: MdaClip = read_generic(context, self.ptr)?;
++        let clip: MdaClip = read_generic(context, self.ptr)?;
+         if clip.clip_id != self.id || clip.playback_generation != self.generation {
+             return Ok(result);
+         }
+-        if self.status == MC_MDA_STATUS_END_OF_DATA {
+-            clip.playback_end = 0;
+-            write_generic(context, self.ptr, clip)?;
+-        }
+         tracing::debug!("MEDIACB({:#x}, {}) at {:#x}", self.ptr, self.status, clip.callback);
+         context.call_function(clip.callback, &[self.ptr, self.status]).await?;
+         Ok(result)
+@@ -405,7 +401,6 @@ pub async fn stop(context: &mut dyn WIPICContext, ptr_clip: WIPICWord) -> WIPICM
+ 
+     let mut clip: MdaClip = read_generic(context, ptr_clip)?;
+     let now = context.system().platform().now();
+-    let active = now.raw() < clip.playback_end;
+     context.system().audio().stop(clip.handle);
+     if clip.playback_end == 0 {
+         return Ok(0);
+@@ -413,9 +408,9 @@ pub async fn stop(context: &mut dyn WIPICContext, ptr_clip: WIPICWord) -> WIPICM
+     clip.playback_generation = clip.playback_generation.wrapping_add(1);
+     clip.playback_end = 0;
+     write_generic(context, ptr_clip, clip)?;
+-    if active {
+-        clip.notify(context, ptr_clip, now, MC_MDA_STATUS_STOPPED);
+-    }
++    // Also after a natural end: some games wait for STOPPED before they load the next sound.
++    // playback_end is 0 from here on, so one play gets at most one STOPPED.
++    clip.notify(context, ptr_clip, now, MC_MDA_STATUS_STOPPED);
+ 
+     Ok(0)
+ }
+@@ -427,19 +422,34 @@ pub async fn record(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<
  }
  
  pub async fn unk7(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<WIPICWord> {
@@ -3799,6 +3836,20 @@ index f9e41a3..9876d09 100644
  
      Ok(0)
  }
+@@ -505,6 +515,13 @@ mod tests {
+         deliver_due(&mut context).await?;
+         assert_eq!(context.function_calls.as_slice(), [started.clone(), completed.clone()]);
+ 
++        // stop after a natural end still reports STOPPED, exactly once
++        context.function_calls.clear();
++        assert_eq!(guest_result(stop(&mut context, clip).await), Ok(0));
++        assert_eq!(guest_result(stop(&mut context, clip).await), Ok(0));
++        deliver_due(&mut context).await?;
++        assert_eq!(context.function_calls.as_slice(), core::slice::from_ref(&stopped));
++
+         context.function_calls.clear();
+         assert_eq!(guest_result(play(&mut context, clip, 0).await), Ok(0));
+         deliver_due(&mut context).await?;
 diff --git a/wie-wipi-c/src/api/net.rs b/wie-wipi-c/src/api/net.rs
 index 135199b..357d825 100644
 --- a/wie-wipi-c/src/api/net.rs
