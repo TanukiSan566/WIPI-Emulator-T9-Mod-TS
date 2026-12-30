@@ -12,6 +12,7 @@ pub mod debug;
 pub mod diag;
 pub mod engine;
 pub mod export;
+pub mod packed;
 pub mod hook;
 mod javatext;
 pub mod scripted;
@@ -27,6 +28,7 @@ pub mod run;
 pub mod scan;
 pub mod service;
 pub mod tidy;
+pub mod trouble;
 
 use std::{
     path::Path,
@@ -65,6 +67,7 @@ pub fn diag_report() -> String {
 /// - `record_source`가 켜져 있으면 원문도 계속 기록한다.
 /// - 번역 꺼짐 + 기록 꺼짐 + 저장된 번역 없음이면 훅을 달지 않는다.
 pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
+    trouble::succeeded(); // 上一个游戏的失败记录不带过来
     stop();
     let cfg = Config::from_json(cfg_json)?;
     wie_backend::canvas::GAME_TEXT_ENABLED.store(cfg.game_text, std::sync::atomic::Ordering::Relaxed);

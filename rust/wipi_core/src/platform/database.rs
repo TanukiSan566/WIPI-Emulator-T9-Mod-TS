@@ -37,8 +37,7 @@ impl FsDatabaseRepository {
     }
 }
 
-#[async_trait::async_trait]
-impl wie_backend::DatabaseRepository for FsDatabaseRepository {
+impl FsDatabaseRepository {
     async fn create(&self, name: &str, app_id: &str) {
         // Opening the file creates it.
         self.open(name, app_id).await;
@@ -93,6 +92,30 @@ impl wie_backend::DatabaseRepository for FsDatabaseRepository {
     }
 }
 
+#[async_trait::async_trait]
+impl wie_backend::DatabaseRepository for FsDatabaseRepository {
+    async fn create(&self, name: &str, app_id: &str) -> wie_util::Result<()> {
+        self.create(name, app_id).await;
+        Ok(())
+    }
+    async fn open(&self, name: &str, app_id: &str) -> wie_util::Result<Box<dyn wie_backend::Database>> {
+        Ok(self.open(name, app_id).await)
+    }
+    async fn exists(&self, name: &str, app_id: &str) -> wie_util::Result<bool> {
+        Ok(self.exists(name, app_id).await)
+    }
+    async fn delete(&self, name: &str, app_id: &str) -> wie_util::Result<bool> {
+        Ok(self.delete(name, app_id).await)
+    }
+    async fn list(&self, app_id: &str) -> wie_util::Result<Vec<String>> {
+        let dir = self.get_path_for_database("_", app_id);
+        let Some(Ok(entries)) = dir.parent().map(std::fs::read_dir) else {
+            return Ok(Vec::new());
+        };
+        Ok(entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+    }
+}
+
 pub struct Database {
     base_path: PathBuf,
 }
@@ -123,8 +146,7 @@ impl Database {
     }
 }
 
-#[async_trait::async_trait]
-impl wie_backend::Database for Database {
+impl Database {
     async fn next_id(&self) -> RecordId {
         self.find_empty_record_id()
     }
@@ -156,5 +178,28 @@ impl wie_backend::Database for Database {
             .filter(|x| x.as_ref().unwrap().path().is_file())
             .map(|x| x.unwrap().file_name().to_str().unwrap().parse().unwrap())
             .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl wie_backend::Database for Database {
+    async fn next_id(&self) -> wie_util::Result<wie_backend::RecordId> {
+        Ok(self.next_id().await)
+    }
+    async fn add(&mut self, data: &[u8]) -> wie_util::Result<wie_backend::RecordId> {
+        Ok(self.add(data).await)
+    }
+    async fn get(&self, id: wie_backend::RecordId) -> wie_util::Result<Option<Vec<u8>>> {
+        Ok(self.get(id).await)
+    }
+    async fn set(&mut self, id: wie_backend::RecordId, data: &[u8]) -> wie_util::Result<()> {
+        self.set(id, data).await;
+        Ok(())
+    }
+    async fn delete(&mut self, id: wie_backend::RecordId) -> wie_util::Result<bool> {
+        Ok(self.delete(id).await)
+    }
+    async fn get_record_ids(&self) -> wie_util::Result<Vec<wie_backend::RecordId>> {
+        Ok(self.get_record_ids().await)
     }
 }

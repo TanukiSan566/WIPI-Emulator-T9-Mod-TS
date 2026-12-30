@@ -191,6 +191,12 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetSpeed(_en
     session::set_speed(percent.max(0) as u32);
 }
 
+/// 帧率上限（0 = 不限）
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetFrameLimit(_env: JNIEnv, _class: JClass, fps: jint) {
+    session::set_frame_limit(fps.max(0) as u32);
+}
+
 /// 游戏福利离线化（虚拟联网 / 增值服务总开关）
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetVnetEnabled(_env: JNIEnv, _class: JClass, enabled: jboolean) {
@@ -550,6 +556,15 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeTranslateSta
     let arr = env.new_long_array(2).unwrap();
     let _ = env.set_long_array_region(&arr, 0, &[total as i64, done as i64]);
     arr.into_raw()
+}
+
+/// 在线翻译连续失败时返回引擎名（取走一次就清掉），否则 null
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativePollEngineTrouble(env: JNIEnv, _class: JClass) -> jni::sys::jstring {
+    match wipi_translate::trouble::take().and_then(|e| env.new_string(e).ok()) {
+        Some(s) => s.into_raw(),
+        None => std::ptr::null_mut(),
+    }
 }
 
 /// 번역 저장소를 `translated.<언어>.txt`로 내보낸다. 반환 "ok:<번역된 줄>/<전체 줄>" | "error:..."

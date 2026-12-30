@@ -226,16 +226,25 @@ impl Service {
                 Ok(out) if out.len() == part.len() && out.iter().zip(part).any(|(t, o)| crate::cache::is_junk(o, t)) => {
                     tracing::warn!("translate engine {} returned an error page/notice instead of a translation", engine.name());
                     self.mark_down(engine.name(), &anyhow::anyhow!("junk result"));
+                    if engine.online() {
+                        crate::trouble::failed(engine.name());
+                    }
                     last_err = Some(anyhow::anyhow!("{}: junk result", engine.name()));
                 }
                 Ok(out) if out.len() == part.len() => {
                     self.mark_up(engine.name());
+                    if engine.online() {
+                        crate::trouble::succeeded();
+                    }
                     return Ok(out.into_iter().zip(part).map(|(t, original)| if t.trim().is_empty() { original.clone() } else { t }).collect());
                 }
                 Ok(_) => last_err = Some(anyhow::anyhow!("{}: result count mismatch", engine.name())),
                 Err(e) => {
                     tracing::warn!("translate engine {} failed: {e}", engine.name());
                     self.mark_down(engine.name(), &e);
+                    if engine.online() {
+                        crate::trouble::failed(engine.name());
+                    }
                     last_err = Some(e);
                 }
             }

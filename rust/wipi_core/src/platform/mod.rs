@@ -176,6 +176,12 @@ impl MobilePlatform {
     }
 
     /// 게임의 종료 요청이 있었는지 확인하고 플래그를 지운다.
+    /// The core reports that the game quit (`NextTick::Exited`); the front end then closes the game screen.
+    pub fn request_exit(&self) {
+        tracing::info!("app requested exit");
+        self.exit_requested.store(true, Ordering::SeqCst);
+    }
+
     pub fn take_exit_requested(&self) -> bool {
         self.exit_requested.swap(false, Ordering::SeqCst)
     }
@@ -216,6 +222,8 @@ pub struct SharedPlatform(pub std::sync::Arc<MobilePlatform>);
 
 #[async_trait::async_trait]
 impl Platform for SharedPlatform {
+    fn wake(&self) {}
+
     fn font(&self) -> &Font {
         self.0.font()
     }
@@ -240,9 +248,6 @@ impl Platform for SharedPlatform {
     fn write_stderr(&self, buf: &[u8]) {
         self.0.write_stderr(buf)
     }
-    fn exit(&self) {
-        self.0.exit()
-    }
     fn vibrate(&self, duration_ms: u64, intensity: u8) {
         self.0.vibrate(duration_ms, intensity)
     }
@@ -254,6 +259,8 @@ impl Platform for SharedPlatform {
 
 #[async_trait::async_trait]
 impl Platform for MobilePlatform {
+    fn wake(&self) {}
+
     fn font(&self) -> &Font {
         &self.font
     }
@@ -293,10 +300,6 @@ impl Platform for MobilePlatform {
         tracing::warn!("stderr: {}", String::from_utf8_lossy(buf));
     }
 
-    fn exit(&self) {
-        tracing::info!("app requested exit");
-        self.exit_requested.store(true, Ordering::SeqCst);
-    }
 
     fn vibrate(&self, duration_ms: u64, intensity: u8) {
         tracing::info!("vibrate({duration_ms}ms, {intensity}%)");

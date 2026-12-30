@@ -1,0 +1,797 @@
+diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
+index 3d217046741e8f2383756f82cbbadc890ca6932a..ef637e0988148f7173ba8228b4397ed449237a74 100644
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -3,7 +3,15 @@ mod raster;
+ mod res;
+ mod saf;
+ 
+-use alloc::{borrow::Cow, boxed::Box, format, string::ToString, vec, vec::Vec};
++use alloc::{
++    borrow::Cow,
++    boxed::Box,
++    format,
++    string::{String, ToString},
++    sync::Arc,
++    vec,
++    vec::Vec,
++};
+ use core::mem::size_of;
+ 
+ use ab_glyph::{Font as GlyphFont, FontArc, ScaleFont};
+@@ -44,6 +52,69 @@ impl Font {
+     }
+ }
+ 
++/// Hook that lets a front end replace the text of every `draw_text` call (used for live translation).
++pub trait TextHook: Send + Sync {
++    /// Replacement for `text`, or `None` to draw it unchanged. Called on the emulator thread.
++    fn translate(&self, text: &str) -> Option<String>;
++
++    /// Called instead of [`translate`](Self::translate) when a game draws a text piece that is only the beginning of a longer
++    /// string it keeps in memory (`glyph` is the piece, `tail` is everything from the piece's start to the end of the string).
++    /// Titles that lay text out themselves draw it one glyph at a time this way, so no single call ever sees a whole sentence.
++    /// `None` means "not handled, use `translate(glyph)`".
++    fn translate_run(&self, _glyph: &str, _tail: &str) -> Option<RunAction> {
++        None
++    }
++
++    /// Font used to draw replaced text (needs glyphs for the target language).
++    fn replacement_font(&self) -> Option<Font>;
++}
++
++/// What to do with one piece of a run drawn glyph by glyph (see [`TextHook::translate_run`]).
++#[derive(Clone, Debug, PartialEq)]
++pub enum RunAction {
++    /// Draw `text` instead of the glyph; the width the original string occupied is that of `basis`.
++    /// An empty `text` draws nothing (the rest of a run whose first glyph already drew the whole translation).
++    Replace { text: String, basis: String },
++    /// Draw the glyph unchanged.
++    Keep,
++}
++
++static TEXT_HOOK: spin::Mutex<Option<Arc<dyn TextHook>>> = spin::Mutex::new(None);
++
++/// Installs (or removes with `None`) the process-wide text hook.
++pub fn set_text_hook(hook: Option<Arc<dyn TextHook>>) {
++    *TEXT_HOOK.lock() = hook;
++}
++
++/// Whether a text hook is installed (lets callers skip work that only the hook needs).
++pub fn text_hook_active() -> bool {
++    TEXT_HOOK.lock().is_some()
++}
++
++/// Set while drawing text that is already translated, so that the hook does not see it again.
++pub static TEXT_HOOK_BYPASS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++
++/// Host switch for the per-title hooks (game_text / anima_text) that replace text drawn by the game's own glyph code.
++/// Contents of the running title's `_Code.txt` rule file (empty: no in-game text replacement). Set before the title loads.
++pub static GAME_PROFILE: spin::Mutex<alloc::string::String> = spin::Mutex::new(alloc::string::String::new());
++
++/// Whether titles with a rule file get their text replaced.
++pub static GAME_TEXT_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
++
++/// Looks a whole game string up in the installed hook (for titles that draw text with their own glyph code).
++pub fn hook_translation(text: &str) -> Option<(String, Option<Font>)> {
++    let hook = TEXT_HOOK.lock().clone()?;
++    let translated = hook.translate(text)?;
++    Some((translated, hook.replacement_font()))
++}
++
++static TEXT_TAIL: spin::Mutex<Option<String>> = spin::Mutex::new(None);
++
++/// Tells the next `draw_text` calls the whole string the drawn piece is the beginning of (`None` clears it).
++pub fn set_text_tail(tail: Option<String>) {
++    *TEXT_TAIL.lock() = tail;
++}
++
+ pub enum TextAlignment {
+     Left,
+     Center,
+@@ -864,6 +935,206 @@ pub fn encode_png(image: &dyn Image) -> Result<Vec<u8>> {
+     Ok(encoded)
+ }
+ 
++/// Row geometry of dialog text that a game lays out itself: it draws a sentence glyph by glyph and starts a new row
++/// whenever the box is full. A translation drawn on one line runs out of the dialog box (and under the portrait), so
++/// while the game draws a replaced sentence we learn where its rows end and how far apart they are, and wrap long
++/// replacements into rows the same way.
++struct RunLayout {
++    /// (x a sentence starts at, right edge its completed rows reached, most rows one sentence used)
++    edges: Vec<(i32, i32, u32)>,
++    pitch: i32,
++    active: bool,
++    start_x: i32,
++    row_y: i32,
++    right: i32,
++    rows: u32,
++}
++
++impl RunLayout {
++    const fn new() -> Self {
++        Self { edges: Vec::new(), pitch: 0, active: false, start_x: 0, row_y: 0, right: 0, rows: 0 }
++    }
++
++    fn entry(&mut self, x: i32) -> Option<&mut (i32, i32, u32)> {
++        self.edges.iter_mut().find(|e| (e.0 - x).abs() <= 2)
++    }
++
++    /// A replaced sentence starts at (`x`, `y`) with a first glyph `width` wide. Returns the width its rows may use, the row
++    /// pitch (0 = not learned yet) and the most rows seen, once the right edge is known.
++    fn begin(&mut self, x: i32, y: i32, width: f32, clip: &Clip, canvas_width: i32) -> Option<(f32, i32, u32)> {
++        self.active = true;
++        self.start_x = x;
++        self.row_y = y;
++        self.right = x + width.ceil() as i32;
++        self.rows = 1;
++        let learned = self.entry(x).map(|e| (e.1, e.2));
++        let mut edge = learned.map(|(edge, _)| edge);
++        // a game that clips its text area tells us the edge directly
++        let clip_right = clip.x + clip.width as i32;
++        if clip.x <= x && clip_right > x && clip_right < canvas_width - 1 {
++            edge = Some(edge.map_or(clip_right, |edge| edge.min(clip_right)));
++        }
++        // nothing known: a replacement that would run off the screen is better wrapped at the screen's edge than cut off
++        let edge = edge.unwrap_or(canvas_width - 2);
++        (edge > x + 8).then_some(((edge - x) as f32, self.pitch, learned.map_or(2, |(_, rows)| rows.max(2))))
++    }
++
++    /// The game drew another glyph of the sentence we already replaced (nothing is drawn for it).
++    fn cont(&mut self, x: i32, y: i32, width: f32) {
++        if !self.active || y < self.row_y || y > self.row_y + 64 {
++            return;
++        }
++        let right = x + width.ceil() as i32;
++        if y > self.row_y && x <= self.start_x + 6 {
++            // a new row: the one that just ended shows where the box is full
++            let distance = y - self.row_y;
++            if (4..=48).contains(&distance) {
++                self.pitch = distance;
++            }
++            let (start_x, row_right) = (self.start_x, self.right);
++            self.rows += 1;
++            let rows = self.rows;
++            if let Some(entry) = self.entry(start_x) {
++                entry.1 = entry.1.max(row_right);
++                entry.2 = entry.2.max(rows);
++            } else if self.edges.len() < 16 {
++                self.edges.push((start_x, row_right, rows));
++            }
++            self.row_y = y;
++            self.right = right;
++        } else if y == self.row_y {
++            self.right = self.right.max(right);
++        }
++    }
++}
++
++static RUN_LAYOUT: spin::Mutex<RunLayout> = spin::Mutex::new(RunLayout::new());
++
++/// Characters that must not start a row (closing punctuation) and that must not end one (opening brackets).
++fn no_line_start(c: char) -> bool {
++    matches!(c, '，' | '。' | '、' | '！' | '？' | '；' | '：' | '）' | '》' | '」' | '』' | '】' | '”' | '’' | '…' | '·' | '～' | '~' | '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '%')
++}
++
++fn no_line_end(c: char) -> bool {
++    matches!(c, '（' | '《' | '「' | '『' | '【' | '“' | '‘' | '(' | '[' | '{')
++}
++
++fn in_word(c: char) -> bool {
++    (c.is_alphanumeric() && u32::from(c) < 0x250) || matches!(c, '\'' | '’' | '-' | '%')
++}
++
++/// Breaks `text` into rows no wider than `avail`. Closing punctuation may hang past the edge (two glyphs at most) instead of
++/// starting a row.
++fn break_rows(text: &str, avail: f32, advance: impl Fn(char) -> f32) -> Vec<String> {
++    let mut rows: Vec<String> = Vec::new();
++    for paragraph in text.split('\n') {
++        let mut row = String::new();
++        let mut width = 0.0f32;
++        let mut hanging = 0;
++        for c in paragraph.chars().filter(|c| !c.is_control()) {
++            let w = advance(c);
++            if width + w > avail && !row.is_empty() {
++                if no_line_start(c) && hanging < 2 {
++                    hanging += 1;
++                } else {
++                    let mut carry = String::new();
++                    // Latin words and numbers move down whole; only a word longer than the row is cut
++                    let space = if in_word(c) && row.chars().last().is_some_and(in_word) { row.rfind(' ') } else { None };
++                    if let Some(at) = space {
++                        carry = row.split_off(at + 1);
++                    } else if row.chars().last().is_some_and(no_line_end) {
++                        carry.push(row.pop().unwrap());
++                    }
++                    rows.push(row.trim_end().to_string());
++                    width = carry.chars().map(&advance).sum();
++                    row = carry;
++                    hanging = 0;
++                    if c == ' ' {
++                        continue;
++                    }
++                }
++            }
++            row.push(c);
++            width += w;
++        }
++        rows.push(row.trim_end().to_string());
++    }
++    rows
++}
++
++/// Wraps a replacement into rows at most `avail` wide. When it needs more rows than the game's box has shown, the glyphs are
++/// made smaller (down to 75%) so that more of them fit on a row. Returns the rows joined by `\n` and the size to draw them at.
++fn wrap_replacement(font: &Font, text: &str, size: f32, avail: f32, max_rows: usize) -> (String, f32) {
++    let mut best = (Vec::new(), size);
++    for factor in [1.0f32, 0.9, 0.82, 0.75] {
++        let size = size * factor;
++        let scaled = font.0.as_scaled(font.0.pt_to_px_scale(size).unwrap());
++        let rows = break_rows(text, avail, |c| scaled.h_advance(scaled.scaled_glyph(c).id));
++        let fits = rows.len() <= max_rows;
++        best = (rows, size);
++        if fits {
++            break;
++        }
++    }
++    (best.0.join("\n"), best.1)
++}
++
++/// A replacement broken into rows that all fit in the game's clip box.
++struct RowFit {
++    rows: Vec<String>,
++    size: f32,
++    pitch: i32,
++}
++
++/// Fits `text` into the rows a clip box can show below `y`. The box height is the truth about how many rows are visible: the
++/// number of rows the game happened to draw says nothing when its text is shorter than the box. Tries smaller glyphs and a
++/// tighter row pitch first, and when even the smallest does not fit keeps the rows that are fully visible and ends the last
++/// one with an ellipsis. `None` when the box has no room for two rows (nothing to wrap into) or `y` is outside it.
++fn fit_rows(
++    text: &str,
++    size: f32,
++    avail: f32,
++    y: i32,
++    clip: &Clip,
++    learned_pitch: i32,
++    advance: impl Fn(char, f32) -> f32,
++    px_height: impl Fn(f32) -> f32,
++) -> Option<RowFit> {
++    if clip.height == 0 || y < clip.y || y >= clip.y + clip.height as i32 {
++        return None;
++    }
++    let bottom = clip.y + clip.height as i32;
++    let mut last: Option<(Vec<String>, f32, i32, usize)> = None;
++    for (i, factor) in [1.0f32, 0.9, 0.82, 0.75, 0.68].into_iter().enumerate() {
++        let s = size * factor;
++        let px = px_height(s);
++        let pitch = match (learned_pitch > 0, i) {
++            (true, 0) => learned_pitch,
++            (true, _) => learned_pitch.min(px.ceil() as i32 + 2),
++            _ => px.round() as i32 + 2,
++        }
++        .max(1);
++        let capacity = ((bottom - y - px.ceil() as i32) / pitch).max(0) as usize + 1;
++        let rows = break_rows(text, avail, |c| advance(c, s));
++        if rows.len() <= capacity {
++            return (capacity >= 2).then_some(RowFit { rows, size: s, pitch });
++        }
++        last = Some((rows, s, pitch, capacity));
++    }
++    let (mut rows, s, pitch, capacity) = last?;
++    if capacity < 2 {
++        return None;
++    }
++    rows.truncate(capacity);
++    if let Some(row) = rows.last_mut() {
++        while !row.is_empty() && row.chars().map(|c| advance(c, s)).sum::<f32>() + advance('…', s) > avail {
++            row.pop();
++        }
++        row.push('…');
++    }
++    Some(RowFit { rows, size: s, pitch })
++}
++
+ pub fn string_width(font: &Font, string: &str, pt_size: f32) -> f32 {
+     let font = font.0.as_scaled(font.0.pt_to_px_scale(pt_size).unwrap());
+ 
+@@ -872,6 +1143,76 @@ pub fn string_width(font: &Font, string: &str, pt_size: f32) -> f32 {
+ 
+ #[cfg(test)]
+ mod tests {
++
++    #[test]
++    fn keeps_latin_words_whole_when_wrapping() {
++        let rows = |text: &str, avail: f32| super::break_rows(text, avail, |_| 1.0);
++        assert_eq!(rows("attack power rises", 10.0), ["attack", "power", "rises"]);
++        // a word longer than the row still has to be cut
++        assert_eq!(rows("abcdefgh", 4.0), ["abcd", "efgh"]);
++    }
++
++    #[test]
++    fn learns_row_geometry_from_a_sentence_the_game_wrapped() {
++        let clip = Clip { x: 0, y: 0, width: 240, height: 320 };
++        let mut layout = super::RunLayout::new();
++        // nothing known yet: only the screen's edge
++        assert_eq!(layout.begin(10, 100, 12.0, &clip, 240), Some((228.0, 0, 2)));
++        // the game draws 16 glyphs of 12 px on the first row, then starts a second row 16 px lower
++        for i in 1..16 {
++            layout.cont(10 + i * 12, 100, 12.0);
++        }
++        layout.cont(10, 116, 12.0);
++        layout.cont(22, 116, 12.0);
++        let (avail, pitch, rows) = layout.begin(10, 100, 12.0, &clip, 240).unwrap();
++        assert_eq!((avail, pitch, rows), (192.0, 16, 2));
++        // a sentence starting somewhere else knows nothing: the screen's edge
++        assert_eq!(layout.begin(70, 100, 12.0, &clip, 240), Some((168.0, 16, 2)));
++    }
++
++    #[test]
++    fn a_clipped_text_area_gives_the_edge_at_once() {
++        let clip = Clip { x: 8, y: 90, width: 200, height: 40 };
++        let mut layout = super::RunLayout::new();
++        assert_eq!(layout.begin(10, 100, 12.0, &clip, 240).map(|(avail, ..)| avail), Some(198.0));
++    }
++
++    #[test]
++    fn rows_are_fitted_into_the_height_of_the_clip_box() {
++        // glyphs as wide as the font size, 1.2 x the size apart
++        let advance = |_c: char, s: f32| s;
++        let px = |s: f32| s;
++        // a box 36 px high starting at y = 100 shows two rows of 14 px glyphs at a 16 px pitch (100..116, 116..132) but not a third
++        let clip = Clip { x: 0, y: 90, width: 240, height: 46 };
++        let text = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"; // 36 glyphs
++        // 140 px per row: at 14 px that is 10 glyphs, 4 rows - too many, so the glyphs shrink until 2 rows (or fewer) hold it
++        let fit = super::fit_rows(text, 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        let capacity = ((136 - 100 - fit.size.ceil() as i32) / fit.pitch) as usize + 1;
++        assert!(fit.rows.len() <= capacity, "{} rows do not fit {} visible rows", fit.rows.len(), capacity);
++        // a sentence that fits at full size is left at full size
++        let fit = super::fit_rows("一二三四五六七八九十一二三四五", 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        assert_eq!((fit.rows.len(), fit.size, fit.pitch), (2, 14.0, 16));
++        // far too long: only fully visible rows are kept and the last one ends with an ellipsis
++        let long = "一二三四五六七八九十".repeat(12);
++        let fit = super::fit_rows(&long, 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        assert!(fit.rows.last().unwrap().ends_with('…'));
++        assert!(fit.rows.iter().all(|r| r.chars().map(|c| advance(c, fit.size)).sum::<f32>() <= 140.0));
++        // a box with room for one row only, or a start outside the box: nothing to fit
++        let one_row = Clip { x: 0, y: 95, width: 240, height: 16 };
++        assert!(super::fit_rows(text, 14.0, 140.0, 100, &one_row, 16, advance, px).is_none());
++        assert!(super::fit_rows(text, 14.0, 140.0, 300, &clip, 16, advance, px).is_none());
++    }
++
++    #[test]
++    fn rows_break_at_the_width_and_keep_punctuation_off_the_row_start() {
++        let rows = super::break_rows("一二三四五六七八九十一二，三四五六七八九十。", 80.0, |_| 10.0);
++        assert_eq!(rows, vec!["一二三四五六七八", "九十一二，三四五", "六七八九十。"]);
++        // an opening bracket is not left at the end of a row
++        let rows = super::break_rows("一二三四五六七（八九", 80.0, |_| 10.0);
++        assert_eq!(rows, vec!["一二三四五六七", "（八九"]);
++        // explicit line breaks stay
++        assert_eq!(super::break_rows("甲乙\n丙", 80.0, |_| 10.0), vec!["甲乙", "丙"]);
++    }
+     use alloc::{borrow::Cow, sync::Arc, vec, vec::Vec};
+     use spin::Mutex;
+ 
+diff --git a/wie-backend/src/canvas/raster.rs b/wie-backend/src/canvas/raster.rs
+index 29da7d8a16ce59e70231730a0207fe2e4d281367..cc8d950a1ccd6654e8465f15fdc9304009172a2a 100644
+--- a/wie-backend/src/canvas/raster.rs
++++ b/wie-backend/src/canvas/raster.rs
+@@ -1,5 +1,7 @@
+ use alloc::vec::Vec;
+ 
++use super::{RunAction, TEXT_HOOK, TEXT_TAIL, string_width, RUN_LAYOUT, wrap_replacement, fit_rows};
++use alloc::string::String;
+ use hashbrown::HashSet;
+ 
+ use super::{Clip, Color, FONT_SIZE, Font, GlyphFont, Image, ScaleFont, TextAlignment, blit_rows, clamp_span, clip_segment, point_in_sweep};
+@@ -247,49 +249,174 @@ pub trait Rasterizer {
+     }
+ 
+     fn draw_text_sized(&mut self, font: &Font, string: &str, x: i32, y: i32, text_alignment: TextAlignment, color: Color, clip: Clip, size: f32) {
+-        let font = font.0.as_scaled(font.0.pt_to_px_scale(size).unwrap());
+-
+-        let total_width = string.chars().map(|c| font.h_advance(font.scaled_glyph(c).id)).sum::<f32>();
+-        let x = match text_alignment {
+-            TextAlignment::Left => x,
+-            TextAlignment::Center => x - (total_width / 2.0) as i32,
+-            TextAlignment::Right => x - total_width as i32,
++        let bypass = super::TEXT_HOOK_BYPASS.load(core::sync::atomic::Ordering::Relaxed);
++        let hook = if bypass { None } else { TEXT_HOOK.lock().clone() };
++        let mut replaced: Option<(String, Font, f32, f32, i32)> = None;
++        // widest a one-row replacement may get (only set for sentence-length originals, see below)
++        let mut max_width = f32::MAX;
++        let tail = TEXT_TAIL.lock().clone();
++        let run = match (hook.as_ref(), tail.as_deref()) {
++            (Some(hook), Some(tail)) if tail.len() >= string.len() && tail.starts_with(string) => hook.translate_run(string, tail),
++            _ => None,
+         };
++        // learn the game's own row layout from the glyphs it draws, and look up how wide a row of a replaced sentence may be
++        let mut wrap: Option<(f32, i32, u32)> = None;
++        match &run {
++            Some(RunAction::Replace { basis, .. }) if !basis.is_empty() => {
++                let width = string_width(font, string, size);
++                wrap = RUN_LAYOUT.lock().begin(x, y, width, &clip, self.width() as i32);
++            }
++            Some(RunAction::Replace { .. }) => RUN_LAYOUT.lock().cont(x, y, string_width(font, string, size)),
++            _ => {}
++        }
++        let translation: Option<(String, Option<String>)> = match run {
++            Some(RunAction::Replace { text, basis }) => Some((text, Some(basis))),
++            Some(RunAction::Keep) => None,
++            None => hook.as_ref().and_then(|hook| hook.translate(string)).map(|text| (text, None)),
++        };
++        if let Some(hook) = hook.as_ref()
++            && let Some((translated, basis)) = translation
++        {
++            let alt = hook.replacement_font();
++            let use_font = alt.as_ref().unwrap_or(font);
++            let original_width = string_width(font, basis.as_deref().unwrap_or(string), size);
++            let new_width = string_width(use_font, &translated, size);
++            // a long original fills its box, so its translation may not run much past it; a short label (a menu word) has room
++            // around it and is left whole
++            if original_width >= size * 6.0 {
++                max_width = original_width * 1.1;
++            }
++            // keep the replacement inside the space the original text occupied: squeeze the glyphs horizontally
++            // first (down to 70%, height unchanged so they stay readable), then shrink evenly (down to 75%)
++            let (new_size, x_scale) = if original_width > 0.0 && new_width > original_width {
++                let ratio = original_width / new_width;
++                let x_scale = ratio.max(0.7);
++                let shrink = (ratio / x_scale).max(0.75);
++                (size * shrink, x_scale)
++            } else {
++                (size, 1.0)
++            };
++            let mut translated = translated;
++            let (mut new_size, mut x_scale, mut pitch) = (new_size, x_scale, 0);
++            // longer than a row of the game's dialog box: break it into rows like the game does for its own text
++            if let Some((avail, learned_pitch, max_rows)) = wrap
++                && new_width > avail
++            {
++                // the game's clip box says how many rows can really be seen: fit the rows into it (smaller glyphs and row pitch,
++                // an ellipsis at the end as the last resort) instead of letting the last row be cut in half
++                let fitted = fit_rows(
++                    &translated,
++                    size,
++                    avail,
++                    y,
++                    &clip,
++                    learned_pitch,
++                    |c, s| {
++                        let scaled = use_font.0.as_scaled(use_font.0.pt_to_px_scale(s).unwrap());
++                        scaled.h_advance(scaled.scaled_glyph(c).id)
++                    },
++                    |s| use_font.0.pt_to_px_scale(s).unwrap().y,
++                );
++                if let Some(fit) = fitted {
++                    if fit.rows.len() > 1 {
++                        translated = fit.rows.join("\n");
++                        new_size = fit.size;
++                        x_scale = 1.0;
++                        pitch = fit.pitch;
++                    }
++                } else {
++                let (rows, wrapped_size) = wrap_replacement(use_font, &translated, size, avail, max_rows as usize);
++                if rows.contains('\n') {
++                    translated = rows;
++                    new_size = wrapped_size;
++                    x_scale = 1.0;
++                    pitch = if learned_pitch > 0 { learned_pitch } else { use_font.0.pt_to_px_scale(wrapped_size).map_or(14, |scale| scale.y.round() as i32 + 2) };
++                }
++                }
++            }
++            replaced = Some((translated, alt.unwrap_or_else(|| font.clone()), new_size, x_scale, pitch));
++        }
++        let (font, string, size, x_scale, pitch): (&Font, &str, f32, f32, i32) = match &replaced {
++            Some((text, alt, new_size, x_scale, pitch)) => (alt, text.as_str(), *new_size, *x_scale, *pitch),
++            None => (font, string, size, 1.0, 0),
++        };
++        let was_replaced = replaced.is_some();
++        // 平台字体里没有的字（译文里的汉字等）改用替换字体画，否则是一片空白
++        let fallback = if !was_replaced && string.chars().any(|c| !c.is_ascii() && !c.is_control() && font.0.glyph_id(c).0 == 0) {
++            TEXT_HOOK.lock().clone().and_then(|hook| hook.replacement_font())
++        } else {
++            None
++        };
++        let font = fallback.as_ref().unwrap_or(font);
++        let text_alignment = if pitch > 0 { TextAlignment::Left } else { text_alignment };
++
++        let px_scale = font.0.pt_to_px_scale(size).unwrap();
++        let font = font.0.as_scaled(ab_glyph::PxScale { x: px_scale.x * x_scale, y: px_scale.y });
+ 
+         let right = clip.x as i64 + clip.width as i64;
+         let bottom = clip.y as i64 + clip.height as i64;
+-        let mut position = 0.0;
+-        for c in string.chars() {
+-            if c.is_control() {
+-                continue;
+-            }
++        let rows: alloc::vec::Vec<&str> = if pitch > 0 { string.split('\n').collect() } else { alloc::vec![string] };
++        for (row, string) in rows.into_iter().enumerate() {
++            let y = y + row as i32 * pitch;
++            // a translation too wide for its space would spill out of the box or be cut off: shorten it and say so with an ellipsis
++            let shortened = if was_replaced && clip.width > 0 {
++                let mut box_width = (right.min(self.width() as i64) - i64::from(clip.x.max(0))) as f32;
++                if pitch == 0 {
++                    box_width = box_width.min(max_width);
++                }
++                ellipsize(string, box_width, |c| font.h_advance(font.scaled_glyph(c).id))
++            } else {
++                None
++            };
++            let string = shortened.as_deref().unwrap_or(string);
++            let total_width = string.chars().map(|c| font.h_advance(font.scaled_glyph(c).id)).sum::<f32>();
++            let x = match text_alignment {
++                TextAlignment::Left => x,
++                TextAlignment::Center => x - (total_width / 2.0) as i32,
++                TextAlignment::Right => x - total_width as i32,
++            };
++            // a translation wider than its original must not slide out of the game's clip box: keep it inside, and when it is
++            // wider than the box show its beginning rather than its tail
++            let x = if was_replaced && clip.width > 0 {
++                let (left, right) = (clip.x, clip.x + clip.width as i32);
++                if total_width as i32 >= right - left { left } else { x.clamp(left, right - total_width.ceil() as i32) }
++            } else {
++                x
++            };
+ 
+-            let glyph = font.scaled_glyph(c);
+-            let h_advance = font.h_advance(glyph.id);
++            let mut position = 0.0;
++            for c in string.chars() {
++                if c.is_control() {
++                    continue;
++                }
+ 
+-            if let Some(outlined_glyph) = font.outline_glyph(glyph) {
+-                outlined_glyph.draw(|glyph_x: u32, glyph_y, c| {
+-                    let bounds = outlined_glyph.px_bounds();
+-                    let px = x + (glyph_x as f32 + bounds.min.x + position) as i32;
+-                    let py = y + (glyph_y as f32 + bounds.min.y + size) as i32;
+-                    if px < clip.x || px as i64 >= right || py < clip.y || py as i64 >= bottom {
+-                        return;
+-                    }
+-                    self.write_sample(
+-                        px,
+-                        py,
+-                        Color {
+-                            a: (c * 255.0) as u8,
+-                            r: color.r,
+-                            g: color.g,
+-                            b: color.b,
+-                        },
+-                        true,
+-                    )
+-                });
+-            }
++                let glyph = font.scaled_glyph(c);
++                let h_advance = font.h_advance(glyph.id);
++
++                if let Some(outlined_glyph) = font.outline_glyph(glyph) {
++                    outlined_glyph.draw(|glyph_x: u32, glyph_y, c| {
++                        let bounds = outlined_glyph.px_bounds();
++                        let px = x + (glyph_x as f32 + bounds.min.x + position) as i32;
++                        let py = y + (glyph_y as f32 + bounds.min.y + size) as i32;
++                        if px < clip.x || px as i64 >= right || py < clip.y || py as i64 >= bottom {
++                            return;
++                        }
++                        self.write_sample(
++                            px,
++                            py,
++                            Color {
++                                a: (c * 255.0) as u8,
++                                r: color.r,
++                                g: color.g,
++                                b: color.b,
++                            },
++                            true,
++                        )
++                    });
++                }
+ 
+-            position += h_advance;
++                position += h_advance;
++            }
+         }
+     }
+ 
+@@ -451,3 +578,29 @@ pub fn draw_arc(target: &mut (impl Rasterizer + ?Sized), x: i32, y: i32, w: u32,
+ 
+     target.stroke_arc(cx, cy, a, b, start_angle as f32, arc_angle as f32, color, &clip);
+ }
++
++/// `text` cut to fit `width` with a trailing `…`, or `None` when it already fits (or nothing useful would be left).
++/// Latin text is cut between words when that keeps most of what fits.
++fn ellipsize(text: &str, width: f32, advance: impl Fn(char) -> f32) -> Option<alloc::string::String> {
++    if text.chars().map(&advance).sum::<f32>() <= width {
++        return None;
++    }
++    let mut used = advance('…');
++    let mut end = 0;
++    for (i, c) in text.char_indices() {
++        used += advance(c);
++        if used > width {
++            break;
++        }
++        end = i + c.len_utf8();
++    }
++    let mut head = &text[..end];
++    if head.is_empty() {
++        return None;
++    }
++    let mid_word = head.ends_with(|c: char| c.is_ascii_alphanumeric()) && text[end..].starts_with(|c: char| c.is_ascii_alphanumeric());
++    if mid_word && let Some(space) = head.rfind(' ') && space * 3 >= head.len() * 2 {
++        head = &head[..space];
++    }
++    Some(alloc::format!("{}…", head.trim_end()))
++}
+diff --git a/wie-lgt/src/runtime/wipi_c/graphics.rs b/wie-lgt/src/runtime/wipi_c/graphics.rs
+index aa99cca15847cfad95d2eea77565cd2b6f4af025..98f3e140d2b6553071295aaa0c296a4f052e0a46 100644
+--- a/wie-lgt/src/runtime/wipi_c/graphics.rs
++++ b/wie-lgt/src/runtime/wipi_c/graphics.rs
+@@ -1549,3 +1549,74 @@ mod tests {
+         assert_eq!(normalized.foreground, 0xf800);
+     }
+ }
++
++/// Draws an already translated row at (x, y = top) in the colour of the graphics context, shrunk to fit `width`.
++#[allow(clippy::too_many_arguments)]
++pub async fn draw_replacement_row(
++    context: &mut dyn WIPICContext,
++    dst: WIPICIndirectPtr,
++    ptr_graphics: WIPICWord,
++    font: Option<wie_backend::canvas::Font>,
++    text: alloc::string::String,
++    x: i32,
++    y: i32,
++    width: i32,
++) -> Result<()> {
++    let resolved = resolve_framebuffer(context, dst)?;
++    let graphics = resolve_context(context, &resolved, ptr_graphics)?;
++    let color = resolved.framebuffer.pixel_to_color(graphics.foreground);
++    let font = font.unwrap_or_else(|| context.system().platform().font().clone());
++    let mut size = 11.0f32;
++    let needed = wie_backend::canvas::string_width(&font, &text, size);
++    if width > 0 && needed > width as f32 {
++        size = (size * width as f32 / needed).max(7.0);
++    }
++    resolved
++        .framebuffer
++        .draw(context, graphics.operation, move |canvas| {
++            use core::sync::atomic::Ordering;
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(true, Ordering::Relaxed);
++            canvas.draw_text_sized(
++                &font,
++                &text,
++                x.wrapping_add(graphics.translation_x),
++                y.wrapping_add(graphics.translation_y),
++                TextAlignment::Left,
++                color,
++                graphics.clip,
++                size,
++            );
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(false, Ordering::Relaxed);
++        })
++        .await
++}
++
++/// Draws an already translated, already aligned line with an explicit colour (titles that keep their own pen state).
++#[allow(clippy::too_many_arguments)]
++pub async fn draw_replacement_at(
++    context: &mut dyn WIPICContext,
++    dst: WIPICIndirectPtr,
++    font: wie_backend::canvas::Font,
++    text: alloc::string::String,
++    x: i32,
++    y: i32,
++    color: wie_backend::canvas::Color,
++    size: f32,
++) -> Result<()> {
++    let resolved = resolve_framebuffer(context, dst)?;
++    resolved
++        .framebuffer
++        .draw(context, PixelOperation::Alpha(255), move |canvas| {
++            use core::sync::atomic::Ordering;
++            let clip = Clip {
++                x: 0,
++                y: 0,
++                width: 1024,
++                height: 1024,
++            };
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(true, Ordering::Relaxed);
++            canvas.draw_text_sized(&font, &text, x, y, TextAlignment::Left, color, clip, size);
++            wie_backend::canvas::TEXT_HOOK_BYPASS.store(false, Ordering::Relaxed);
++        })
++        .await
++}
+diff --git a/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs b/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
+index 280e8c728be684727949b9ea7735891da0fc03a1..de961447499760efb04dc4800d2306c4d4165960 100644
+--- a/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
++++ b/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
+@@ -521,7 +521,11 @@ impl Graphics {
+         let string = JavaLangString::to_rust_string(jvm, &string).await?;
+         let substring = string.chars().skip(offset as usize).take(len as usize).collect::<RustString>();
+ 
+-        Self::draw_text(jvm, context, this, &substring, x, y, anchor).await
++        let tail = wie_backend::canvas::text_hook_active().then(|| string.chars().skip(offset as usize).collect::<RustString>());
++        wie_backend::canvas::set_text_tail(tail);
++        let result = Self::draw_text(jvm, context, this, &substring, x, y, anchor).await;
++        wie_backend::canvas::set_text_tail(None);
++        result
+     }
+ 
+     #[method(public)]
+@@ -1073,6 +1077,7 @@ impl Graphics {
+             Rgb8Pixel::to_color(color as _),
+             clip,
+         );
++        wie_backend::canvas::set_text_tail(None);
+ 
+         Ok(())
+     }
+diff --git a/wie-wipi-c/src/api/graphics.rs b/wie-wipi-c/src/api/graphics.rs
+index 401daf07d8df97651ca860b572c8fbc22df22f34..2a6c581a44b90a5b688b42bc8fa4c232ea5fd466 100644
+--- a/wie-wipi-c/src/api/graphics.rs
++++ b/wie-wipi-c/src/api/graphics.rs
+@@ -761,6 +761,12 @@ pub async fn draw_string(
+     let gctx: WIPICGraphicsContext = read_generic(context, pgc)?;
+ 
+     let [x, y] = context_position(&gctx, x, y);
++    // the whole string this draw is the beginning of, for titles that draw one glyph at a time
++    let tail = if length > 0 && wie_backend::canvas::text_hook_active() {
++        read_text(context, ptr_string, -1)?.filter(|tail| tail.starts_with(&*string))
++    } else {
++        None
++    };
+     let clip = context_clip(&gctx, &framebuffer);
+ 
+     let color = framebuffer.pixel_to_color(gctx.fgpxl);
+@@ -769,7 +775,9 @@ pub async fn draw_string(
+     let y = y.wrapping_sub(FONT_SIZE as i32);
+     framebuffer
+         .draw(context, &gctx, move |canvas| {
+-            canvas.draw_text(&font, &string, x, y, TextAlignment::Left, color, clip)
++            wie_backend::canvas::set_text_tail(tail.clone());
++            canvas.draw_text(&font, &string, x, y, TextAlignment::Left, color, clip);
++            wie_backend::canvas::set_text_tail(None)
+         })
+         .await
+ }
+diff --git a/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs b/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs
+index c3184bd50ebb575b265689be9de2c861697f6844..1bca89a50790eb6c9023ce75c5038145d950436f 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs
+@@ -1,4 +1,4 @@
+-use jvm::{ClassInstanceRef, Jvm, Result as JvmResult};
++use jvm::{ClassInstanceRef, Jvm, Result as JvmResult, runtime::JavaLangString};
+ use jvm_class_proto::{java_class, java_methods};
+ use rustjava_runtime::classes::java::lang::String;
+ 
+@@ -76,4 +76,26 @@ impl TextBoxComponent {
+         tracing::debug!("org.kwis.msp.lwc.TextBoxComponent::paintContent({this:?}, {g:?})");
+         TextComponent::draw_text(jvm, this, g, true).await
+     }
++
++    // 删除从 position 开始的 length 个字符（缺这个方法时部分游戏直接报错退出）
++    #[method(public)]
++    async fn delete(
++        jvm: &Jvm,
++        _: &mut WieJvmContext,
++        this: ClassInstanceRef<TextBoxComponent>,
++        position: i32,
++        length: i32,
++    ) -> JvmResult<()> {
++        let data: ClassInstanceRef<String> = jvm
++            .invoke_virtual(&this, "org/kwis/msp/lwc/TextComponent", "getString", "()Ljava/lang/String;", ())
++            .await?;
++        let chars = JavaLangString::to_rust_string(jvm, &data).await?.encode_utf16().collect::<alloc::vec::Vec<_>>();
++        let start = (position.max(0) as usize).min(chars.len());
++        let end = start.saturating_add(length.max(0) as usize).min(chars.len());
++        let mut rest = chars;
++        rest.drain(start..end);
++        let text = JavaLangString::from_rust_string(jvm, &alloc::string::String::from_utf16_lossy(&rest)).await?;
++        jvm.invoke_virtual(&this, "org/kwis/msp/lwc/TextComponent", "setString", "(Ljava/lang/String;)V", (text,))
++            .await
++    }
+ }

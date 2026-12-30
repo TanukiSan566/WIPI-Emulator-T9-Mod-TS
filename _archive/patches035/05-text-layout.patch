@@ -1,0 +1,473 @@
+diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
+index 0a48e90..6856908 100644
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -918,6 +918,198 @@ pub fn encode_png(image: &dyn Image) -> Result<Vec<u8>> {
+     Ok(encoded)
+ }
+ 
++/// Row geometry of dialog text that a game lays out itself: it draws a sentence glyph by glyph and starts a new row
++/// whenever the box is full. A translation drawn on one line runs out of the dialog box (and under the portrait), so
++/// while the game draws a replaced sentence we learn where its rows end and how far apart they are, and wrap long
++/// replacements into rows the same way.
++struct RunLayout {
++    /// (x a sentence starts at, right edge its completed rows reached, most rows one sentence used)
++    edges: Vec<(i32, i32, u32)>,
++    pitch: i32,
++    active: bool,
++    start_x: i32,
++    row_y: i32,
++    right: i32,
++    rows: u32,
++}
++
++impl RunLayout {
++    const fn new() -> Self {
++        Self { edges: Vec::new(), pitch: 0, active: false, start_x: 0, row_y: 0, right: 0, rows: 0 }
++    }
++
++    fn entry(&mut self, x: i32) -> Option<&mut (i32, i32, u32)> {
++        self.edges.iter_mut().find(|e| (e.0 - x).abs() <= 2)
++    }
++
++    /// A replaced sentence starts at (`x`, `y`) with a first glyph `width` wide. Returns the width its rows may use, the row
++    /// pitch (0 = not learned yet) and the most rows seen, once the right edge is known.
++    fn begin(&mut self, x: i32, y: i32, width: f32, clip: &Clip, canvas_width: i32) -> Option<(f32, i32, u32)> {
++        self.active = true;
++        self.start_x = x;
++        self.row_y = y;
++        self.right = x + width.ceil() as i32;
++        self.rows = 1;
++        let learned = self.entry(x).map(|e| (e.1, e.2));
++        let mut edge = learned.map(|(edge, _)| edge);
++        // a game that clips its text area tells us the edge directly
++        let clip_right = clip.x + clip.width as i32;
++        if clip.x <= x && clip_right > x && clip_right < canvas_width - 1 {
++            edge = Some(edge.map_or(clip_right, |edge| edge.min(clip_right)));
++        }
++        // nothing known: a replacement that would run off the screen is better wrapped at the screen's edge than cut off
++        let edge = edge.unwrap_or(canvas_width - 2);
++        (edge > x + 8).then_some(((edge - x) as f32, self.pitch, learned.map_or(2, |(_, rows)| rows.max(2))))
++    }
++
++    /// The game drew another glyph of the sentence we already replaced (nothing is drawn for it).
++    fn cont(&mut self, x: i32, y: i32, width: f32) {
++        if !self.active || y < self.row_y || y > self.row_y + 64 {
++            return;
++        }
++        let right = x + width.ceil() as i32;
++        if y > self.row_y && x <= self.start_x + 6 {
++            // a new row: the one that just ended shows where the box is full
++            let distance = y - self.row_y;
++            if (4..=48).contains(&distance) {
++                self.pitch = distance;
++            }
++            let (start_x, row_right) = (self.start_x, self.right);
++            self.rows += 1;
++            let rows = self.rows;
++            if let Some(entry) = self.entry(start_x) {
++                entry.1 = entry.1.max(row_right);
++                entry.2 = entry.2.max(rows);
++            } else if self.edges.len() < 16 {
++                self.edges.push((start_x, row_right, rows));
++            }
++            self.row_y = y;
++            self.right = right;
++        } else if y == self.row_y {
++            self.right = self.right.max(right);
++        }
++    }
++}
++
++static RUN_LAYOUT: spin::Mutex<RunLayout> = spin::Mutex::new(RunLayout::new());
++
++/// Characters that must not start a row (closing punctuation) and that must not end one (opening brackets).
++fn no_line_start(c: char) -> bool {
++    matches!(c, '，' | '。' | '、' | '！' | '？' | '；' | '：' | '）' | '》' | '」' | '』' | '】' | '”' | '’' | '…' | '·' | '～' | '~' | '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '%')
++}
++
++fn no_line_end(c: char) -> bool {
++    matches!(c, '（' | '《' | '「' | '『' | '【' | '“' | '‘' | '(' | '[' | '{')
++}
++
++/// Breaks `text` into rows no wider than `avail`. Closing punctuation may hang past the edge (two glyphs at most) instead of
++/// starting a row.
++fn break_rows(text: &str, avail: f32, advance: impl Fn(char) -> f32) -> Vec<String> {
++    let mut rows: Vec<String> = Vec::new();
++    for paragraph in text.split('\n') {
++        let mut row = String::new();
++        let mut width = 0.0f32;
++        let mut hanging = 0;
++        for c in paragraph.chars().filter(|c| !c.is_control()) {
++            let w = advance(c);
++            if width + w > avail && !row.is_empty() {
++                if no_line_start(c) && hanging < 2 {
++                    hanging += 1;
++                } else {
++                    let mut carry = String::new();
++                    if row.chars().last().is_some_and(no_line_end) {
++                        carry.push(row.pop().unwrap());
++                    }
++                    rows.push(row.trim_end().to_string());
++                    width = carry.chars().map(&advance).sum();
++                    row = carry;
++                    hanging = 0;
++                    if c == ' ' {
++                        continue;
++                    }
++                }
++            }
++            row.push(c);
++            width += w;
++        }
++        rows.push(row.trim_end().to_string());
++    }
++    rows
++}
++
++/// Wraps a replacement into rows at most `avail` wide. When it needs more rows than the game's box has shown, the glyphs are
++/// made smaller (down to 75%) so that more of them fit on a row. Returns the rows joined by `\n` and the size to draw them at.
++fn wrap_replacement(font: &Font, text: &str, size: f32, avail: f32, max_rows: usize) -> (String, f32) {
++    let mut best = (Vec::new(), size);
++    for factor in [1.0f32, 0.9, 0.82, 0.75] {
++        let size = size * factor;
++        let scaled = font.0.as_scaled(font.0.pt_to_px_scale(size).unwrap());
++        let rows = break_rows(text, avail, |c| scaled.h_advance(scaled.scaled_glyph(c).id));
++        let fits = rows.len() <= max_rows;
++        best = (rows, size);
++        if fits {
++            break;
++        }
++    }
++    (best.0.join("\n"), best.1)
++}
++
++/// A replacement broken into rows that all fit in the game's clip box.
++struct RowFit {
++    rows: Vec<String>,
++    size: f32,
++    pitch: i32,
++}
++
++/// Fits `text` into the rows a clip box can show below `y`. The box height is the truth about how many rows are visible: the
++/// number of rows the game happened to draw says nothing when its text is shorter than the box. Tries smaller glyphs and a
++/// tighter row pitch first, and when even the smallest does not fit keeps the rows that are fully visible and ends the last
++/// one with an ellipsis. `None` when the box has no room for two rows (nothing to wrap into) or `y` is outside it.
++fn fit_rows(
++    text: &str,
++    size: f32,
++    avail: f32,
++    y: i32,
++    clip: &Clip,
++    learned_pitch: i32,
++    advance: impl Fn(char, f32) -> f32,
++    px_height: impl Fn(f32) -> f32,
++) -> Option<RowFit> {
++    if clip.height == 0 || y < clip.y || y >= clip.y + clip.height as i32 {
++        return None;
++    }
++    let bottom = clip.y + clip.height as i32;
++    let mut last: Option<(Vec<String>, f32, i32, usize)> = None;
++    for (i, factor) in [1.0f32, 0.9, 0.82, 0.75, 0.68].into_iter().enumerate() {
++        let s = size * factor;
++        let px = px_height(s);
++        let pitch = match (learned_pitch > 0, i) {
++            (true, 0) => learned_pitch,
++            (true, _) => learned_pitch.min(px.ceil() as i32 + 2),
++            _ => px.round() as i32 + 2,
++        }
++        .max(1);
++        let capacity = ((bottom - y - px.ceil() as i32) / pitch).max(0) as usize + 1;
++        let rows = break_rows(text, avail, |c| advance(c, s));
++        if rows.len() <= capacity {
++            return (capacity >= 2).then_some(RowFit { rows, size: s, pitch });
++        }
++        last = Some((rows, s, pitch, capacity));
++    }
++    let (mut rows, s, pitch, capacity) = last?;
++    if capacity < 2 {
++        return None;
++    }
++    rows.truncate(capacity);
++    if let Some(row) = rows.last_mut() {
++        while !row.is_empty() && row.chars().map(|c| advance(c, s)).sum::<f32>() + advance('…', s) > avail {
++            row.pop();
++        }
++        row.push('…');
++    }
++    Some(RowFit { rows, size: s, pitch })
++}
++
+ pub fn string_width(font: &Font, string: &str, pt_size: f32) -> f32 {
+     let font = font.0.as_scaled(font.0.pt_to_px_scale(pt_size).unwrap());
+ 
+@@ -926,6 +1118,68 @@ pub fn string_width(font: &Font, string: &str, pt_size: f32) -> f32 {
+ 
+ #[cfg(test)]
+ mod tests {
++
++    #[test]
++    fn learns_row_geometry_from_a_sentence_the_game_wrapped() {
++        let clip = Clip { x: 0, y: 0, width: 240, height: 320 };
++        let mut layout = super::RunLayout::new();
++        // nothing known yet: only the screen's edge
++        assert_eq!(layout.begin(10, 100, 12.0, &clip, 240), Some((228.0, 0, 2)));
++        // the game draws 16 glyphs of 12 px on the first row, then starts a second row 16 px lower
++        for i in 1..16 {
++            layout.cont(10 + i * 12, 100, 12.0);
++        }
++        layout.cont(10, 116, 12.0);
++        layout.cont(22, 116, 12.0);
++        let (avail, pitch, rows) = layout.begin(10, 100, 12.0, &clip, 240).unwrap();
++        assert_eq!((avail, pitch, rows), (192.0, 16, 2));
++        // a sentence starting somewhere else knows nothing: the screen's edge
++        assert_eq!(layout.begin(70, 100, 12.0, &clip, 240), Some((168.0, 16, 2)));
++    }
++
++    #[test]
++    fn a_clipped_text_area_gives_the_edge_at_once() {
++        let clip = Clip { x: 8, y: 90, width: 200, height: 40 };
++        let mut layout = super::RunLayout::new();
++        assert_eq!(layout.begin(10, 100, 12.0, &clip, 240).map(|(avail, ..)| avail), Some(198.0));
++    }
++
++    #[test]
++    fn rows_are_fitted_into_the_height_of_the_clip_box() {
++        // glyphs as wide as the font size, 1.2 x the size apart
++        let advance = |_c: char, s: f32| s;
++        let px = |s: f32| s;
++        // a box 36 px high starting at y = 100 shows two rows of 14 px glyphs at a 16 px pitch (100..116, 116..132) but not a third
++        let clip = Clip { x: 0, y: 90, width: 240, height: 46 };
++        let text = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"; // 36 glyphs
++        // 140 px per row: at 14 px that is 10 glyphs, 4 rows - too many, so the glyphs shrink until 2 rows (or fewer) hold it
++        let fit = super::fit_rows(text, 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        let capacity = ((136 - 100 - fit.size.ceil() as i32) / fit.pitch) as usize + 1;
++        assert!(fit.rows.len() <= capacity, "{} rows do not fit {} visible rows", fit.rows.len(), capacity);
++        // a sentence that fits at full size is left at full size
++        let fit = super::fit_rows("一二三四五六七八九十一二三四五", 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        assert_eq!((fit.rows.len(), fit.size, fit.pitch), (2, 14.0, 16));
++        // far too long: only fully visible rows are kept and the last one ends with an ellipsis
++        let long = "一二三四五六七八九十".repeat(12);
++        let fit = super::fit_rows(&long, 14.0, 140.0, 100, &clip, 16, advance, px).unwrap();
++        assert!(fit.rows.last().unwrap().ends_with('…'));
++        assert!(fit.rows.iter().all(|r| r.chars().map(|c| advance(c, fit.size)).sum::<f32>() <= 140.0));
++        // a box with room for one row only, or a start outside the box: nothing to fit
++        let one_row = Clip { x: 0, y: 95, width: 240, height: 16 };
++        assert!(super::fit_rows(text, 14.0, 140.0, 100, &one_row, 16, advance, px).is_none());
++        assert!(super::fit_rows(text, 14.0, 140.0, 300, &clip, 16, advance, px).is_none());
++    }
++
++    #[test]
++    fn rows_break_at_the_width_and_keep_punctuation_off_the_row_start() {
++        let rows = super::break_rows("一二三四五六七八九十一二，三四五六七八九十。", 80.0, |_| 10.0);
++        assert_eq!(rows, vec!["一二三四五六七八", "九十一二，三四五", "六七八九十。"]);
++        // an opening bracket is not left at the end of a row
++        let rows = super::break_rows("一二三四五六七（八九", 80.0, |_| 10.0);
++        assert_eq!(rows, vec!["一二三四五六七", "（八九"]);
++        // explicit line breaks stay
++        assert_eq!(super::break_rows("甲乙\n丙", 80.0, |_| 10.0), vec!["甲乙", "丙"]);
++    }
+     use alloc::{borrow::Cow, sync::Arc, vec, vec::Vec};
+     use spin::Mutex;
+ 
+diff --git a/wie-backend/src/canvas/raster.rs b/wie-backend/src/canvas/raster.rs
+index 4567f9d..6e168b8 100644
+--- a/wie-backend/src/canvas/raster.rs
++++ b/wie-backend/src/canvas/raster.rs
+@@ -1,6 +1,6 @@
+ use alloc::vec::Vec;
+ 
+-use super::{RunAction, TEXT_HOOK, TEXT_TAIL, string_width};
++use super::{RunAction, TEXT_HOOK, TEXT_TAIL, string_width, RUN_LAYOUT, wrap_replacement, fit_rows};
+ use alloc::string::String;
+ use hashbrown::HashSet;
+ 
+@@ -250,12 +250,22 @@ pub trait Rasterizer {
+ 
+     fn draw_text_sized(&mut self, font: &Font, string: &str, x: i32, y: i32, text_alignment: TextAlignment, color: Color, clip: Clip, size: f32) {
+         let hook = TEXT_HOOK.lock().clone();
+-        let mut replaced: Option<(String, Font, f32)> = None;
++        let mut replaced: Option<(String, Font, f32, f32, i32)> = None;
+         let tail = TEXT_TAIL.lock().clone();
+         let run = match (hook.as_ref(), tail.as_deref()) {
+             (Some(hook), Some(tail)) if tail.len() >= string.len() && tail.starts_with(string) => hook.translate_run(string, tail),
+             _ => None,
+         };
++        // learn the game's own row layout from the glyphs it draws, and look up how wide a row of a replaced sentence may be
++        let mut wrap: Option<(f32, i32, u32)> = None;
++        match &run {
++            Some(RunAction::Replace { basis, .. }) if !basis.is_empty() => {
++                let width = string_width(font, string, size);
++                wrap = RUN_LAYOUT.lock().begin(x, y, width, &clip, self.image_buffer.width() as i32);
++            }
++            Some(RunAction::Replace { .. }) => RUN_LAYOUT.lock().cont(x, y, string_width(font, string, size)),
++            _ => {}
++        }
+         let translation: Option<(String, Option<String>)> = match run {
+             Some(RunAction::Replace { text, basis }) => Some((text, Some(basis))),
+             Some(RunAction::Keep) => None,
+@@ -268,62 +278,119 @@ pub trait Rasterizer {
+             let use_font = alt.as_ref().unwrap_or(font);
+             let original_width = string_width(font, basis.as_deref().unwrap_or(string), size);
+             let new_width = string_width(use_font, &translated, size);
+-            // keep the replacement inside the space the original text occupied (down to 60%)
+-            let new_size = if original_width > 0.0 && new_width > original_width {
+-                size * (original_width / new_width).max(0.6)
++            // keep the replacement inside the space the original text occupied: squeeze the glyphs horizontally
++            // first (down to 70%, height unchanged so they stay readable), then shrink evenly (down to 75%)
++            let (new_size, x_scale) = if original_width > 0.0 && new_width > original_width {
++                let ratio = original_width / new_width;
++                let x_scale = ratio.max(0.7);
++                let shrink = (ratio / x_scale).max(0.75);
++                (size * shrink, x_scale)
+             } else {
+-                size
++                (size, 1.0)
+             };
+-            replaced = Some((translated, alt.unwrap_or_else(|| font.clone()), new_size));
++            let mut translated = translated;
++            let (mut new_size, mut x_scale, mut pitch) = (new_size, x_scale, 0);
++            // longer than a row of the game's dialog box: break it into rows like the game does for its own text
++            if let Some((avail, learned_pitch, max_rows)) = wrap
++                && new_width > avail
++            {
++                // the game's clip box says how many rows can really be seen: fit the rows into it (smaller glyphs and row pitch,
++                // an ellipsis at the end as the last resort) instead of letting the last row be cut in half
++                let fitted = fit_rows(
++                    &translated,
++                    size,
++                    avail,
++                    y,
++                    &clip,
++                    learned_pitch,
++                    |c, s| {
++                        let scaled = use_font.0.as_scaled(use_font.0.pt_to_px_scale(s).unwrap());
++                        scaled.h_advance(scaled.scaled_glyph(c).id)
++                    },
++                    |s| use_font.0.pt_to_px_scale(s).unwrap().y,
++                );
++                if let Some(fit) = fitted {
++                    if fit.rows.len() > 1 {
++                        translated = fit.rows.join("\n");
++                        new_size = fit.size;
++                        x_scale = 1.0;
++                        pitch = fit.pitch;
++                    }
++                } else {
++                let (rows, wrapped_size) = wrap_replacement(use_font, &translated, size, avail, max_rows as usize);
++                if rows.contains('\n') {
++                    translated = rows;
++                    new_size = wrapped_size;
++                    x_scale = 1.0;
++                    pitch = if learned_pitch > 0 { learned_pitch } else { use_font.0.pt_to_px_scale(wrapped_size).map_or(14, |scale| scale.y.round() as i32 + 2) };
++                }
++                }
++            }
++            replaced = Some((translated, alt.unwrap_or_else(|| font.clone()), new_size, x_scale, pitch));
+         }
+-        let (font, string, size): (&Font, &str, f32) = match &replaced {
+-            Some((text, alt, new_size)) => (alt, text.as_str(), *new_size),
+-            None => (font, string, size),
++        let (font, string, size, x_scale, pitch): (&Font, &str, f32, f32, i32) = match &replaced {
++            Some((text, alt, new_size, x_scale, pitch)) => (alt, text.as_str(), *new_size, *x_scale, *pitch),
++            None => (font, string, size, 1.0, 0),
+         };
++        let was_replaced = replaced.is_some();
++        let text_alignment = if pitch > 0 { TextAlignment::Left } else { text_alignment };
+ 
+-        let font = font.0.as_scaled(font.0.pt_to_px_scale(size).unwrap());
+-
+-        let total_width = string.chars().map(|c| font.h_advance(font.scaled_glyph(c).id)).sum::<f32>();
+-        let x = match text_alignment {
+-            TextAlignment::Left => x,
+-            TextAlignment::Center => x - (total_width / 2.0) as i32,
+-            TextAlignment::Right => x - total_width as i32,
+-        };
++        let px_scale = font.0.pt_to_px_scale(size).unwrap();
++        let font = font.0.as_scaled(ab_glyph::PxScale { x: px_scale.x * x_scale, y: px_scale.y });
+ 
+         let right = clip.x as i64 + clip.width as i64;
+         let bottom = clip.y as i64 + clip.height as i64;
+-        let mut position = 0.0;
+-        for c in string.chars() {
+-            if c.is_control() {
+-                continue;
+-            }
++        let rows: alloc::vec::Vec<&str> = if pitch > 0 { string.split('\n').collect() } else { alloc::vec![string] };
++        for (row, string) in rows.into_iter().enumerate() {
++            let y = y + row as i32 * pitch;
++            let total_width = string.chars().map(|c| font.h_advance(font.scaled_glyph(c).id)).sum::<f32>();
++            let x = match text_alignment {
++                TextAlignment::Left => x,
++                TextAlignment::Center => x - (total_width / 2.0) as i32,
++                TextAlignment::Right => x - total_width as i32,
++            };
++            // a translation wider than its original must not slide out of the game's clip box: keep it inside, and when it is
++            // wider than the box show its beginning rather than its tail
++            let x = if was_replaced && clip.width > 0 {
++                let (left, right) = (clip.x, clip.x + clip.width as i32);
++                if total_width as i32 >= right - left { left } else { x.clamp(left, right - total_width.ceil() as i32) }
++            } else {
++                x
++            };
++
++            let mut position = 0.0;
++            for c in string.chars() {
++                if c.is_control() {
++                    continue;
++                }
+ 
+-            let glyph = font.scaled_glyph(c);
+-            let h_advance = font.h_advance(glyph.id);
++                let glyph = font.scaled_glyph(c);
++                let h_advance = font.h_advance(glyph.id);
++
++                if let Some(outlined_glyph) = font.outline_glyph(glyph) {
++                    outlined_glyph.draw(|glyph_x: u32, glyph_y, c| {
++                        let bounds = outlined_glyph.px_bounds();
++                        let px = x + (glyph_x as f32 + bounds.min.x + position) as i32;
++                        let py = y + (glyph_y as f32 + bounds.min.y + size) as i32;
++                        if px < clip.x || px as i64 >= right || py < clip.y || py as i64 >= bottom {
++                            return;
++                        }
++                        self.write_sample(
++                            px,
++                            py,
++                            Color {
++                                a: (c * 255.0) as u8,
++                                r: color.r,
++                                g: color.g,
++                                b: color.b,
++                            },
++                            true,
++                        )
++                    });
++                }
+ 
+-            if let Some(outlined_glyph) = font.outline_glyph(glyph) {
+-                outlined_glyph.draw(|glyph_x: u32, glyph_y, c| {
+-                    let bounds = outlined_glyph.px_bounds();
+-                    let px = x + (glyph_x as f32 + bounds.min.x + position) as i32;
+-                    let py = y + (glyph_y as f32 + bounds.min.y + size) as i32;
+-                    if px < clip.x || px as i64 >= right || py < clip.y || py as i64 >= bottom {
+-                        return;
+-                    }
+-                    self.write_sample(
+-                        px,
+-                        py,
+-                        Color {
+-                            a: (c * 255.0) as u8,
+-                            r: color.r,
+-                            g: color.g,
+-                            b: color.b,
+-                        },
+-                        true,
+-                    )
+-                });
++                position += h_advance;
+             }
+-
+-            position += h_advance;
+         }
+     }
+ 

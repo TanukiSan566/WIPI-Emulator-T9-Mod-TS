@@ -173,6 +173,20 @@ object SharedFiles {
     }
 
     /**
+     * 复制到 games/ 时用的文件名：有译名是「译名(原名).扩展名」，没有就保持原文件名。
+     * 译名里已经带着原名（堡垒(포트리스)）时不再重复一遍。
+     */
+    fun exportedGameName(filename: String, original: String, translated: String?): String {
+        val shown = translated?.trim().orEmpty()
+        if (shown.isEmpty() || shown == original) return filename
+        val extension = filename.substringAfterLast('.', "zip")
+        // 各截 40 字：韩文、汉字一个占 3 字节，文件名上限 255 字节
+        val name = safeName(shown.take(40))
+        val full = if (shown.contains(original)) name else "$name(${safeName(original.take(40))})"
+        return "$full.$extension"
+    }
+
+    /**
      * 游戏在 txt/ 里的文件名（不含扩展名）：当前游戏名语言的 Game list_xx.txt 里填了译名就用译名，
      * 没有译名就用原名；重名游戏加上 id 前四位区分。
      */

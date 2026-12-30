@@ -290,7 +290,9 @@ fn run() -> anyhow::Result<()> {
         }
 
         let tick_start = std::time::Instant::now();
-        emulator.tick()?;
+        if matches!(emulator.tick()?, wie_backend::NextTick::Exited) {
+            break;
+        }
         let tick_time = tick_start.elapsed();
         if tick_time.as_micros() >= 20 {
             busy_this_second += tick_time;

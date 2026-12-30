@@ -34,6 +34,42 @@ pub fn split(s: &str) -> Vec<String> {
     out
 }
 
+/// 去掉内嵌颜色码：`\x0cRRGGBB` 换色、`\x08` 换回。夹在中间的颜色码不该让同一句话变成两个键
+pub fn strip_colors(s: &str) -> String {
+    if !has_colors(s) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{8}' => {}
+            '\u{c}' => {
+                let rest = chars.as_str();
+                if rest.len() >= 6 && rest.as_bytes()[..6].iter().all(u8::is_ascii_hexdigit) {
+                    chars = rest[6..].chars();
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn has_colors(s: &str) -> bool {
+    s.contains(['\u{c}', '\u{8}'])
+}
+
+/// 以前内存扫描会丢掉开头的 `\x0c`、留下 `8E93FF대장장이` 这样的残串：去掉这 6 位色值
+pub fn strip_color_residue(s: &str) -> &str {
+    let b = s.as_bytes();
+    let residue = b.len() > 6
+        && b[..6].iter().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(c))
+        && b[..6].iter().any(|c| c.is_ascii_alphabetic())
+        && s[6..].chars().next().is_some_and(|c| ('가'..='힣').contains(&c));
+    if residue { &s[6..] } else { s }
+}
+
 /// 去掉所有控制码
 pub fn strip(s: &str) -> String {
     split(s).concat()

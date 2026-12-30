@@ -1,0 +1,35 @@
+diff --git a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
+index 015f022..14b5cdf 100644
+--- a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
++++ b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
+@@ -501,7 +501,7 @@ class MainActivity : ComponentActivity() {
+         val profileDir = GameProfiles.apply(this, settings, entry)
+         share?.profileDir = profileDir
+ 
+-        val ok = WipiNative.nativeStart(bytes, entry.filename, dataDir.absolutePath, soundfontPath(), entry.screenMode)
++        val ok = WipiNative.nativeStart(bytes, entry.filename, dataDir.absolutePath, soundfontPath(), SCREEN_MODE_AUTO) // 屏幕尺寸固定自动，以前手动选过的也按自动
+         AppLog.i("nativeStart -> $ok")
+         if (ok) {
+             // 번역·원문 기록 (실패해도 게임은 그대로 실행)
+@@ -1247,19 +1247,14 @@ class MainActivity : ComponentActivity() {
+                         names = names,
+                         keysEnabled = keysEnabled && !addMenu && error == null && menuTarget == null && deleteTarget == null && renumberTarget == null && importError == null && busy == null,
+                         onPlay = onPlay,
+-                        onMenu = { menuScreen = declaredScreen(it); menuTarget = it },
++                        onMenu = { menuTarget = it },
+                         onImportFolder = { folderPicker.launch(null) },
+                         onAddGame = { picker.launch(GAME_MIME_TYPES) },
+                         onSettings = onSettings,
+                     ) { game ->
+                                 // 菜单项（实体键和触摸共用）：上下键选择、确认键执行
+                                 val entries = buildList {
+-                                    if (menuScreen != 0) {
+-                                        add(GameMenuEntry(stringResource(R.string.screen_size_auto), checked = game.screenMode == SCREEN_MODE_AUTO) { onScreenMode(game, SCREEN_MODE_AUTO) })
+-                                        add(GameMenuEntry(stringResource(R.string.screen_size_declared, menuScreen shr 16, menuScreen and 0xffff), checked = game.screenMode == SCREEN_MODE_DECLARED) { onScreenMode(game, SCREEN_MODE_DECLARED) })
+-                                        add(GameMenuEntry(stringResource(R.string.screen_size_frame), checked = game.screenMode == SCREEN_MODE_FRAME) { onScreenMode(game, SCREEN_MODE_FRAME) })
+-                                    }
+-                                    add(GameMenuEntry(tr("翻译全文（翻完再玩）", "Translate all text, then play"), dividerBefore = menuScreen != 0) { onTranslateFull(game) })
++                                    add(GameMenuEntry(tr("翻译全文（翻完再玩）", "Translate all text, then play")) { onTranslateFull(game) })
+                                     add(GameMenuEntry(tr("导出原文", "Export source text")) { exportText(game) })
+                                     add(GameMenuEntry(tr("导入翻译", "Import translation")) {
+                                         importTextId = game.id

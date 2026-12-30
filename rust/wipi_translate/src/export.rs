@@ -13,6 +13,7 @@ use encoding_rs::EUC_KR;
 
 use crate::{
     cache::{Cache, cache_dir},
+    codes,
     record::{self, escape, unescape},
 };
 
@@ -21,6 +22,11 @@ fn index_path(data_dir: &Path) -> PathBuf {
 }
 
 use crate::scan::{self, is_hangul, looks_like_text};
+
+/// 清单里已经过时的条目（`export_numbered` 时写）
+fn stale_path(data_dir: &Path) -> PathBuf {
+    cache_dir(data_dir).join("export_stale.txt")
+}
 
 /// 游戏包里能直接读到的韩文（含压缩流里的；自定义加密的资源读不到，靠运行时内存扫描补）
 pub fn game_strings(game: &[u8]) -> Vec<String> {
@@ -70,8 +76,24 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
     let strip = |list: Vec<String>| -> Vec<(String, String)> {
         list.into_iter().map(|s| { let n = scan::trim_stray_tail(strip_len_prefix(&s).unwrap_or(&s)).to_string(); (s, n) }).collect()
     };
-    let from_game = strip(game_strings(game));
-    let from_memory = strip(crate::memscan::read_scan(data_dir));
+    // 颜色码去掉、旧的色值残串还原：同一句话只留一个键
+    let plain = |list: Vec<String>| -> Vec<String> { list.iter().map(|s| codes::strip_color_residue(codes::strip_colors(s).trim()).to_string()).collect() };
+    let recorded = plain(recorded);
+    let crate::packed::Packed { strings: packed, native_noise } = crate::packed::read(game);
+    let known: HashSet<&str> = packed.iter().map(String::as_str).collect();
+    let joined = packed.join("\u{0}");
+    // 结构读取已经有的文字，通用扫描读出的半截句子、多粘了一个编号字节的写法都是重复
+    let is_copy = |s: &str| {
+        let tail = s.get(1..).filter(|_| s.starts_with(|c: char| c.is_ascii_graphic()));
+        // 颜色码被吃掉一半剩下的色值（`FF38E유배지…`）
+        let shade = s.trim_start_matches(|c: char| c.is_ascii_hexdigit());
+        !known.contains(s) && ((shade.len() < s.len() && (known.contains(shade) || (s.len() - shade.len() >= 2 && shade.contains("->")))) || tail.is_some_and(|t| known.contains(t)) || (s.chars().count() >= 6 && joined.contains(s.trim_end_matches(['\n', '\'']))))
+    };
+    // 通用扫描会把任务表整行读成一句：各格都已按结构读出来时不要这一行
+    let is_row = |s: &str| s.contains('\t') && s.split('\t').any(|c| known.contains(c.trim()));
+    let mut from_game = strip(plain(game_strings(game)));
+    from_game.retain(|(_, n)| !is_row(n) && !is_copy(n));
+    let from_memory = strip(plain(crate::memscan::read_scan(data_dir)));
 
     let scanned: HashSet<&str> = from_game.iter().chain(from_memory.iter()).map(|(_, n)| n.as_str()).collect();
     // 内存里常有“还没打完的半句话”（逐字打出的对白缓冲区）：是别的更长原文的开头时不要
@@ -84,17 +106,29 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
     };
 
     let mut stats = ExportStats::default();
+    let mut live: HashSet<String> = HashSet::new();
     // 剧本台词按结构读出来，不用猜是不是乱码，排在新条目最前面
     for s in crate::script::script_strings(game) {
+        live.insert(s.clone());
         if seen.insert(s.clone()) {
             index.push(s);
             stats.game += 1;
         }
     }
-    for s in &recorded {
-        if s.chars().any(is_hangul) && !is_filler(s) && !(is_glyph_noise(s) && !scanned.contains(s.as_str())) && seen.insert(s.clone()) {
+    for s in &packed {
+        live.insert(s.clone());
+        if seen.insert(s.clone()) {
             index.push(s.clone());
-            stats.recorded += 1;
+            stats.game += 1;
+        }
+    }
+    for s in &recorded {
+        if s.chars().any(is_hangul) && !is_filler(s) && !(is_glyph_noise(s) && !scanned.contains(s.as_str())) {
+            live.insert(s.clone());
+            if seen.insert(s.clone()) {
+                index.push(s.clone());
+                stats.recorded += 1;
+            }
         }
     }
     // 很短又含生僻字、游戏没画过、也不是按结构读出来的：不编号，另写“可疑”文件
@@ -102,16 +136,23 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
     let stripped: Vec<String> = trusted.iter().filter_map(|s| strip_len_prefix(s).map(str::to_string)).collect();
     trusted.extend(stripped);
     trusted.extend(recorded.iter().cloned());
+    trusted.extend(packed.iter().cloned());
     let mut suspects: Vec<String> = Vec::new();
+    // 台词和数据表已经按结构读全的游戏：通用扫描多读出的不足两个韩文的短串基本是图片、动画里的乱码
+    let well_structured = packed.len() >= 1000;
     for (list, is_memory) in [(&from_game, false), (&from_memory, true)] {
         for (orig, key) in list {
-            if !key.chars().any(is_hangul) || is_filler(key) || seen.contains(orig) || (is_memory && is_proper_prefix(key)) {
+            if !key.chars().any(is_hangul) || is_filler(key) || live.contains(orig) || (is_memory && is_proper_prefix(key)) {
                 continue;
             }
-            if (scan::is_suspect_short(key) && !trusted.contains(key) && !trusted.contains(orig)) || (scan::is_noise(key) && !recorded.contains(key)) {
+            let fragment = well_structured && !is_memory && !trusted.contains(key) && key.chars().filter(|&c| is_hangul(c)).count() < 2
+                // `75포`、`%d위` 这类数量词是真文字
+                && !key.starts_with("%d") && !key.trim_start_matches(|c: char| c.is_ascii_digit()).chars().eq(key.chars().filter(|&c| is_hangul(c)));
+            if fragment || (scan::is_suspect_short(key) && !trusted.contains(key) && !trusted.contains(orig)) || ((scan::is_noise(key) || (!is_memory && native_noise.contains(key))) && !recorded.contains(key)) {
                 suspects.push(key.clone());
                 continue;
             }
+            live.insert(key.clone());
             if seen.insert(key.clone()) {
                 index.push(key.clone());
                 if is_memory {
@@ -128,10 +169,20 @@ pub fn export_numbered_stats(data_dir: &Path, game: &[u8], out_path: &Path) -> R
     fs::create_dir_all(cache_dir(data_dir))?;
     let lines: Vec<String> = index.iter().map(|s| escape(s)).collect();
     fs::write(index_path(data_dir), lines.join("\n") + "\n")?;
-    let numbered: String = lines.iter().enumerate().filter(|(_, s)| !is_filler(s)).map(|(i, s)| format!("0.{:04}={s}\n", i + 1)).collect();
+    // 旧版留下的条目保留编号（旧的编号译文还能对上号），只是不再写进导出文件
+    let stale: HashSet<&String> = index.iter().filter(|s| !live.contains(*s)).collect();
+    let stale_text: String = stale.iter().map(|s| escape(s) + "\n").collect();
+    fs::write(stale_path(data_dir), stale_text)?;
+    let numbered: String = lines
+        .iter()
+        .zip(&index)
+        .enumerate()
+        .filter(|(_, (_, s))| !is_filler(s) && !stale.contains(s))
+        .map(|(i, (line, _))| format!("0.{:04}={line}\n", i + 1))
+        .collect();
     fs::write(out_path, numbered)?;
     write_suspects(out_path, suspects)?;
-    stats.total = index.len();
+    stats.total = index.len() - stale.len();
     tracing::info!("export: {} lines (new: recorded {}, game files {}, memory {})", stats.total, stats.recorded, stats.game, stats.memory);
     Ok(stats)
 }
@@ -188,11 +239,15 @@ pub fn export_translations(data_dir: &Path, target: &str, out_path: &Path) -> Re
     s.push_str("# 可直接用「导入翻译」导回；只翻一部分、改顺序、删行都可以，不要改 = 左边的内容。\n");
     let mut listed: HashSet<&str> = HashSet::new();
     let mut done = 0;
+    let stale: HashSet<String> = fs::read_to_string(stale_path(data_dir)).map(|t| t.lines().map(unescape).collect()).unwrap_or_default();
+    let mut total = 0;
     for original in &index {
         listed.insert(original.as_str());
-        if is_filler(original) {
+        // 过时条目里翻过译文的照样写出，不丢用户的翻译
+        if is_filler(original) || (stale.contains(original) && cache.get(original).is_none()) {
             continue;
         }
+        total += 1;
         // 游戏画出来的字不带“长度字节”，键也不带（导入时会把带长度字节的那条一起改）
         let key = strip_len_prefix(original).unwrap_or(original);
         // 带控制码的剧本行：以前按去掉控制码的写法翻过的，沿用那条
@@ -221,8 +276,9 @@ pub fn export_translations(data_dir: &Path, target: &str, out_path: &Path) -> Re
         let _ = fs::create_dir_all(dir);
     }
     fs::write(out_path, s)?;
-    crate::review::write(&cache, &record::read_source(data_dir), &index, out_path)?;
-    Ok((done, index.len()))
+    let current: Vec<String> = index.iter().filter(|s| !stale.contains(*s)).cloned().collect();
+    crate::review::write(&cache, &record::read_source(data_dir), &current, out_path)?;
+    Ok((done, total))
 }
 
 /// 解析一行 `0.0001=译文`。机器翻译常把符号换成全角或插入空格，这些都认。

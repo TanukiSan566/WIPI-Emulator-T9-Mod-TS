@@ -126,4 +126,7 @@
     <string name="storage_dialog_message">To save logs and source text to the %1$s folder on your SD card, the app needs permission to manage files. The app still works without it, but nothing will be saved there.</string>
     <string name="storage_dialog_grant">Grant</string>
     <string name="storage_dialog_later">Not now</string>
+    <string name="settings_frame_limit">Frame rate limit</string>
+    <string name="settings_frame_limit_off">Off</string>
+    <string name="settings_frame_limit_footer">Caps frames per second. Use it when a game runs too fast; lower is slower. Game speed also scales this limit.</string>
 </resources>

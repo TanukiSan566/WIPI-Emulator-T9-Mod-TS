@@ -19,8 +19,8 @@
 
 ## 编译
 推送到 `main` 分支会自动构建（也可在 Actions → build-apk 手动运行），成功后在 Releases 的 `apk-latest` 下载 `wipi-translate.apk`。
-Workflow 会自动克隆 wie 核心（rev 2290ffff）并应用 `patches/wie-text-hook.patch`。
-本地编译：把 wie 克隆到本目录的同级目录 `wie/`，应用同一个补丁。
+Workflow 会按 `core/VERSION` 下载 wie 内核并套上 `core/` 里的定制（见 `内核升级说明.md`）。
+本地编译：先运行 `bash tools/setup-core.sh`。
 
 ## 第一阶段更新（0.3.7-stage1）：汉化 + SD 卡 log / txt
 - **界面汉化，语言跟随系统**：简体中文、繁体中文（含台湾/香港）、한국어、English。系统语言不在这四种里时默认显示英文。翻译设置页里的文案同样跟随系统（韩文系统暂显示英文）。

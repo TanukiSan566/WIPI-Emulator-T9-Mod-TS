@@ -1,0 +1,77 @@
+diff --git a/wie-backend/Cargo.toml b/wie-backend/Cargo.toml
+index 81aa0b3c810623baf57390a277788609ea5c2264..3eafdcc725f2725be52ac1a95c3cddc04737f4bc 100644
+--- a/wie-backend/Cargo.toml
++++ b/wie-backend/Cargo.toml
+@@ -7,6 +7,7 @@ description.workspace = true
+ repository.workspace = true
+ 
+ [dependencies]
++tracing = { workspace = true }
+ async-trait = { workspace = true }
+ bitflags = { workspace = true }
+ bytemuck = { workspace = true }
+@@ -15,7 +16,6 @@ libm = { workspace = true }
+ midly = { workspace = true, features = ["alloc"] }
+ serde = { workspace = true }
+ spin = { workspace = true }
+-tracing = { workspace = true }
+ zip = { workspace = true }
+ 
+ ab_glyph = { version = "^0.2", features = ["libm"], default-features = false }
+diff --git a/wie-backend/src/lib.rs b/wie-backend/src/lib.rs
+index 42840ab9027a64d451b03e1324970979a5cd7c7d..48f2f10aa97eaadb87790c46d2d2fb98f0af8cf9 100644
+--- a/wie-backend/src/lib.rs
++++ b/wie-backend/src/lib.rs
+@@ -24,7 +24,7 @@ pub use self::{
+     platform::{Filesystem, Platform},
+     screen::Screen,
+     storage_request::StorageRequest,
+-    system::{Event, FilesystemOverlay, KeyCode, System, normalize_guest_path},
++    system::{Event, FilesystemOverlay, KeyCode, System, VirtualNet, VnetAction, VnetRule, normalize_guest_path},
+     task::YieldFuture,
+     task_runner::{DefaultTaskRunner, TaskRunner},
+     time::Instant,
+@@ -42,6 +42,13 @@ pub trait Emulator {
+     fn is_preparing(&self) -> bool;
+     /// Takes the dump for diagnosing an error that `tick` returned, if the emulator has one.
+     fn take_state_dump(&mut self) -> Option<StateDump>;
++    /// Compat: inspection hooks the front end expects; no platform provides them yet.
++    fn memory(&mut self) -> Option<&mut dyn GuestMemory> {
++        None
++    }
++    fn java_heap(&self) -> Option<&dyn JavaHeap> {
++        None
++    }
+ }
+ 
+ /// A file to diagnose an app from: the state of its guest, or the package it runs from.
+@@ -158,3 +165,29 @@ mod test {
+         assert!(matches!(extract_zip(b"odcf\0\0\0\x02"), Err(WieError::DrmProtected)));
+     }
+ }
++
++/// Memory of a title that runs on an emulated CPU.
++pub trait GuestMemory: wie_util::ByteRead + wie_util::ByteWrite {
++    /// Address ranges holding the title's own data: its loaded image and the heap blocks it has
++    /// allocated.
++    fn data_ranges(&self) -> wie_util::Result<alloc::vec::Vec<core::ops::Range<u32>>>;
++}
++
++/// A place in a Java heap that holds an integer: a static field of a class, or a field or an
++/// array element of an object. `index` counts the integer places of its class or object.
++#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
++pub enum HeapSlot {
++    Static { class: alloc::string::String, index: u32 },
++    Object { identity: usize, index: u32 },
++}
++
++/// Heap of a title that runs on a Java VM. Integers are its `boolean`, `byte`, `char`, `short`,
++/// `int` and `long` values, each with its descriptor character.
++pub trait JavaHeap {
++    /// Calls `visit` with every integer the heap holds.
++    fn visit_integers(&self, visit: &mut dyn FnMut(HeapSlot, u8, i64)) -> wie_util::Result<()>;
++    /// The integers in `slots`, `None` for a slot that is gone.
++    fn get_integers(&self, slots: &[HeapSlot]) -> wie_util::Result<alloc::vec::Vec<Option<i64>>>;
++    /// Stores `value` in `slot`, converted to the slot's type. False when the slot is gone.
++    fn put_integer(&self, slot: &HeapSlot, value: i64) -> wie_util::Result<bool>;
++}

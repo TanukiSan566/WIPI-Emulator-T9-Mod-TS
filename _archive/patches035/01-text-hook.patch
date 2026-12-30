@@ -1,0 +1,122 @@
+diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
+index 2d5b0e2..73dbf1c 100644
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -3,7 +3,15 @@ mod raster;
+ mod res;
+ mod saf;
+ 
+-use alloc::{borrow::Cow, boxed::Box, format, string::ToString, vec, vec::Vec};
++use alloc::{
++    borrow::Cow,
++    boxed::Box,
++    format,
++    string::{String, ToString},
++    sync::Arc,
++    vec,
++    vec::Vec,
++};
+ use core::mem::size_of;
+ 
+ use ab_glyph::{Font as GlyphFont, FontArc, ScaleFont};
+@@ -44,6 +52,22 @@ impl Font {
+     }
+ }
+ 
++/// Hook that lets a front end replace the text of every `draw_text` call (used for live translation).
++pub trait TextHook: Send + Sync {
++    /// Replacement for `text`, or `None` to draw it unchanged. Called on the emulator thread.
++    fn translate(&self, text: &str) -> Option<String>;
++
++    /// Font used to draw replaced text (needs glyphs for the target language).
++    fn replacement_font(&self) -> Option<Font>;
++}
++
++static TEXT_HOOK: spin::Mutex<Option<Arc<dyn TextHook>>> = spin::Mutex::new(None);
++
++/// Installs (or removes with `None`) the process-wide text hook.
++pub fn set_text_hook(hook: Option<Arc<dyn TextHook>>) {
++    *TEXT_HOOK.lock() = hook;
++}
++
+ pub enum TextAlignment {
+     Left,
+     Center,
+diff --git a/wie-backend/src/canvas/raster.rs b/wie-backend/src/canvas/raster.rs
+index 29da7d8..d09332e 100644
+--- a/wie-backend/src/canvas/raster.rs
++++ b/wie-backend/src/canvas/raster.rs
+@@ -1,5 +1,7 @@
+ use alloc::vec::Vec;
+ 
++use super::{TEXT_HOOK, string_width};
++use alloc::string::String;
+ use hashbrown::HashSet;
+ 
+ use super::{Clip, Color, FONT_SIZE, Font, GlyphFont, Image, ScaleFont, TextAlignment, blit_rows, clamp_span, clip_segment, point_in_sweep};
+@@ -247,6 +249,28 @@ pub trait Rasterizer {
+     }
+ 
+     fn draw_text_sized(&mut self, font: &Font, string: &str, x: i32, y: i32, text_alignment: TextAlignment, color: Color, clip: Clip, size: f32) {
++        let hook = TEXT_HOOK.lock().clone();
++        let mut replaced: Option<(String, Font, f32)> = None;
++        if let Some(hook) = hook.as_ref()
++            && let Some(translated) = hook.translate(string)
++        {
++            let alt = hook.replacement_font();
++            let use_font = alt.as_ref().unwrap_or(font);
++            let original_width = string_width(font, string, size);
++            let new_width = string_width(use_font, &translated, size);
++            // keep the replacement inside the space the original text occupied (down to 60%)
++            let new_size = if original_width > 0.0 && new_width > original_width {
++                size * (original_width / new_width).max(0.6)
++            } else {
++                size
++            };
++            replaced = Some((translated, alt.unwrap_or_else(|| font.clone()), new_size));
++        }
++        let (font, string, size): (&Font, &str, f32) = match &replaced {
++            Some((text, alt, new_size)) => (alt, text.as_str(), *new_size),
++            None => (font, string, size),
++        };
++
+         let font = font.0.as_scaled(font.0.pt_to_px_scale(size).unwrap());
+ 
+         let total_width = string.chars().map(|c| font.h_advance(font.scaled_glyph(c).id)).sum::<f32>();
+diff --git a/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs b/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs
+index c3184bd..1bca89a 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs
+@@ -1,4 +1,4 @@
+-use jvm::{ClassInstanceRef, Jvm, Result as JvmResult};
++use jvm::{ClassInstanceRef, Jvm, Result as JvmResult, runtime::JavaLangString};
+ use jvm_class_proto::{java_class, java_methods};
+ use rustjava_runtime::classes::java::lang::String;
+ 
+@@ -76,4 +76,26 @@ impl TextBoxComponent {
+         tracing::debug!("org.kwis.msp.lwc.TextBoxComponent::paintContent({this:?}, {g:?})");
+         TextComponent::draw_text(jvm, this, g, true).await
+     }
++
++    // 删除从 position 开始的 length 个字符（缺这个方法时部分游戏直接报错退出）
++    #[method(public)]
++    async fn delete(
++        jvm: &Jvm,
++        _: &mut WieJvmContext,
++        this: ClassInstanceRef<TextBoxComponent>,
++        position: i32,
++        length: i32,
++    ) -> JvmResult<()> {
++        let data: ClassInstanceRef<String> = jvm
++            .invoke_virtual(&this, "org/kwis/msp/lwc/TextComponent", "getString", "()Ljava/lang/String;", ())
++            .await?;
++        let chars = JavaLangString::to_rust_string(jvm, &data).await?.encode_utf16().collect::<alloc::vec::Vec<_>>();
++        let start = (position.max(0) as usize).min(chars.len());
++        let end = start.saturating_add(length.max(0) as usize).min(chars.len());
++        let mut rest = chars;
++        rest.drain(start..end);
++        let text = JavaLangString::from_rust_string(jvm, &alloc::string::String::from_utf16_lossy(&rest)).await?;
++        jvm.invoke_virtual(&this, "org/kwis/msp/lwc/TextComponent", "setString", "(Ljava/lang/String;)V", (text,))
++            .await
++    }
+ }

@@ -1,0 +1,142 @@
+diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
+index 73dbf1c..0a48e90 100644
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -57,10 +57,28 @@ pub trait TextHook: Send + Sync {
+     /// Replacement for `text`, or `None` to draw it unchanged. Called on the emulator thread.
+     fn translate(&self, text: &str) -> Option<String>;
+ 
++    /// Called instead of [`translate`](Self::translate) when a game draws a text piece that is only the beginning of a longer
++    /// string it keeps in memory (`glyph` is the piece, `tail` is everything from the piece's start to the end of the string).
++    /// Titles that lay text out themselves draw it one glyph at a time this way, so no single call ever sees a whole sentence.
++    /// `None` means "not handled, use `translate(glyph)`".
++    fn translate_run(&self, _glyph: &str, _tail: &str) -> Option<RunAction> {
++        None
++    }
++
+     /// Font used to draw replaced text (needs glyphs for the target language).
+     fn replacement_font(&self) -> Option<Font>;
+ }
+ 
++/// What to do with one piece of a run drawn glyph by glyph (see [`TextHook::translate_run`]).
++#[derive(Clone, Debug, PartialEq)]
++pub enum RunAction {
++    /// Draw `text` instead of the glyph; the width the original string occupied is that of `basis`.
++    /// An empty `text` draws nothing (the rest of a run whose first glyph already drew the whole translation).
++    Replace { text: String, basis: String },
++    /// Draw the glyph unchanged.
++    Keep,
++}
++
+ static TEXT_HOOK: spin::Mutex<Option<Arc<dyn TextHook>>> = spin::Mutex::new(None);
+ 
+ /// Installs (or removes with `None`) the process-wide text hook.
+@@ -68,6 +86,18 @@ pub fn set_text_hook(hook: Option<Arc<dyn TextHook>>) {
+     *TEXT_HOOK.lock() = hook;
+ }
+ 
++/// Whether a text hook is installed (lets callers skip work that only the hook needs).
++pub fn text_hook_active() -> bool {
++    TEXT_HOOK.lock().is_some()
++}
++
++static TEXT_TAIL: spin::Mutex<Option<String>> = spin::Mutex::new(None);
++
++/// Tells the next `draw_text` calls the whole string the drawn piece is the beginning of (`None` clears it).
++pub fn set_text_tail(tail: Option<String>) {
++    *TEXT_TAIL.lock() = tail;
++}
++
+ pub enum TextAlignment {
+     Left,
+     Center,
+diff --git a/wie-backend/src/canvas/raster.rs b/wie-backend/src/canvas/raster.rs
+index d09332e..4567f9d 100644
+--- a/wie-backend/src/canvas/raster.rs
++++ b/wie-backend/src/canvas/raster.rs
+@@ -1,6 +1,6 @@
+ use alloc::vec::Vec;
+ 
+-use super::{TEXT_HOOK, string_width};
++use super::{RunAction, TEXT_HOOK, TEXT_TAIL, string_width};
+ use alloc::string::String;
+ use hashbrown::HashSet;
+ 
+@@ -251,12 +251,22 @@ pub trait Rasterizer {
+     fn draw_text_sized(&mut self, font: &Font, string: &str, x: i32, y: i32, text_alignment: TextAlignment, color: Color, clip: Clip, size: f32) {
+         let hook = TEXT_HOOK.lock().clone();
+         let mut replaced: Option<(String, Font, f32)> = None;
++        let tail = TEXT_TAIL.lock().clone();
++        let run = match (hook.as_ref(), tail.as_deref()) {
++            (Some(hook), Some(tail)) if tail.len() >= string.len() && tail.starts_with(string) => hook.translate_run(string, tail),
++            _ => None,
++        };
++        let translation: Option<(String, Option<String>)> = match run {
++            Some(RunAction::Replace { text, basis }) => Some((text, Some(basis))),
++            Some(RunAction::Keep) => None,
++            None => hook.as_ref().and_then(|hook| hook.translate(string)).map(|text| (text, None)),
++        };
+         if let Some(hook) = hook.as_ref()
+-            && let Some(translated) = hook.translate(string)
++            && let Some((translated, basis)) = translation
+         {
+             let alt = hook.replacement_font();
+             let use_font = alt.as_ref().unwrap_or(font);
+-            let original_width = string_width(font, string, size);
++            let original_width = string_width(font, basis.as_deref().unwrap_or(string), size);
+             let new_width = string_width(use_font, &translated, size);
+             // keep the replacement inside the space the original text occupied (down to 60%)
+             let new_size = if original_width > 0.0 && new_width > original_width {
+diff --git a/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs b/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
+index 2b4b6f9..e1754e0 100644
+--- a/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
++++ b/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
+@@ -521,7 +521,11 @@ impl Graphics {
+         let string = JavaLangString::to_rust_string(jvm, &string).await?;
+         let substring = string.chars().skip(offset as usize).take(len as usize).collect::<RustString>();
+ 
+-        Self::draw_text(jvm, context, this, &substring, x, y, anchor).await
++        let tail = wie_backend::canvas::text_hook_active().then(|| string.chars().skip(offset as usize).collect::<RustString>());
++        wie_backend::canvas::set_text_tail(tail);
++        let result = Self::draw_text(jvm, context, this, &substring, x, y, anchor).await;
++        wie_backend::canvas::set_text_tail(None);
++        result
+     }
+ 
+     #[method(public)]
+@@ -1073,6 +1077,7 @@ impl Graphics {
+             Rgb8Pixel::to_color(color as _),
+             clip,
+         );
++        wie_backend::canvas::set_text_tail(None);
+ 
+         Ok(())
+     }
+diff --git a/wie-wipi-c/src/api/graphics.rs b/wie-wipi-c/src/api/graphics.rs
+index 8b1b655..cc4ce53 100644
+--- a/wie-wipi-c/src/api/graphics.rs
++++ b/wie-wipi-c/src/api/graphics.rs
+@@ -727,6 +727,12 @@ pub async fn draw_string(
+     let gctx: WIPICGraphicsContext = read_generic(context, pgc)?;
+ 
+     let [x, y] = context_position(&gctx, x, y);
++    // the whole string this draw is the beginning of, for titles that draw one glyph at a time
++    let tail = if length > 0 && wie_backend::canvas::text_hook_active() {
++        read_text(context, ptr_string, -1)?.filter(|tail| tail.starts_with(&*string))
++    } else {
++        None
++    };
+     let clip = context_clip(&gctx, &framebuffer);
+ 
+     let color = framebuffer.pixel_to_color(gctx.fgpxl);
+@@ -735,7 +741,9 @@ pub async fn draw_string(
+     let y = y.wrapping_sub(FONT_SIZE as i32);
+     framebuffer
+         .draw(context, &gctx, move |canvas| {
+-            canvas.draw_text(&font, &string, x, y, TextAlignment::Left, color, clip)
++            wie_backend::canvas::set_text_tail(tail.clone());
++            canvas.draw_text(&font, &string, x, y, TextAlignment::Left, color, clip);
++            wie_backend::canvas::set_text_tail(None)
+         })
+         .await
+ }

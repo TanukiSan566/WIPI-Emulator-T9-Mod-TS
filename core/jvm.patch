@@ -1,0 +1,240 @@
+diff --git a/jvm/src/call_hook.rs b/jvm/src/call_hook.rs
+new file mode 100644
+index 0000000..b037504
+--- /dev/null
++++ b/jvm/src/call_hook.rs
+@@ -0,0 +1,26 @@
++use alloc::{boxed::Box, sync::Arc};
++
++use parking_lot::RwLock;
++
++use crate::{JavaValue, Jvm, Result};
++
++/// What a [`CallHook`] did with a method call.
++pub enum HookAction {
++    /// Run the method with these arguments.
++    Run(Box<[JavaValue]>),
++    /// Skip the method (only for `void` methods).
++    Skip,
++}
++
++/// Observer of Java method calls, used to replace text a title draws with its own glyph code.
++#[async_trait::async_trait]
++pub trait CallHook: Send + Sync {
++    fn wants(&self, class: &str, name: &str, descriptor: &str) -> bool;
++    async fn call(&self, jvm: &Jvm, class: &str, name: &str, descriptor: &str, args: Box<[JavaValue]>) -> Result<HookAction>;
++}
++
++pub(crate) static HOOK: RwLock<Option<Arc<dyn CallHook>>> = RwLock::new(None);
++
++pub fn set_call_hook(hook: Option<Arc<dyn CallHook>>) {
++    *HOOK.write() = hook;
++}
+diff --git a/jvm/src/jvm.rs b/jvm/src/jvm.rs
+index 06735ab..2dc76af 100644
+--- a/jvm/src/jvm.rs
++++ b/jvm/src/jvm.rs
+@@ -600,6 +600,18 @@ impl Jvm {
+         self.inner.classes.read().contains_key(class_name)
+     }
+ 
++    /// Names of every loaded class, for heap inspection (cheat search).
++    pub fn class_names(&self) -> alloc::vec::Vec<String> {
++        self.inner.classes.read().keys().cloned().collect()
++    }
++
++    /// Every live object, sorted by identity, for heap inspection (cheat search).
++    pub fn heap_objects(&self) -> alloc::vec::Vec<Arc<dyn ClassInstance>> {
++        let mut objects: alloc::vec::Vec<_> = self.inner.all_objects.read().iter().cloned().collect();
++        objects.sort_by_key(|x| x.identity());
++        objects
++    }
++
+     pub fn get_class(&self, class_name: &str) -> Option<Class> {
+         self.inner.classes.read().get(class_name).cloned()
+     }
+@@ -1269,6 +1281,19 @@ impl Jvm {
+         let thread_id = (self.inner.get_current_thread_id)();
+         let method = resolved.method();
+ 
++        let mut args = args;
++        let hook = crate::call_hook::HOOK.read().clone();
++        if let Some(hook) = hook {
++            let class = resolved.class().definition.name();
++            let (name, descriptor) = (method.name(), method.descriptor());
++            if hook.wants(&class, &name, &descriptor) {
++                match hook.call(self, &class, &name, &descriptor, args).await? {
++                    crate::HookAction::Run(new_args) => args = new_args,
++                    crate::HookAction::Skip => return Ok(JavaValue::Void),
++                }
++            }
++        }
++
+         let synchronized_object = method
+             .access_flags()
+             .contains(MethodAccessFlags::SYNCHRONIZED)
+diff --git a/jvm/src/lib.rs b/jvm/src/lib.rs
+index 51e31b8..bd8ac61 100644
+--- a/jvm/src/lib.rs
++++ b/jvm/src/lib.rs
+@@ -4,6 +4,7 @@ extern crate alloc;
+ mod array_class_definition;
+ mod array_class_instance;
+ mod as_any;
++mod call_hook;
+ mod class_definition;
+ mod class_instance;
+ mod class_loader;
+@@ -32,6 +33,7 @@ pub trait JvmCallback: Sync + Send {
+ }
+ 
+ pub use self::{
++    call_hook::{CallHook, HookAction, set_call_hook},
+     array_class_definition::ArrayClassDefinition,
+     array_class_instance::{ArrayClassInstance, ArrayElement},
+     class_definition::ClassDefinition,
+diff --git a/jvm/src/monitor.rs b/jvm/src/monitor.rs
+index d678c3f..3c93f13 100644
+--- a/jvm/src/monitor.rs
++++ b/jvm/src/monitor.rs
+@@ -14,6 +14,10 @@ struct MonitorState {
+     next_waiter_id: u64,
+     waiters: VecDeque<MonitorWaiter>,
+     active_waits: usize,
++    /// Threads blocked on entry, oldest first. A released monitor goes to the front one, so a thread
++    /// that exits and re-enters straight away cannot keep the others out.
++    entry_queue: VecDeque<u64>,
++    next_ticket: u64,
+ }
+ 
+ struct MonitorWaiter {
+@@ -49,6 +53,8 @@ impl Monitor {
+                 next_waiter_id: 0,
+                 waiters: VecDeque::new(),
+                 active_waits: 0,
++                entry_queue: VecDeque::new(),
++                next_ticket: 0,
+             }),
+             entry_event: Event::new(),
+         }
+@@ -56,25 +62,40 @@ impl Monitor {
+ 
+     pub(crate) fn is_active(&self) -> bool {
+         let state = self.state.lock();
+-        state.owner.is_some() || state.active_waits != 0
++        state.owner.is_some() || state.active_waits != 0 || !state.entry_queue.is_empty()
+     }
+ 
+     pub(crate) async fn enter(self: &Arc<Self>, thread_id: u64) {
++        let ticket = {
++            let mut state = self.state.lock();
++            match state.owner {
++                Some(owner) if owner == thread_id => {
++                    state.depth += 1;
++                    return;
++                }
++                None if state.entry_queue.is_empty() => {
++                    state.owner = Some(thread_id);
++                    state.depth = 1;
++                    return;
++                }
++                _ => {}
++            }
++            let ticket = state.next_ticket;
++            state.next_ticket = ticket.wrapping_add(1);
++            state.entry_queue.push_back(ticket);
++            ticket
++        };
++        let _queued = Queued { monitor: self, ticket };
++
+         loop {
+             let listener = self.entry_event.listen();
+             {
+                 let mut state = self.state.lock();
+-                match state.owner {
+-                    None => {
+-                        state.owner = Some(thread_id);
+-                        state.depth = 1;
+-                        return;
+-                    }
+-                    Some(owner) if owner == thread_id => {
+-                        state.depth += 1;
+-                        return;
+-                    }
+-                    Some(_) => {}
++                if state.owner.is_none() && state.entry_queue.front() == Some(&ticket) {
++                    state.entry_queue.pop_front();
++                    state.owner = Some(thread_id);
++                    state.depth = 1;
++                    return;
+                 }
+             }
+             listener.await;
+@@ -98,7 +119,7 @@ impl Monitor {
+         };
+ 
+         if released {
+-            self.entry_event.notify(1);
++            self.entry_event.notify(usize::MAX);
+         }
+         Ok(())
+     }
+@@ -127,7 +148,7 @@ impl Monitor {
+             (waiter_id, depth)
+         };
+ 
+-        self.entry_event.notify(1);
++        self.entry_event.notify(usize::MAX);
+ 
+         Ok((
+             MonitorWait {
+@@ -165,6 +186,23 @@ impl Monitor {
+     }
+ }
+ 
++/// Leaves the entry queue if `enter` is dropped before it gets the monitor.
++struct Queued<'a> {
++    monitor: &'a Monitor,
++    ticket: u64,
++}
++
++impl Drop for Queued<'_> {
++    fn drop(&mut self) {
++        let mut state = self.monitor.state.lock();
++        if let Some(position) = state.entry_queue.iter().position(|&ticket| ticket == self.ticket) {
++            state.entry_queue.remove(position);
++            drop(state);
++            self.monitor.entry_event.notify(usize::MAX);
++        }
++    }
++}
++
+ impl MonitorWait {
+     pub(crate) async fn wait(mut self) {
+         (&mut self.listener).await;
+@@ -236,6 +274,25 @@ mod tests {
+         assert!(entered.load(Ordering::SeqCst));
+     }
+ 
++    #[tokio::test]
++    async fn a_thread_that_re_enters_at_once_queues_behind_a_blocked_one() {
++        let monitor = Arc::new(Monitor::new());
++        monitor.enter(1).await;
++        let contender = {
++            let monitor = monitor.clone();
++            tokio::spawn(async move {
++                monitor.enter(2).await;
++                monitor.exit(2).unwrap();
++            })
++        };
++        tokio::time::sleep(Duration::from_millis(10)).await;
++
++        monitor.exit(1).unwrap();
++        monitor.enter(1).await;
++        assert!(contender.is_finished());
++        monitor.exit(1).unwrap();
++    }
++
+     #[tokio::test]
+     async fn wait_releases_and_restores_the_full_reentrancy_depth() {
+         let monitor = Arc::new(Monitor::new());

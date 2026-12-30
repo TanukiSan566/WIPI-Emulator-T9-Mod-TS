@@ -90,6 +90,7 @@ object AppLog {
         (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(memory)
         return buildString {
             append("App: ${context.packageName} ${BuildConfig.VERSION_NAME}\n")
+            append("Build: ${BuildConfig.BUILD_ID}\n")
             append("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n")
             append("Device: ${Build.MANUFACTURER} ${Build.MODEL}, ABI ${Build.SUPPORTED_ABIS.joinToString()}\n")
             append("Memory: total ${memory.totalMem / 1048576} MB, available ${memory.availMem / 1048576} MB, app heap limit ${Runtime.getRuntime().maxMemory() / 1048576} MB\n")

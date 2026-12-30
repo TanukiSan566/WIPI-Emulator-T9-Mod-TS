@@ -55,6 +55,8 @@ object WipiNative {
     /** 게임 속도 (퍼센트, 100 = 원래 속도). nativeStart 뒤에 호출. */
     external fun nativeSetSpeed(percent: Int)
 
+    external fun nativeSetFrameLimit(fps: Int)
+
     /** 游戏福利离线化（虚拟联网 / 增值服务总开关） */
     external fun nativeSetVnetEnabled(enabled: Boolean)
 
@@ -125,6 +127,8 @@ object WipiNative {
     /** 번역 저장소 → translated.<언어>.txt (원문과 줄 번호 동일). "ok:번역/전체" | "error:..." */
     external fun nativeTranslateExport(dataDir: String, target: String): String
     /** 翻译诊断报告：译文库条目数 + 游戏画出的文字是否命中（游戏结束后仍可取到最后一局的） */
+    external fun nativePollEngineTrouble(): String?
+
     external fun nativeTranslateDiag(): String
 
     /** 音频诊断报告（最后一局的）：输出流配置、流错误、游戏放过的序列、渲染速度和电平 */

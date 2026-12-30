@@ -1,0 +1,151 @@
+diff --git a/wie-backend/src/canvas.rs b/wie-backend/src/canvas.rs
+index 2f8bc93e..5f681581 100644
+--- a/wie-backend/src/canvas.rs
++++ b/wie-backend/src/canvas.rs
+@@ -44,10 +44,28 @@ pub trait TextHook: Send + Sync {
+     /// Replacement for `text`, or `None` to draw it unchanged. Called on the emulator thread.
+     fn translate(&self, text: &str) -> Option<String>;
+ 
++    /// Called instead of [`translate`](Self::translate) when a game draws a text piece that is only the beginning of a longer
++    /// string it keeps in memory (`glyph` is the piece, `tail` is everything from the piece's start to the end of the string).
++    /// Titles that lay text out themselves draw it one glyph at a time this way, so no single call ever sees a whole sentence.
++    /// `None` means "not handled, use `translate(glyph)`".
++    fn translate_run(&self, _glyph: &str, _tail: &str) -> Option<RunAction> {
++        None
++    }
++
+     /// Font used to draw replaced text (needs glyphs for the target language).
+     fn replacement_font(&self) -> Option<Font>;
+ }
+ 
++/// What to do with one piece of a run drawn glyph by glyph (see [`TextHook::translate_run`]).
++#[derive(Clone, Debug, PartialEq)]
++pub enum RunAction {
++    /// Draw `text` instead of the glyph; the width the original string occupied is that of `basis`.
++    /// An empty `text` draws nothing (the rest of a run whose first glyph already drew the whole translation).
++    Replace { text: String, basis: String },
++    /// Draw the glyph unchanged.
++    Keep,
++}
++
+ static TEXT_HOOK: spin::Mutex<Option<Arc<dyn TextHook>>> = spin::Mutex::new(None);
+ 
+ /// Installs (or removes with `None`) the process-wide text hook.
+@@ -55,6 +73,18 @@ pub fn set_text_hook(hook: Option<Arc<dyn TextHook>>) {
+     *TEXT_HOOK.lock() = hook;
+ }
+ 
++/// Whether a text hook is installed (lets callers skip work that only the hook needs).
++pub fn text_hook_active() -> bool {
++    TEXT_HOOK.lock().is_some()
++}
++
++static TEXT_TAIL: spin::Mutex<Option<String>> = spin::Mutex::new(None);
++
++/// Tells the next `draw_text` calls the whole string the drawn piece is the beginning of (`None` clears it).
++pub fn set_text_tail(tail: Option<String>) {
++    *TEXT_TAIL.lock() = tail;
++}
++
+ pub enum TextAlignment {
+     Left,
+     Center,
+@@ -691,12 +721,22 @@ where
+     fn draw_text(&mut self, font: &Font, string: &str, x: i32, y: i32, size: f32, text_alignment: TextAlignment, color: Color, clip: Clip) {
+         let hook = TEXT_HOOK.lock().clone();
+         let mut replaced: Option<(String, Font, f32)> = None;
++        let tail = TEXT_TAIL.lock().clone();
++        let run = match (hook.as_ref(), tail.as_deref()) {
++            (Some(hook), Some(tail)) if tail.len() >= string.len() && tail.starts_with(string) => hook.translate_run(string, tail),
++            _ => None,
++        };
++        let translation: Option<(String, Option<String>)> = match run {
++            Some(RunAction::Replace { text, basis }) => Some((text, Some(basis))),
++            Some(RunAction::Keep) => None,
++            None => hook.as_ref().and_then(|hook| hook.translate(string)).map(|text| (text, None)),
++        };
+         if let Some(hook) = hook.as_ref()
+-            && let Some(translated) = hook.translate(string)
++            && let Some((translated, basis)) = translation
+         {
+             let alt = hook.replacement_font();
+             let use_font = alt.as_ref().unwrap_or(font);
+-            let original_width = string_width(font, string, size);
++            let original_width = string_width(font, basis.as_deref().unwrap_or(string), size);
+             let new_width = string_width(use_font, &translated, size);
+             // keep the replacement inside the space the original text occupied (down to 60%)
+             let new_size = if original_width > 0.0 && new_width > original_width {
+diff --git a/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs b/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
+index a3ed5af4..8f591d00 100644
+--- a/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
++++ b/wie-midp/src/classes/javax/microedition/lcdui/graphics.rs
+@@ -579,6 +579,7 @@ impl Graphics {
+ 
+         let string = JavaLangString::to_rust_string(jvm, &string).await?;
+         let substring = string.chars().skip(offset as usize).take(len as usize).collect::<RustString>();
++        let tail = wie_backend::canvas::text_hook_active().then(|| string.chars().skip(offset as usize).collect::<RustString>());
+ 
+         let Pen {
+             mut canvas,
+@@ -590,6 +591,7 @@ impl Graphics {
+ 
+         let (text_size, rise) = Self::text_placement(jvm, &this, &anchor).await?;
+ 
++        wie_backend::canvas::set_text_tail(tail);
+         canvas.draw_text(
+             context.system().platform().font(),
+             &substring,
+@@ -600,6 +602,7 @@ impl Graphics {
+             Rgb8Pixel::to_color(color as _),
+             clip,
+         );
++        wie_backend::canvas::set_text_tail(None);
+ 
+         Ok(())
+     }
+diff --git a/wie-wipi-c/src/api/graphics.rs b/wie-wipi-c/src/api/graphics.rs
+index cf4a4fd0..8bb86f0d 100644
+--- a/wie-wipi-c/src/api/graphics.rs
++++ b/wie-wipi-c/src/api/graphics.rs
+@@ -922,10 +922,12 @@ pub async fn draw_string(
+         height: FONT_HEIGHT as u32,
+         ..clip
+     });
++    wie_backend::canvas::set_text_tail(primitives::read_text_tail(context, ptr_string, length)?);
+     let pixels = draw_through_context(context, &framebuffer, pgc, reach, |context, alpha| {
+         primitives::draw_text(context, &framebuffer, &string, x, top, color, clip, alpha)
+-    })?;
+-    write_operated_pixels(context, &framebuffer, pixels).await
++    });
++    wie_backend::canvas::set_text_tail(None);
++    write_operated_pixels(context, &framebuffer, pixels?).await
+ }
+ 
+ /// Whether the C side drew into the screen framebuffer since `take_screen_drawing`.
+diff --git a/wie-wipi-c/src/api/graphics/primitives.rs b/wie-wipi-c/src/api/graphics/primitives.rs
+index 22dd87a8..5974d063 100644
+--- a/wie-wipi-c/src/api/graphics/primitives.rs
++++ b/wie-wipi-c/src/api/graphics/primitives.rs
+@@ -21,6 +21,22 @@ pub fn read_text(context: &dyn WIPICContext, address: u32, length: i32) -> Resul
+     Ok(Some(encoding_rs::EUC_KR.decode(&bytes).0.into_owned()))
+ }
+ 
++/// The whole string a text draw is the beginning of: from `address` to the terminating NUL. `None` when no text hook wants it
++/// or when the draw reaches past the end of the string. Titles that lay text out on their own draw it one glyph at a time
++/// from a buffer, and the hook can only translate what it can see of the sentence.
++pub fn read_text_tail(context: &dyn WIPICContext, address: u32, length: i32) -> Result<Option<String>> {
++    if length <= 0 || !wie_backend::canvas::text_hook_active() {
++        return Ok(None);
++    }
++    let bytes = read_null_terminated_string_bytes(context, address)?;
++    // the last glyph of a string (nothing after it) still belongs to the sentence its first glyph translated
++    if bytes.len() < length as usize {
++        return Ok(None);
++    }
++
++    Ok(Some(encoding_rs::EUC_KR.decode(&bytes).0.into_owned()))
++}
++
+ /// Whether the `length` bytes at `address` end on the first byte of a two-byte character.
+ pub fn ends_inside_character(context: &dyn WIPICContext, address: u32, length: i32) -> Result<bool> {
+     let mut bytes = vec![0; length as usize];

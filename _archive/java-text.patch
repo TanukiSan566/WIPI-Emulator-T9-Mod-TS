@@ -1,0 +1,296 @@
+diff --git "a/android/app/src/main/assets/Game_translate_profile/\344\270\211\345\233\275\344\272\211\351\234\2702\345\210\227\347\216\213\346\210\230\350\256\260/\344\270\211\345\233\275\344\272\211\351\234\2702\345\210\227\347\216\213\346\210\230\350\256\260_Code.txt" "b/android/app/src/main/assets/Game_translate_profile/\344\270\211\345\233\275\344\272\211\351\234\2702\345\210\227\347\216\213\346\210\230\350\256\260/\344\270\211\345\233\275\344\272\211\351\234\2702\345\210\227\347\216\213\346\210\230\350\256\260_Code.txt"
+new file mode 100644
+index 0000000..338cc22
+--- /dev/null
++++ "b/android/app/src/main/assets/Game_translate_profile/\344\270\211\345\233\275\344\272\211\351\234\2702\345\210\227\347\216\213\346\210\230\350\256\260/\344\270\211\345\233\275\344\272\211\351\234\2702\345\210\227\347\216\213\346\210\230\350\256\260_Code.txt"
+@@ -0,0 +1,18 @@
++# 三国争霸2 列王战记（SKT，自带点阵字库）
++format = 1
++match = 삼국쟁패2, 三国争霸2, 0057022676
++
++[java]
++graphics = r.a
++text = r.a(Ljava/lang/String;IIII)V
++text = r.b(Ljava/lang/String;IIII)V
++text = r.a(Ljava/lang/String;IIIII)V
++text = r.b(Ljava/lang/String;IIIII)V
++text = r.a(Ljava/lang/String;IIIIII)V
++text = r.b(Ljava/lang/String;IIIIII)V
++text = r.a(Ljava/lang/String;II)I
++text = r.a(Ljava/lang/String;IIII)I
++text = r.a(Ljava/lang/String;I)I
++text = w.a(Ljava/lang/String;IIIII)Z
++glyph = r.a(CIII)V
++width = r.a(C)I
+diff --git a/jvm-heap.patch b/jvm-heap.patch
+index 9cb207e..e855f40 100644
+--- a/jvm-heap.patch
++++ b/jvm-heap.patch
+@@ -1,5 +1,37 @@
++diff --git a/jvm/src/call_hook.rs b/jvm/src/call_hook.rs
++new file mode 100644
++index 0000000..b037504
++--- /dev/null
+++++ b/jvm/src/call_hook.rs
++@@ -0,0 +1,26 @@
+++use alloc::{boxed::Box, sync::Arc};
+++
+++use parking_lot::RwLock;
+++
+++use crate::{JavaValue, Jvm, Result};
+++
+++/// What a [`CallHook`] did with a method call.
+++pub enum HookAction {
+++    /// Run the method with these arguments.
+++    Run(Box<[JavaValue]>),
+++    /// Skip the method (only for `void` methods).
+++    Skip,
+++}
+++
+++/// Observer of Java method calls, used to replace text a title draws with its own glyph code.
+++#[async_trait::async_trait]
+++pub trait CallHook: Send + Sync {
+++    fn wants(&self, class: &str, name: &str, descriptor: &str) -> bool;
+++    async fn call(&self, jvm: &Jvm, class: &str, name: &str, descriptor: &str, args: Box<[JavaValue]>) -> Result<HookAction>;
+++}
+++
+++pub(crate) static HOOK: RwLock<Option<Arc<dyn CallHook>>> = RwLock::new(None);
+++
+++pub fn set_call_hook(hook: Option<Arc<dyn CallHook>>) {
+++    *HOOK.write() = hook;
+++}
+ diff --git a/jvm/src/jvm.rs b/jvm/src/jvm.rs
+-index 79c1276..bc59101 100644
++index 79c1276..f1f11e1 100644
+ --- a/jvm/src/jvm.rs
+ +++ b/jvm/src/jvm.rs
+ @@ -571,6 +571,18 @@ impl Jvm {
+@@ -21,3 +53,43 @@ index 79c1276..bc59101 100644
+      pub fn get_class(&self, class_name: &str) -> Option<Class> {
+          self.inner.classes.read().get(class_name).cloned()
+      }
++@@ -1240,6 +1252,19 @@ impl Jvm {
++         let thread_id = (self.inner.get_current_thread_id)();
++         let method = resolved.method();
++ 
+++        let mut args = args;
+++        let hook = crate::call_hook::HOOK.read().clone();
+++        if let Some(hook) = hook {
+++            let class = resolved.class().definition.name();
+++            let (name, descriptor) = (method.name(), method.descriptor());
+++            if hook.wants(&class, &name, &descriptor) {
+++                match hook.call(self, &class, &name, &descriptor, args).await? {
+++                    crate::HookAction::Run(new_args) => args = new_args,
+++                    crate::HookAction::Skip => return Ok(JavaValue::Void),
+++                }
+++            }
+++        }
+++
++         let synchronized_object = method
++             .access_flags()
++             .contains(MethodAccessFlags::SYNCHRONIZED)
++diff --git a/jvm/src/lib.rs b/jvm/src/lib.rs
++index 51e31b8..bd8ac61 100644
++--- a/jvm/src/lib.rs
+++++ b/jvm/src/lib.rs
++@@ -4,6 +4,7 @@ extern crate alloc;
++ mod array_class_definition;
++ mod array_class_instance;
++ mod as_any;
+++mod call_hook;
++ mod class_definition;
++ mod class_instance;
++ mod class_loader;
++@@ -32,6 +33,7 @@ pub trait JvmCallback: Sync + Send {
++ }
++ 
++ pub use self::{
+++    call_hook::{CallHook, HookAction, set_call_hook},
++     array_class_definition::ArrayClassDefinition,
++     array_class_instance::{ArrayClassInstance, ArrayElement},
++     class_definition::ClassDefinition,
+diff --git a/patches035/13-java-text-font.patch b/patches035/13-java-text-font.patch
+new file mode 100644
+index 0000000..101cc34
+--- /dev/null
++++ b/patches035/13-java-text-font.patch
+@@ -0,0 +1,18 @@
++diff --git a/wie-backend/src/canvas/raster.rs b/wie-backend/src/canvas/raster.rs
++index 9b7e05e..056938a 100644
++--- a/wie-backend/src/canvas/raster.rs
+++++ b/wie-backend/src/canvas/raster.rs
++@@ -334,6 +334,13 @@ pub trait Rasterizer {
++             None => (font, string, size, 1.0, 0),
++         };
++         let was_replaced = replaced.is_some();
+++        // 平台字体里没有的字（译文里的汉字等）改用替换字体画，否则是一片空白
+++        let fallback = if !was_replaced && string.chars().any(|c| !c.is_ascii() && !c.is_control() && font.0.glyph_id(c).0 == 0) {
+++            TEXT_HOOK.lock().clone().and_then(|hook| hook.replacement_font())
+++        } else {
+++            None
+++        };
+++        let font = fallback.as_ref().unwrap_or(font);
++         let text_alignment = if pitch > 0 { TextAlignment::Left } else { text_alignment };
++ 
++         let px_scale = font.0.pt_to_px_scale(size).unwrap();
+diff --git a/rust/wipi_translate/Cargo.toml b/rust/wipi_translate/Cargo.toml
+index 6ead4a4..96164ad 100644
+--- a/rust/wipi_translate/Cargo.toml
++++ b/rust/wipi_translate/Cargo.toml
+@@ -6,6 +6,8 @@ license = "MIT"
+ 
+ [dependencies]
+ anyhow = "1"
++async-trait = "0.1"
++jvm = "0.8.3"
+ encoding_rs = "0.8"
+ flate2 = "1"
+ md5 = "0.7"
+diff --git a/rust/wipi_translate/src/javatext.rs b/rust/wipi_translate/src/javatext.rs
+new file mode 100644
+index 0000000..6d29048
+--- /dev/null
++++ b/rust/wipi_translate/src/javatext.rs
+@@ -0,0 +1,114 @@
++//! 自带字库画字的 Java 游戏（SKT/MIDP）的换字：系统 drawString 不会被调用，所以拦游戏自己的画字方法。
++//! 拦哪些方法写在游戏规则 `_Code.txt` 的 `[java]` 段里：
++//! `graphics = 类.字段`（游戏保存 Graphics 的静态字段）、`text = 方法`（韩文 String 参数换成译文）、
++//! `glyph = 方法(CIII)V`（字, x, y, 颜色；汉字改用模拟器字体画）、`width = 方法(C)I`（汉字按 `가` 的宽度算）。
++
++use std::sync::Arc;
++
++use jvm::{CallHook, ClassInstance, HookAction, JavaValue, Jvm, Result, runtime::JavaLangString};
++use wie_backend::canvas;
++
++#[derive(Clone, Copy)]
++enum Kind {
++    Text,
++    Glyph,
++    Width,
++}
++
++struct JavaText {
++    graphics: (String, String),
++    methods: Vec<(String, Kind)>,
++}
++
++fn parse(rules: &str) -> Option<JavaText> {
++    let mut hook = JavaText { graphics: Default::default(), methods: Vec::new() };
++    let mut inside = false;
++    for line in rules.lines().map(|l| l.split('#').next().unwrap_or("").trim()) {
++        if line.starts_with('[') {
++            inside = line == "[java]";
++            continue;
++        }
++        let Some((key, value)) = line.split_once('=').filter(|_| inside) else { continue };
++        let value = value.trim();
++        match key.trim() {
++            "graphics" => {
++                let (c, f) = value.split_once('.')?;
++                hook.graphics = (c.into(), f.into());
++            }
++            "text" => hook.methods.push((value.into(), Kind::Text)),
++            "glyph" => hook.methods.push((value.into(), Kind::Glyph)),
++            "width" => hook.methods.push((value.into(), Kind::Width)),
++            _ => {}
++        }
++    }
++    (!hook.methods.is_empty()).then_some(hook)
++}
++
++/// 游戏字库里没有的字（汉字、全角标点等）
++fn foreign(c: u16) -> bool {
++    c >= 0x2000 && !(0x3130..=0x318f).contains(&c) && !(0xac00..=0xd7a3).contains(&c)
++}
++
++impl JavaText {
++    fn kind(&self, class: &str, name: &str, descriptor: &str) -> Option<Kind> {
++        let full = format!("{class}.{name}{descriptor}");
++        self.methods.iter().find(|(m, _)| *m == full).map(|(_, k)| *k)
++    }
++}
++
++#[async_trait::async_trait]
++impl CallHook for JavaText {
++    fn wants(&self, class: &str, name: &str, descriptor: &str) -> bool {
++        self.kind(class, name, descriptor).is_some()
++    }
++
++    async fn call(&self, jvm: &Jvm, class: &str, name: &str, descriptor: &str, mut args: Box<[JavaValue]>) -> Result<HookAction> {
++        match self.kind(class, name, descriptor) {
++            Some(Kind::Text) => {
++                for arg in args.iter_mut() {
++                    let JavaValue::Object(Some(object)) = arg else { continue };
++                    if object.class_definition().name() != "java/lang/String" {
++                        continue;
++                    }
++                    let text = JavaLangString::to_rust_string(jvm, object).await?;
++                    if !text.chars().any(|c| ('가'..='힣').contains(&c)) {
++                        continue;
++                    }
++                    if let Some((translated, _)) = canvas::hook_translation(&text) {
++                        *arg = JavaValue::Object(Some(JavaLangString::from_rust_string(jvm, &translated).await?));
++                    }
++                }
++            }
++            Some(Kind::Width) => {
++                if let Some(JavaValue::Char(c)) = args.first_mut()
++                    && foreign(*c)
++                {
++                    *c = '가' as u16;
++                }
++            }
++            Some(Kind::Glyph) => {
++                if let [JavaValue::Char(c), JavaValue::Int(x), JavaValue::Int(y), JavaValue::Int(color)] = &args[..]
++                    && foreign(*c)
++                {
++                    let (c, x, y, color) = (*c, *x, *y, *color);
++                    let graphics: Arc<dyn ClassInstance> =
++                        jvm.get_static_field(&self.graphics.0, &self.graphics.1, "Ljavax/microedition/lcdui/Graphics;").await?;
++                    let string = JavaLangString::from_utf16(jvm, vec![c]).await?;
++                    let class = "javax/microedition/lcdui/Graphics";
++                    let _: () = jvm.invoke_virtual(&graphics, class, "setColor", "(I)V", (color,)).await?;
++                    // anchor 20 = TOP | LEFT
++                    let _: () = jvm.invoke_virtual(&graphics, class, "drawString", "(Ljava/lang/String;III)V", (string, x, y, 20)).await?;
++                    return Ok(HookAction::Skip);
++                }
++            }
++            None => {}
++        }
++        Ok(HookAction::Run(args))
++    }
++}
++
++/// 按当前游戏规则装上或卸下
++pub fn install() {
++    let rules = canvas::GAME_PROFILE.lock().clone();
++    jvm::set_call_hook(parse(&rules).map(|h| Arc::new(h) as Arc<dyn CallHook>));
++}
+diff --git a/rust/wipi_translate/src/lib.rs b/rust/wipi_translate/src/lib.rs
+index cce44f3..04b0117 100644
+--- a/rust/wipi_translate/src/lib.rs
++++ b/rust/wipi_translate/src/lib.rs
+@@ -12,6 +12,7 @@ pub mod diag;
+ pub mod engine;
+ pub mod export;
+ pub mod hook;
++mod javatext;
+ pub mod lang;
+ pub mod lines;
+ pub mod memscan;
+@@ -68,6 +69,7 @@ pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
+         return Ok(());
+     }
+     let engines = if cfg.enabled { Service::engines_for(&cfg) } else { Vec::new() };
++    javatext::install();
+     let svc = Service::new(cfg.clone(), cache, engines);
+     if cfg.enabled {
+         svc.spawn_workers();
+@@ -95,6 +97,7 @@ pub fn start(data_dir: &Path, cfg_json: &str, font: Font) -> Result<()> {
+ 
+ /// 게임 종료 때 부른다: 훅을 떼고 보류 중인 원문을 저장한다.
+ pub fn stop() {
++    jvm::set_call_hook(None);
+     set_text_hook(None);
+     memscan::end();
+     if let Some((svc, hook)) = ACTIVE.lock().unwrap().take() {

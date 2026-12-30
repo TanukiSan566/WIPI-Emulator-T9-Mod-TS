@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use wie_backend::{Emulator, Event, KeyCode};
+use wie_backend::{NextTick, Emulator, Event, KeyCode};
 
 use crate::{
     ScreenMode,
@@ -525,19 +525,21 @@ fn emulator_thread(
             emulator.tick()
         }));
 
-        if matches!(step, Ok(Ok(()))) && last_text_scan.elapsed() >= TEXT_SCAN_EVERY {
+        if matches!(step, Ok(Ok(_))) && last_text_scan.elapsed() >= TEXT_SCAN_EVERY {
             scan_text(emulator.as_mut());
             last_text_scan = Instant::now();
         }
 
-        let tick_time = tick_start.elapsed();
+        platform.screen_capture().set_speed_percent(platform.speed_percent());
+        // 限帧时在 paint 里睡掉的时间不算忙碌时间
+        let tick_time = tick_start.elapsed().saturating_sub(platform.screen_capture().take_throttled());
         if tick_time < IDLE_TICK {
             std::thread::sleep(IDLE_SLEEP);
         } else {
             busy += tick_time;
             // 降速时只放慢时钟不够：很多游戏不 sleep，全速连续绘制。把执行本身也按比例拉长
             let speed = platform.speed_percent();
-            if speed < 100 {
+            if speed < 100 && !platform.screen_capture().is_limited() {
                 let extra = tick_time.mul_f64((100 - speed) as f64 / speed as f64);
                 std::thread::sleep(extra.min(Duration::from_millis(100)));
             }
@@ -550,7 +552,13 @@ fn emulator_thread(
         }
 
         match step {
-            Ok(Ok(())) => {}
+            Ok(Ok(NextTick::Exited)) => {
+                // 游戏自己退出：之后不能再 tick
+                scan_text(emulator.as_mut());
+                platform.request_exit();
+                break;
+            }
+            Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 *lock_error(&error) = Some(SessionError {
                     kind: ErrorKind::Runtime,
@@ -734,6 +742,7 @@ pub fn start(
         stale.platform.shutdown_audio();
     }
 
+    crate::aot_cache::set_dir(&data_dir);
     let platform = Arc::new(MobilePlatform::new(data_dir, crate::SCREEN_WIDTH, crate::SCREEN_HEIGHT, soundfont_path));
     let (key_tx, key_rx) = channel();
     let (cheat_tx, cheat_rx) = channel();
@@ -786,6 +795,14 @@ pub fn set_speed(percent: u32) {
     let session = lock_session();
     if let Some(session) = session.as_ref() {
         session.platform.set_speed(percent);
+    }
+}
+
+/// 帧率上限（0 = 不限）
+pub fn set_frame_limit(fps: u32) {
+    let session = lock_session();
+    if let Some(session) = session.as_ref() {
+        session.platform.screen_capture().set_frame_limit(fps);
     }
 }
 

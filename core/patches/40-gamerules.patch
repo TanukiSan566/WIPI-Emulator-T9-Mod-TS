@@ -1,0 +1,23 @@
+diff --git a/wie-lgt/src/runtime.rs b/wie-lgt/src/runtime.rs
+index 7c989c6d8f3c733a0a330a34d236804a1aac8d70..adbc007b19abdf06ec2b51cde6a3ed7c64980214 100644
+--- a/wie-lgt/src/runtime.rs
++++ b/wie-lgt/src/runtime.rs
+@@ -1,4 +1,5 @@
+ mod globals;
++mod game_rules;
+ pub mod init;
+ mod java;
+ mod stdlib;
+diff --git a/wie-lgt/src/runtime/init.rs b/wie-lgt/src/runtime/init.rs
+index a542ace3da30c494854221167684d6b3a8857a60..2233229c2c48ded109e409fd462074bf5127a46f 100644
+--- a/wie-lgt/src/runtime/init.rs
++++ b/wie-lgt/src/runtime/init.rs
+@@ -76,6 +76,8 @@ pub async fn load_native(core: &mut ArmCore, system: &System, jvm: &Jvm, jar_pat
+     tracing::debug!("ptr_init_param_1: {ptr_init_param_1:#x}");
+     tracing::debug!("ptr_init_param_2: {ptr_init_param_2:#x}");
+ 
++    super::game_rules::install(core, system, jvm)?;
++
+     tracing::debug!("Calling entrypoint {entrypoint:#x}");
+     let _: () = core.run_function(entrypoint | 1, &[ptr_init_param_1, ptr_init_param_2, 0]).await?;
+ 

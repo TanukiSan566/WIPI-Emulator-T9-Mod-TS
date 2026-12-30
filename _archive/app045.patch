@@ -1,0 +1,69 @@
+diff -ru a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt
+--- a/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt	2026-12-30 00:54:04.246714218 +0000
++++ b/android/app/src/main/java/com/parkjeongseop/wipi/MainActivity.kt	2026-12-30 00:54:04.279429942 +0000
+@@ -383,7 +383,7 @@
+             } else {
+                 null
+             },
+-            openFile = { entry -> openGameLocation(entry, pretrScope) { openingFile = it } },
++            openFile = { entry -> openGameLocation(entry, displayNames, pretrScope) { openingFile = it } },
+         )
+ 
+         Box(modifier = Modifier.fillMaxSize()) {
+@@ -1024,7 +1024,7 @@
+     }
+ 
+     /** 把游戏文件复制到共享文件夹的 games/ 并打开那个文件夹（应用私有目录别的程序打不开） */
+-    private fun openGameLocation(game: GameEntry, scope: kotlinx.coroutines.CoroutineScope, onBusy: (String?) -> Unit) {
++    private fun openGameLocation(game: GameEntry, names: Map<String, String>, scope: kotlinx.coroutines.CoroutineScope, onBusy: (String?) -> Unit) {
+         fun toast(text: String) = Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
+         if (!SharedFiles.ensureDirs(this@MainActivity)) {
+             toast(tr("请先授权访问存储，再操作一次", "Grant storage access, then try again"))
+@@ -1034,10 +1034,13 @@
+         onBusy(game.name)
+         scope.launch {
+             val dir = File(SharedFiles.root(), "games")
+-            val dest = File(dir, game.filename)
++            val dest = File(dir, SharedFiles.exportedGameName(game.filename, game.name, names[game.name]))
+             val copied = withContext(Dispatchers.IO) {
+                 try {
+                     dir.mkdirs()
++                    // 以前按原文件名复制过的那份改成新名字，免得同一个游戏放两个文件
++                    val old = File(dir, game.filename)
++                    if (old != dest && !dest.exists() && old.isFile && old.length() == game.gameFile.length()) old.renameTo(dest)
+                     if (!dest.exists() || dest.length() != game.gameFile.length()) game.gameFile.copyTo(dest, overwrite = true)
+                     true
+                 } catch (e: Exception) {
+@@ -1434,7 +1437,7 @@
+                                     add(GameMenuEntry(tr("导出翻译（译文 + 对照）", "Export translation (numbered + debug)")) { exportDebug(game) })
+                                     add(GameMenuEntry(tr("重新编号", "Renumber source text")) { renumberTarget = game })
+                                     add(GameMenuEntry(tr("测试声音", "Test sound")) { testSound() })
+-                                    add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game, scope) { busy = it } })
++                                    add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game, names, scope) { busy = it } })
+                                     add(GameMenuEntry(stringResource(R.string.action_delete), danger = true, dividerBefore = true) { deleteTarget = game })
+                                 }
+                                 // 菜单比屏幕高时会滚动：按键移动选中项后要把它滚进可见范围，否则光标跑到屏幕外
+diff -ru a/android/app/src/main/java/com/parkjeongseop/wipi/SharedFiles.kt b/android/app/src/main/java/com/parkjeongseop/wipi/SharedFiles.kt
+--- a/android/app/src/main/java/com/parkjeongseop/wipi/SharedFiles.kt	2026-12-30 00:54:04.246680191 +0000
++++ b/android/app/src/main/java/com/parkjeongseop/wipi/SharedFiles.kt	2026-12-30 00:54:04.279402407 +0000
+@@ -169,6 +169,20 @@
+     }
+ 
+     /**
++     * 复制到 games/ 时用的文件名：有译名是「译名(原名).扩展名」，没有就保持原文件名。
++     * 译名里已经带着原名（堡垒(포트리스)）时不再重复一遍。
++     */
++    fun exportedGameName(filename: String, original: String, translated: String?): String {
++        val shown = translated?.trim().orEmpty()
++        if (shown.isEmpty() || shown == original) return filename
++        val extension = filename.substringAfterLast('.', "zip")
++        // 各截 40 字：韩文、汉字一个占 3 字节，文件名上限 255 字节
++        val name = safeName(shown.take(40))
++        val full = if (shown.contains(original)) name else "$name(${safeName(original.take(40))})"
++        return "$full.$extension"
++    }
++
++    /**
+      * 游戏在 txt/ 里的文件名（不含扩展名）：当前游戏名语言的 Game list_xx.txt 里填了译名就用译名，
+      * 没有译名就用原名；重名游戏加上 id 前四位区分。
+      */

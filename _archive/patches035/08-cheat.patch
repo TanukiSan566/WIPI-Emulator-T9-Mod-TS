@@ -1,0 +1,570 @@
+diff --git a/wie-core-arm/src/allocator.rs b/wie-core-arm/src/allocator.rs
+index 6ea60e5..6e8d387 100644
+--- a/wie-core-arm/src/allocator.rs
++++ b/wie-core-arm/src/allocator.rs
+@@ -1,3 +1,5 @@
++use alloc::vec::Vec;
++use core::ops::Range;
+ mod bucket;
+ mod list;
+ 
+@@ -46,6 +48,14 @@ impl Allocator {
+         }
+     }
+ 
++    /// Ranges of the heap the guest currently holds, in address order.
++    pub fn used_ranges(core: &ArmCore) -> Result<Vec<Range<u32>>> {
++        let mut ranges = ListAllocator::used_ranges(core, HEAP_BASE, HEAP_SIZE / 2)?;
++        ranges.extend(BucketAllocator::used_ranges(core, HEAP_BASE + HEAP_SIZE / 2)?);
++
++        Ok(ranges)
++    }
++
+     pub fn is_allocated(core: &ArmCore, address: u32, size: u32) -> Result<bool> {
+         if (HEAP_BASE..HEAP_BASE + HEAP_SIZE / 2).contains(&address) {
+             ListAllocator::is_allocated(core, HEAP_BASE, HEAP_SIZE / 2, address, size)
+diff --git a/wie-core-arm/src/allocator/bucket.rs b/wie-core-arm/src/allocator/bucket.rs
+index f7f9ead..b7951ac 100644
+--- a/wie-core-arm/src/allocator/bucket.rs
++++ b/wie-core-arm/src/allocator/bucket.rs
+@@ -1,3 +1,5 @@
++use alloc::vec::Vec;
++use core::ops::Range;
+ use alloc::vec;
+ 
+ use wie_util::{ByteRead, ByteWrite, Result, WieError};
+@@ -113,6 +115,29 @@ impl BucketAllocator {
+         Ok(())
+     }
+ 
++    /// Ranges covered by allocated slots, in address order. Neighbouring slots share a range.
++    pub fn used_ranges(core: &ArmCore, base_address: u32) -> Result<Vec<Range<u32>>> {
++        let mut ranges: Vec<Range<u32>> = Vec::new();
++        for (i, &(slot_size, _)) in BUCKETS.iter().enumerate() {
++            let header_address = base_address + region_offset(i) as u32;
++            let mut header = vec![0u8; header_length(i)];
++            core.read_bytes(header_address, &mut header)?;
++            let slots = header_address + header.len() as u32;
++
++            for (index, byte) in header.iter().enumerate().filter(|&(_, &byte)| byte != 0xff) {
++                for bit in (0..8).filter(|bit| byte & (1 << bit) == 0) {
++                    let start = slots + (index as u32 * 8 + bit) * slot_size as u32;
++                    match ranges.last_mut() {
++                        Some(last) if last.end == start => last.end += slot_size as u32,
++                        _ => ranges.push(start..start + slot_size as u32),
++                    }
++                }
++            }
++        }
++
++        Ok(ranges)
++    }
++
+     pub fn is_allocated(core: &ArmCore, base_address: u32, address: u32, size: u32) -> Result<bool> {
+         let Some((header_address, bit)) = Self::slot_bit(base_address, address, size) else {
+             return Ok(false);
+diff --git a/wie-core-arm/src/allocator/list.rs b/wie-core-arm/src/allocator/list.rs
+index 7937108..d5188dc 100644
+--- a/wie-core-arm/src/allocator/list.rs
++++ b/wie-core-arm/src/allocator/list.rs
+@@ -1,3 +1,5 @@
++use alloc::vec::Vec;
++use core::ops::Range;
+ use alloc::format;
+ use core::mem::size_of;
+ 
+@@ -32,6 +34,15 @@ impl ListAllocationHeader {
+ const CANARY_SIZE: u32 = 4;
+ const CANARY_VALUE: u32 = 0xDEADBEEF;
+ 
++const HEADER_SIZE: u32 = size_of::<ListAllocationHeader>() as u32;
++
++// Every well-formed block size is a multiple of 4 (a 4-byte header plus 4-aligned
++// payload plus a 4-byte canary), non-zero, and stays within the heap. A header that
++// violates this has been scribbled over by a guest buffer overflow.
++fn is_plausible_size(cursor: u32, size: u32, end: u32) -> bool {
++    size >= HEADER_SIZE && size.is_multiple_of(4) && cursor.checked_add(size).is_some_and(|block_end| block_end <= end)
++}
++
+ pub struct ListAllocator;
+ 
+ impl ListAllocator {
+@@ -96,6 +107,25 @@ impl ListAllocator {
+         Ok(())
+     }
+ 
++    /// Payload ranges of the blocks in use, in address order.
++    pub fn used_ranges(core: &ArmCore, base_address: u32, base_size: u32) -> Result<Vec<Range<u32>>> {
++        let end = base_address + base_size;
++        let mut cursor = base_address;
++        let mut ranges = Vec::new();
++        while cursor < end {
++            let header: ListAllocationHeader = read_generic(core, cursor)?;
++            if !is_plausible_size(cursor, header.size(), end) {
++                break;
++            }
++            if header.in_use() && header.size() > HEADER_SIZE + CANARY_SIZE {
++                ranges.push(cursor + HEADER_SIZE..cursor + header.size() - CANARY_SIZE);
++            }
++            cursor += header.size();
++        }
++
++        Ok(ranges)
++    }
++
+     pub fn is_allocated(core: &ArmCore, base_address: u32, base_size: u32, address: u32, size: u32) -> Result<bool> {
+         let Some(header_address) = address.checked_sub(size_of::<ListAllocationHeader>() as u32) else {
+             return Ok(false);
+diff --git a/wie-core-arm/src/core.rs b/wie-core-arm/src/core.rs
+index dbcf88d..ca2487f 100644
+--- a/wie-core-arm/src/core.rs
++++ b/wie-core-arm/src/core.rs
+@@ -5,6 +5,7 @@ use bytemuck::cast_slice;
+ use spin::Mutex;
+ 
+ use wie_backend::{Options, ProfileCallback, ProfileSample, YieldFuture};
++use wie_backend::GuestMemory;
+ use wie_util::{ByteRead, ByteWrite, Result, WieError, read_generic, write_generic};
+ 
+ use crate::{
+@@ -23,6 +24,7 @@ const SVC_STUB_SIZE: u32 = 16;
+ const INSTRUCTIONS_PER_YIELD: u32 = 10_000;
+ pub const RUN_FUNCTION_LR: u32 = 0x7f000000;
+ pub const HEAP_BASE: u32 = 0x40000000;
++const DATA_RANGE_STEP: u32 = 0x1000;
+ pub const HEAP_SIZE: u32 = 0x10000000;
+ 
+ /// Limit on stack frames recorded per sample. Bounds memory and protects
+@@ -785,6 +787,28 @@ impl ByteWrite for ArmCore {
+     }
+ }
+ 
++impl GuestMemory for ArmCore {
++    fn data_ranges(&self) -> Result<Vec<Range<u32>>> {
++        // A title's image is loaded below the heap; what is mapped above it belongs to the runtime.
++        let mut ranges: Vec<Range<u32>> = Vec::new();
++        {
++            let inner = self.inner.lock();
++            for page in (0..HEAP_BASE).step_by(DATA_RANGE_STEP as usize) {
++                if !inner.engine.is_mapped(page, 1) {
++                    continue;
++                }
++                match ranges.last_mut() {
++                    Some(last) if last.end == page => last.end += DATA_RANGE_STEP,
++                    _ => ranges.push(page..page + DATA_RANGE_STEP),
++                }
++            }
++        }
++        ranges.extend(Allocator::used_ranges(self)?);
++
++        Ok(ranges)
++    }
++}
++
+ pub trait RunFunctionResult<R> {
+     fn get(core: &ArmCore) -> R;
+ }
+diff --git a/wie-j2me/src/emulator.rs b/wie-j2me/src/emulator.rs
+index 50df83d..4c4a7d1 100644
+--- a/wie-j2me/src/emulator.rs
++++ b/wie-j2me/src/emulator.rs
+@@ -122,6 +122,7 @@ impl J2MESuite {
+ 
+ pub struct J2MEEmulator {
+     system: System,
++    heap: wie_jvm_support::RustJavaHeap,
+ }
+ 
+ impl J2MEEmulator {
+@@ -153,6 +154,8 @@ impl J2MEEmulator {
+         let phone_number = options.phone_number.unwrap_or_else(|| DEFAULT_PHONE_NUMBER.into());
+         let encoding = options.j2me_encoding.unwrap_or_else(|| "ISO-8859-1".into());
+ 
++        let heap = wie_jvm_support::RustJavaHeap::default();
++        let heap_clone = heap.clone();
+         system.spawn(async move || {
+             Self::do_start(
+                 &system_clone,
+@@ -161,12 +164,11 @@ impl J2MEEmulator {
+                 descriptor.properties,
+                 descriptor.main_class_name,
+                 &phone_number,
+-                &encoding,
+-            )
++                &encoding, &heap_clone)
+             .await
+         });
+ 
+-        Ok(J2MEEmulator { system })
++        Ok(J2MEEmulator { system, heap })
+     }
+ 
+     #[tracing::instrument(name = "start", skip_all)]
+@@ -177,8 +179,7 @@ impl J2MEEmulator {
+         properties: BTreeMap<String, String>,
+         main_class_name: String,
+         phone_number: &str,
+-        encoding: &str,
+-    ) -> Result<()> {
++        encoding: &str, heap: &wie_jvm_support::RustJavaHeap) -> Result<()> {
+         let properties = properties
+             .into_iter()
+             .map(|(k, v)| (format!("wie.appProperty.{k}"), v))
+@@ -199,6 +200,7 @@ impl J2MEEmulator {
+ 
+         let protos = [wie_midp::get_protos().into(), vendor_protos, wie_m3g::get_protos().into()];
+         let jvm = JvmSupport::new_jvm(system, Some(&jar_filename), Box::new(protos), &properties, RustJavaJvmImplementation).await?;
++        heap.attach(&jvm);
+         if let Err(error) = Canvas::set_key_codes(
+             &jvm,
+             [
+@@ -250,6 +252,10 @@ impl Emulator for J2MEEmulator {
+         false
+     }
+ 
++    fn java_heap(&self) -> Option<&dyn wie_backend::JavaHeap> {
++        Some(&self.heap)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }
+diff --git a/wie-jvm-support/src/heap.rs b/wie-jvm-support/src/heap.rs
+new file mode 100644
+index 0000000..c8fbf4e
+--- /dev/null
++++ b/wie-jvm-support/src/heap.rs
+@@ -0,0 +1,228 @@
++use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
++
++use jvm::{ClassDefinition, ClassInstance, Field, JavaValue, Jvm};
++use jvm_types::FieldAccessFlags;
++
++use wie_backend::{HeapSlot, JavaHeap};
++use wie_util::{Result, WieError};
++
++/// The heap of a RustJava VM, read and written through the VM's own objects and classes. An
++/// emulator holds one from its start and attaches the VM once the title's VM is up; clones share it.
++#[derive(Clone, Default)]
++pub struct RustJavaHeap {
++    jvm: Arc<spin::Mutex<Option<Jvm>>>,
++}
++
++impl RustJavaHeap {
++    pub fn attach(&self, jvm: &Jvm) {
++        *self.jvm.lock() = Some(jvm.clone());
++    }
++
++    fn jvm(&self) -> Option<Jvm> {
++        self.jvm.lock().clone()
++    }
++
++    /// The integer fields of `definition` that `is_static` selects, in declaration order.
++    fn integer_fields(definition: &dyn ClassDefinition, is_static: bool) -> Vec<(Arc<dyn Field>, u8)> {
++        definition
++            .fields()
++            .into_iter()
++            .filter(|field| field.access_flags().contains(FieldAccessFlags::STATIC) == is_static)
++            .filter_map(|field| {
++                let descriptor = *field.descriptor().as_bytes().first()?;
++                is_integer(descriptor).then_some((field, descriptor))
++            })
++            .collect()
++    }
++
++    /// The integer instance fields of `instance`, from its own class up to `java/lang/Object`.
++    fn instance_fields(jvm: &Jvm, instance: &dyn ClassInstance) -> Vec<(Arc<dyn Field>, u8)> {
++        let mut fields = Vec::new();
++        let mut definition = Some(instance.class_definition());
++        while let Some(current) = definition {
++            fields.extend(Self::integer_fields(&*current, false));
++            definition = current
++                .super_class_name()
++                .and_then(|name| jvm.get_class(&name))
++                .map(|class| class.definition);
++        }
++
++        fields
++    }
++
++    /// The position of the object with `identity` in `objects`, which are in identity order.
++    fn object(objects: &[Arc<dyn ClassInstance>], identity: usize) -> Option<usize> {
++        objects.binary_search_by_key(&identity, |object| object.identity()).ok()
++    }
++
++    fn get(jvm: &Jvm, objects: &[Arc<dyn ClassInstance>], slot: &HeapSlot) -> Result<Option<i64>> {
++        let value = match slot {
++            HeapSlot::Static { class, index } => {
++                let Some(class) = jvm.get_class(class) else { return Ok(None) };
++                let fields = Self::integer_fields(&*class.definition, true);
++                let Some((field, _)) = fields.get(*index as usize) else {
++                    return Ok(None);
++                };
++                class.definition.get_static_field(&**field).map_err(java_error)?
++            }
++            HeapSlot::Object { identity, index } => {
++                let Some(position) = Self::object(objects, *identity) else {
++                    return Ok(None);
++                };
++                let object = &objects[position];
++                if let Some(array) = object.as_array_instance() {
++                    if *index as usize >= array.length() {
++                        return Ok(None);
++                    }
++                    array.load(*index as usize, 1).map_err(java_error)?.remove(0)
++                } else {
++                    let fields = Self::instance_fields(jvm, &**object);
++                    let Some((field, _)) = fields.get(*index as usize) else {
++                        return Ok(None);
++                    };
++                    object.get_field(&**field).map_err(java_error)?
++                }
++            }
++        };
++
++        Ok(integer(&value).map(|(_, value)| value))
++    }
++}
++
++impl JavaHeap for RustJavaHeap {
++    fn visit_integers(&self, visit: &mut dyn FnMut(HeapSlot, u8, i64)) -> Result<()> {
++        let Some(jvm) = self.jvm() else { return Ok(()) };
++        for name in jvm.class_names() {
++            let Some(class) = jvm.get_class(&name) else { continue };
++            for (index, (field, descriptor)) in Self::integer_fields(&*class.definition, true).into_iter().enumerate() {
++                let value = class.definition.get_static_field(&*field).map_err(java_error)?;
++                if let Some((_, value)) = integer(&value) {
++                    visit(
++                        HeapSlot::Static {
++                            class: name.clone(),
++                            index: index as u32,
++                        },
++                        descriptor,
++                        value,
++                    );
++                }
++            }
++        }
++
++        for object in jvm.heap_objects() {
++            let identity = object.identity();
++            if let Some(array) = object.as_array_instance() {
++                for (index, value) in array.load(0, array.length()).map_err(java_error)?.iter().enumerate() {
++                    // An array holds one element type, so one non-integer element skips it whole.
++                    let Some((descriptor, value)) = integer(value) else { break };
++                    visit(
++                        HeapSlot::Object {
++                            identity,
++                            index: index as u32,
++                        },
++                        descriptor,
++                        value,
++                    );
++                }
++            } else {
++                for (index, (field, descriptor)) in Self::instance_fields(&jvm, &*object).into_iter().enumerate() {
++                    if let Some((_, value)) = integer(&object.get_field(&*field).map_err(java_error)?) {
++                        visit(
++                            HeapSlot::Object {
++                                identity,
++                                index: index as u32,
++                            },
++                            descriptor,
++                            value,
++                        );
++                    }
++                }
++            }
++        }
++
++        Ok(())
++    }
++
++    fn get_integers(&self, slots: &[HeapSlot]) -> Result<Vec<Option<i64>>> {
++        let Some(jvm) = self.jvm() else { return Ok(vec![None; slots.len()]) };
++        let objects = jvm.heap_objects();
++
++        slots.iter().map(|slot| Self::get(&jvm, &objects, slot)).collect()
++    }
++
++    fn put_integer(&self, slot: &HeapSlot, value: i64) -> Result<bool> {
++        let Some(jvm) = self.jvm() else { return Ok(false) };
++        match slot {
++            HeapSlot::Static { class, index } => {
++                let Some(class) = jvm.get_class(class) else { return Ok(false) };
++                let fields = Self::integer_fields(&*class.definition, true);
++                let Some((field, descriptor)) = fields.get(*index as usize) else {
++                    return Ok(false);
++                };
++                class
++                    .definition
++                    .put_static_field(&**field, java_value(*descriptor, value))
++                    .map_err(java_error)?;
++            }
++            HeapSlot::Object { identity, index } => {
++                let objects = jvm.heap_objects();
++                let Some(position) = Self::object(&objects, *identity) else {
++                    return Ok(false);
++                };
++                let object = objects[position].clone();
++                if let Some(array) = object.as_array_instance() {
++                    if *index as usize >= array.length() {
++                        return Ok(false);
++                    }
++                    let Some((descriptor, _)) = integer(&array.load(*index as usize, 1).map_err(java_error)?[0]) else {
++                        return Ok(false);
++                    };
++                    array
++                        .store(*index as usize, Box::new([java_value(descriptor, value)]))
++                        .map_err(java_error)?;
++                } else {
++                    let fields = Self::instance_fields(&jvm, &*object);
++                    let Some((field, descriptor)) = fields.get(*index as usize) else {
++                        return Ok(false);
++                    };
++                    object.put_field(&**field, java_value(*descriptor, value)).map_err(java_error)?;
++                }
++            }
++        }
++
++        Ok(true)
++    }
++}
++
++fn is_integer(descriptor: u8) -> bool {
++    matches!(descriptor, b'Z' | b'B' | b'C' | b'S' | b'I' | b'J')
++}
++
++/// The descriptor character and value of an integer.
++fn integer(value: &JavaValue) -> Option<(u8, i64)> {
++    Some(match value {
++        JavaValue::Boolean(x) => (b'Z', i64::from(*x)),
++        JavaValue::Byte(x) => (b'B', i64::from(*x)),
++        JavaValue::Char(x) => (b'C', i64::from(*x)),
++        JavaValue::Short(x) => (b'S', i64::from(*x)),
++        JavaValue::Int(x) => (b'I', i64::from(*x)),
++        JavaValue::Long(x) => (b'J', *x),
++        _ => return None,
++    })
++}
++
++fn java_value(descriptor: u8, value: i64) -> JavaValue {
++    match descriptor {
++        b'Z' => JavaValue::Boolean(value != 0),
++        b'B' => JavaValue::Byte(value as i8),
++        b'C' => JavaValue::Char(value as u16),
++        b'S' => JavaValue::Short(value as i16),
++        b'J' => JavaValue::Long(value),
++        _ => JavaValue::Int(value as i32),
++    }
++}
++
++fn java_error(error: jvm::JavaError) -> WieError {
++    WieError::FatalError(alloc::format!("{error:?}"))
++}
++
+diff --git a/wie-jvm-support/src/lib.rs b/wie-jvm-support/src/lib.rs
+index a394e4c..227b249 100644
+--- a/wie-jvm-support/src/lib.rs
++++ b/wie-jvm-support/src/lib.rs
+@@ -1,6 +1,7 @@
+ #![no_std]
+ extern crate alloc;
+ 
++mod heap;
+ mod context;
+ mod jvm_implementation;
+ pub mod native;
+@@ -17,6 +18,7 @@ use rustjava_runtime::Runtime;
+ use wie_backend::System;
+ use wie_util::{Result, WieError};
+ 
++pub use heap::RustJavaHeap;
+ pub use context::{WieJavaClassProto, WieJvmContext};
+ pub use jvm_implementation::{JvmImplementation, RustJavaJvmImplementation};
+ use runtime::JvmRuntime;
+diff --git a/wie-ktf/src/emulator.rs b/wie-ktf/src/emulator.rs
+index fe5a647..1c50ec7 100644
+--- a/wie-ktf/src/emulator.rs
++++ b/wie-ktf/src/emulator.rs
+@@ -204,6 +204,10 @@ impl Emulator for KtfEmulator {
+         self.core.is_preparing()
+     }
+ 
++    fn memory(&mut self) -> Option<&mut dyn wie_backend::GuestMemory> {
++        Some(&mut self.core)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }
+diff --git a/wie-lgt/src/emulator.rs b/wie-lgt/src/emulator.rs
+index 292ca5d..20ca605 100644
+--- a/wie-lgt/src/emulator.rs
++++ b/wie-lgt/src/emulator.rs
+@@ -206,6 +206,10 @@ impl Emulator for LgtEmulator {
+         self.core.is_preparing()
+     }
+ 
++    fn memory(&mut self) -> Option<&mut dyn wie_backend::GuestMemory> {
++        Some(&mut self.core)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }
+diff --git a/wie-skt/src/emulator.rs b/wie-skt/src/emulator.rs
+index 6566628..6b3a69c 100644
+--- a/wie-skt/src/emulator.rs
++++ b/wie-skt/src/emulator.rs
+@@ -23,6 +23,7 @@ use crate::archive::wmr_icon;
+ 
+ pub struct SktEmulator {
+     system: System,
++    heap: wie_jvm_support::RustJavaHeap,
+ }
+ 
+ impl SktEmulator {
+@@ -127,9 +128,11 @@ impl SktEmulator {
+         let jar_filename_clone = jar_filename.to_owned();
+         let phone_number = options.phone_number.unwrap_or_else(|| DEFAULT_PHONE_NUMBER.into());
+ 
+-        system.spawn(async move || Self::do_start(&system_clone, jar_filename_clone, properties, main_class_name, &phone_number).await);
++        let heap = wie_jvm_support::RustJavaHeap::default();
++        let heap_clone = heap.clone();
++        system.spawn(async move || Self::do_start(&system_clone, jar_filename_clone, properties, main_class_name, &phone_number, &heap_clone).await);
+ 
+-        Ok(Self { system })
++        Ok(Self { system, heap })
+     }
+ 
+     #[tracing::instrument(name = "start", skip_all)]
+@@ -138,8 +141,7 @@ impl SktEmulator {
+         jar_filename: String,
+         properties: BTreeMap<String, String>,
+         main_class_name: Option<String>,
+-        phone_number: &str,
+-    ) -> Result<()> {
++        phone_number: &str, heap: &wie_jvm_support::RustJavaHeap) -> Result<()> {
+         let screen = system.platform().screen();
+         let lcd_pixel = format!("{:03}{:03}", screen.width(), screen.height());
+         let system_properties = [
+@@ -172,6 +174,7 @@ impl SktEmulator {
+             wie_wipi_java::get_protos().into(),
+         ];
+         let jvm = JvmSupport::new_jvm(system, Some(&jar_filename), Box::new(protos), &properties, RustJavaJvmImplementation).await?;
++        heap.attach(&jvm);
+ 
+         let main_class_name = if let Some(x) = main_class_name {
+             x.replace('.', "/")
+@@ -208,6 +211,10 @@ impl Emulator for SktEmulator {
+         false
+     }
+ 
++    fn java_heap(&self) -> Option<&dyn wie_backend::JavaHeap> {
++        Some(&self.heap)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }

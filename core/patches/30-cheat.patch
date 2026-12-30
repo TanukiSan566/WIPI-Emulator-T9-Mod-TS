@@ -1,0 +1,382 @@
+diff --git a/wie-core-arm/src/allocator.rs b/wie-core-arm/src/allocator.rs
+index 6ea60e5244c002f9beb3b5945c976f45a7f6a92b..6e8d387fa3d6bd5f006e22e392a50a36758d0c23 100644
+--- a/wie-core-arm/src/allocator.rs
++++ b/wie-core-arm/src/allocator.rs
+@@ -1,3 +1,5 @@
++use alloc::vec::Vec;
++use core::ops::Range;
+ mod bucket;
+ mod list;
+ 
+@@ -46,6 +48,14 @@ impl Allocator {
+         }
+     }
+ 
++    /// Ranges of the heap the guest currently holds, in address order.
++    pub fn used_ranges(core: &ArmCore) -> Result<Vec<Range<u32>>> {
++        let mut ranges = ListAllocator::used_ranges(core, HEAP_BASE, HEAP_SIZE / 2)?;
++        ranges.extend(BucketAllocator::used_ranges(core, HEAP_BASE + HEAP_SIZE / 2)?);
++
++        Ok(ranges)
++    }
++
+     pub fn is_allocated(core: &ArmCore, address: u32, size: u32) -> Result<bool> {
+         if (HEAP_BASE..HEAP_BASE + HEAP_SIZE / 2).contains(&address) {
+             ListAllocator::is_allocated(core, HEAP_BASE, HEAP_SIZE / 2, address, size)
+diff --git a/wie-core-arm/src/allocator/bucket.rs b/wie-core-arm/src/allocator/bucket.rs
+index f7f9ead6cd5978da6557cd4c60b97b24bd284143..b7951ac4b5784a09d165fcbbdf72295c6647b524 100644
+--- a/wie-core-arm/src/allocator/bucket.rs
++++ b/wie-core-arm/src/allocator/bucket.rs
+@@ -1,3 +1,5 @@
++use alloc::vec::Vec;
++use core::ops::Range;
+ use alloc::vec;
+ 
+ use wie_util::{ByteRead, ByteWrite, Result, WieError};
+@@ -113,6 +115,29 @@ impl BucketAllocator {
+         Ok(())
+     }
+ 
++    /// Ranges covered by allocated slots, in address order. Neighbouring slots share a range.
++    pub fn used_ranges(core: &ArmCore, base_address: u32) -> Result<Vec<Range<u32>>> {
++        let mut ranges: Vec<Range<u32>> = Vec::new();
++        for (i, &(slot_size, _)) in BUCKETS.iter().enumerate() {
++            let header_address = base_address + region_offset(i) as u32;
++            let mut header = vec![0u8; header_length(i)];
++            core.read_bytes(header_address, &mut header)?;
++            let slots = header_address + header.len() as u32;
++
++            for (index, byte) in header.iter().enumerate().filter(|&(_, &byte)| byte != 0xff) {
++                for bit in (0..8).filter(|bit| byte & (1 << bit) == 0) {
++                    let start = slots + (index as u32 * 8 + bit) * slot_size as u32;
++                    match ranges.last_mut() {
++                        Some(last) if last.end == start => last.end += slot_size as u32,
++                        _ => ranges.push(start..start + slot_size as u32),
++                    }
++                }
++            }
++        }
++
++        Ok(ranges)
++    }
++
+     pub fn is_allocated(core: &ArmCore, base_address: u32, address: u32, size: u32) -> Result<bool> {
+         let Some((header_address, bit)) = Self::slot_bit(base_address, address, size) else {
+             return Ok(false);
+diff --git a/wie-core-arm/src/allocator/list.rs b/wie-core-arm/src/allocator/list.rs
+index 79371087d8b0f6d1193970f358a48c48f34dcc3e..d5188dc0a48374ce2fb195c4697972d056866a3d 100644
+--- a/wie-core-arm/src/allocator/list.rs
++++ b/wie-core-arm/src/allocator/list.rs
+@@ -1,3 +1,5 @@
++use alloc::vec::Vec;
++use core::ops::Range;
+ use alloc::format;
+ use core::mem::size_of;
+ 
+@@ -32,6 +34,15 @@ impl ListAllocationHeader {
+ const CANARY_SIZE: u32 = 4;
+ const CANARY_VALUE: u32 = 0xDEADBEEF;
+ 
++const HEADER_SIZE: u32 = size_of::<ListAllocationHeader>() as u32;
++
++// Every well-formed block size is a multiple of 4 (a 4-byte header plus 4-aligned
++// payload plus a 4-byte canary), non-zero, and stays within the heap. A header that
++// violates this has been scribbled over by a guest buffer overflow.
++fn is_plausible_size(cursor: u32, size: u32, end: u32) -> bool {
++    size >= HEADER_SIZE && size.is_multiple_of(4) && cursor.checked_add(size).is_some_and(|block_end| block_end <= end)
++}
++
+ pub struct ListAllocator;
+ 
+ impl ListAllocator {
+@@ -96,6 +107,25 @@ impl ListAllocator {
+         Ok(())
+     }
+ 
++    /// Payload ranges of the blocks in use, in address order.
++    pub fn used_ranges(core: &ArmCore, base_address: u32, base_size: u32) -> Result<Vec<Range<u32>>> {
++        let end = base_address + base_size;
++        let mut cursor = base_address;
++        let mut ranges = Vec::new();
++        while cursor < end {
++            let header: ListAllocationHeader = read_generic(core, cursor)?;
++            if !is_plausible_size(cursor, header.size(), end) {
++                break;
++            }
++            if header.in_use() && header.size() > HEADER_SIZE + CANARY_SIZE {
++                ranges.push(cursor + HEADER_SIZE..cursor + header.size() - CANARY_SIZE);
++            }
++            cursor += header.size();
++        }
++
++        Ok(ranges)
++    }
++
+     pub fn is_allocated(core: &ArmCore, base_address: u32, base_size: u32, address: u32, size: u32) -> Result<bool> {
+         let Some(header_address) = address.checked_sub(size_of::<ListAllocationHeader>() as u32) else {
+             return Ok(false);
+diff --git a/wie-core-arm/src/core.rs b/wie-core-arm/src/core.rs
+index aba9d98c01ea25f553aca908905e35cd466578b1..a7d46857b26a673e0dca295fece638386b386c52 100644
+--- a/wie-core-arm/src/core.rs
++++ b/wie-core-arm/src/core.rs
+@@ -6,6 +6,7 @@ use miniz_oxide::deflate::{CompressionLevel, compress_to_vec_zlib};
+ use spin::Mutex;
+ 
+ use wie_backend::{Options, ProfileCallback, ProfileSample, StateDump, YieldFuture};
++use wie_backend::GuestMemory;
+ use wie_util::{ByteRead, ByteWrite, Result, WieError, read_generic, write_generic};
+ 
+ use crate::{
+@@ -25,6 +26,7 @@ const SVC_STUB_SIZE: u32 = 16;
+ const INSTRUCTIONS_PER_YIELD: u32 = 10_000;
+ pub const RUN_FUNCTION_LR: u32 = 0x7f000000;
+ pub const HEAP_BASE: u32 = 0x40000000;
++const DATA_RANGE_STEP: u32 = 0x1000;
+ pub const HEAP_SIZE: u32 = 0x10000000;
+ 
+ /// Limit on stack frames recorded per sample. Bounds memory and protects
+@@ -95,6 +97,10 @@ impl ArmCore {
+ 
+         engine.mem_map(FUNCTIONS_BASE, FUNCTIONS_SIZE);
+         engine.mem_map(GLOBAL_DATA_BASE, 0x4000);
++        // Real handsets have no memory protection at address 0: a read of *NULL just returns whatever is there. Some titles rely on
++        // that (Demon Hunter KTF asks its own malloc for 0 bytes, gets NULL, reads *NULL and then skips an empty loop), so keep one
++        // zero-filled page mapped there instead of failing with "Invalid memory access; address: 0".
++        engine.mem_map(0, 0x1000);
+ 
+         let profile = profile.map(|callback| ProfileState {
+             samples: BTreeMap::new(),
+@@ -626,15 +632,33 @@ impl ArmCore {
+ 
+     fn dump_reg_stack(&self) -> String {
+         let image_base = self.inner.lock().image_base;
++        let context = self.save_context();
++        // Game binaries are not attached to bug reports, so include the machine code around the fault and its caller.
++        let code = format!("{}{}", self.dump_code("PC", context.pc), self.dump_code("LR", context.lr));
+         format!(
+-            "\n{}\nPossible call stack:\n{}\nStack:\n{}\nPointed memory:\n{}",
+-            self.save_context(),
++            "\n{}\nPossible call stack:\n{}\nStack:\n{}\nPointed memory:\n{}\nCode:\n{code}",
++            context,
+             self.dump_call_stack(image_base),
+             self.dump_stack(),
+             self.dump_pointed_memory(image_base)
+         )
+     }
+ 
++    /// Hex of the 64 bytes before and 16 bytes after `address` (Thumb bit ignored); empty for unmapped or null addresses.
++    fn dump_code(&self, name: &str, address: u32) -> String {
++        let address = address & !1;
++        if address < 0x1000 {
++            return String::new();
++        }
++        let start = address.saturating_sub(64);
++        let mut bytes = [0u8; 80];
++        if self.read_bytes(start, &mut bytes).is_err() {
++            return String::new();
++        }
++        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
++        format!("{name} {address:#x} (from {start:#x}): {hex}\n")
++    }
++
+     pub fn restore_context(&mut self, context: &ArmCoreContext) {
+         context.restore(&mut *self.inner.lock().engine);
+     }
+@@ -841,6 +865,28 @@ impl ByteWrite for ArmCore {
+     }
+ }
+ 
++impl GuestMemory for ArmCore {
++    fn data_ranges(&self) -> Result<Vec<Range<u32>>> {
++        // A title's image is loaded below the heap; what is mapped above it belongs to the runtime.
++        let mut ranges: Vec<Range<u32>> = Vec::new();
++        {
++            let mapped = self.inner.lock().engine.mapped_ranges();
++            for page in (0..HEAP_BASE).step_by(DATA_RANGE_STEP as usize) {
++                if !mapped.iter().any(|range| range.contains(&u64::from(page))) {
++                    continue;
++                }
++                match ranges.last_mut() {
++                    Some(last) if last.end == page => last.end += DATA_RANGE_STEP,
++                    _ => ranges.push(page..page + DATA_RANGE_STEP),
++                }
++            }
++        }
++        ranges.extend(Allocator::used_ranges(self)?);
++
++        Ok(ranges)
++    }
++}
++
+ pub trait RunFunctionResult<R> {
+     fn get(core: &ArmCore) -> R;
+ }
+diff --git a/wie-j2me/src/emulator.rs b/wie-j2me/src/emulator.rs
+index 50dac70b31bc2f0116a623b195aab7a9625d3107..06f1d3befd80eac6d45d3bc6e709fb4b3fb87925 100644
+--- a/wie-j2me/src/emulator.rs
++++ b/wie-j2me/src/emulator.rs
+@@ -125,6 +125,7 @@ impl J2MESuite {
+ pub struct J2MEEmulator {
+     system: System,
+     jar_filename: String,
++    heap: wie_jvm_support::RustJavaHeap,
+ }
+ 
+ impl J2MEEmulator {
+@@ -157,6 +158,8 @@ impl J2MEEmulator {
+         let phone_number = options.phone_number.unwrap_or_else(|| DEFAULT_PHONE_NUMBER.into());
+         let encoding = options.j2me_encoding.unwrap_or_else(|| "ISO-8859-1".into());
+ 
++        let heap = wie_jvm_support::RustJavaHeap::default();
++        let heap_clone = heap.clone();
+         system.spawn(async move || {
+             Self::do_start(
+                 &system_clone,
+@@ -166,11 +169,12 @@ impl J2MEEmulator {
+                 &phone_number,
+                 &encoding,
+                 options.j2me_keypad,
++                &heap_clone,
+             )
+             .await
+         });
+ 
+-        Ok(J2MEEmulator { system, jar_filename })
++        Ok(J2MEEmulator { system, jar_filename, heap })
+     }
+ 
+     #[tracing::instrument(name = "start", skip_all)]
+@@ -182,6 +186,7 @@ impl J2MEEmulator {
+         phone_number: &str,
+         encoding: &str,
+         keypad: Option<J2meKeypad>,
++        heap: &wie_jvm_support::RustJavaHeap,
+     ) -> Result<()> {
+         let properties = descriptor
+             .properties
+@@ -204,6 +209,7 @@ impl J2MEEmulator {
+ 
+         let protos = [wie_midp::get_protos().into(), vendor_protos, wie_m3g::get_protos().into()];
+         let jvm = JvmSupport::new_jvm(system, Some(&jar_filename), Box::new(protos), &properties, RustJavaJvmImplementation).await?;
++        heap.attach(&jvm);
+         if let Err(error) = Canvas::set_key_codes(&jvm, key_codes(keypad)).await {
+             return Err(JvmSupport::to_wie_err(&jvm, error).await);
+         }
+@@ -270,6 +276,10 @@ impl Emulator for J2MEEmulator {
+         false
+     }
+ 
++    fn java_heap(&self) -> Option<&dyn wie_backend::JavaHeap> {
++        Some(&self.heap)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }
+diff --git a/wie-jvm-support/src/lib.rs b/wie-jvm-support/src/lib.rs
+index a394e4c1b42666e13f5797e5aab375b700ff2251..227b249eb97b9bce33daf59249d7594d603759ea 100644
+--- a/wie-jvm-support/src/lib.rs
++++ b/wie-jvm-support/src/lib.rs
+@@ -1,6 +1,7 @@
+ #![no_std]
+ extern crate alloc;
+ 
++mod heap;
+ mod context;
+ mod jvm_implementation;
+ pub mod native;
+@@ -17,6 +18,7 @@ use rustjava_runtime::Runtime;
+ use wie_backend::System;
+ use wie_util::{Result, WieError};
+ 
++pub use heap::RustJavaHeap;
+ pub use context::{WieJavaClassProto, WieJvmContext};
+ pub use jvm_implementation::{JvmImplementation, RustJavaJvmImplementation};
+ use runtime::JvmRuntime;
+diff --git a/wie-ktf/src/emulator.rs b/wie-ktf/src/emulator.rs
+index 28619c88e69b5fa1744816e1a8acc3c3e47993f9..abcfbfd1095f0969edc1912b7c81b00f60ef0057 100644
+--- a/wie-ktf/src/emulator.rs
++++ b/wie-ktf/src/emulator.rs
+@@ -211,6 +211,10 @@ impl Emulator for KtfEmulator {
+         self.core.is_preparing()
+     }
+ 
++    fn memory(&mut self) -> Option<&mut dyn wie_backend::GuestMemory> {
++        Some(&mut self.core)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }
+diff --git a/wie-lgt/src/emulator.rs b/wie-lgt/src/emulator.rs
+index 594a2d31b7734ee2da9a1356ad0b48191092c6ea..f49bfe18cfcb8deb577dc6d2a5b9416d10d3ca2a 100644
+--- a/wie-lgt/src/emulator.rs
++++ b/wie-lgt/src/emulator.rs
+@@ -213,6 +213,10 @@ impl Emulator for LgtEmulator {
+         self.core.is_preparing()
+     }
+ 
++    fn memory(&mut self) -> Option<&mut dyn wie_backend::GuestMemory> {
++        Some(&mut self.core)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }
+diff --git a/wie-skt/src/emulator.rs b/wie-skt/src/emulator.rs
+index cc2fdeafa55943e9f9504d6ada7b07d6b8709fd6..3a17398926b6dd0e5ea07a7bc1e1d36dbd760879 100644
+--- a/wie-skt/src/emulator.rs
++++ b/wie-skt/src/emulator.rs
+@@ -24,6 +24,7 @@ use crate::archive::wmr_icon;
+ pub struct SktEmulator {
+     system: System,
+     jar_filename: String,
++    heap: wie_jvm_support::RustJavaHeap,
+ }
+ 
+ impl SktEmulator {
+@@ -128,11 +129,14 @@ impl SktEmulator {
+         let jar_filename_clone = jar_filename.to_owned();
+         let phone_number = options.phone_number.unwrap_or_else(|| DEFAULT_PHONE_NUMBER.into());
+ 
+-        system.spawn(async move || Self::do_start(&system_clone, jar_filename_clone, properties, main_class_name, &phone_number).await);
++        let heap = wie_jvm_support::RustJavaHeap::default();
++        let heap_clone = heap.clone();
++        system.spawn(async move || Self::do_start(&system_clone, jar_filename_clone, properties, main_class_name, &phone_number, &heap_clone).await);
+ 
+         Ok(Self {
+             system,
+             jar_filename: jar_filename.to_owned(),
++            heap,
+         })
+     }
+ 
+@@ -142,8 +146,7 @@ impl SktEmulator {
+         jar_filename: String,
+         properties: BTreeMap<String, String>,
+         main_class_name: Option<String>,
+-        phone_number: &str,
+-    ) -> Result<()> {
++        phone_number: &str, heap: &wie_jvm_support::RustJavaHeap) -> Result<()> {
+         let screen = system.platform().screen();
+         let lcd_pixel = format!("{:03}{:03}", screen.width(), screen.height());
+         let system_properties = [
+@@ -179,6 +182,7 @@ impl SktEmulator {
+             wie_wipi_java::get_protos().into(),
+         ];
+         let jvm = JvmSupport::new_jvm(system, Some(&jar_filename), Box::new(protos), &properties, RustJavaJvmImplementation).await?;
++        heap.attach(&jvm);
+ 
+         let main_class_name = if let Some(x) = main_class_name {
+             x.replace('.', "/")
+@@ -221,6 +225,10 @@ impl Emulator for SktEmulator {
+         false
+     }
+ 
++    fn java_heap(&self) -> Option<&dyn wie_backend::JavaHeap> {
++        Some(&self.heap)
++    }
++
+     fn handle_event(&mut self, event: Event) {
+         self.system.event_queue().push(event)
+     }

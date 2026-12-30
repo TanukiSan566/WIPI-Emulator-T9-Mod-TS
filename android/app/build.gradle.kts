@@ -26,6 +26,8 @@ android {
         targetSdk = 36
         versionCode = 16  // 매 업로드 증가 필요
         versionName = "0.4.3"
+        // 日志头里的构建编号（CI 传入），用来分辨测试包带了哪些补丁
+        buildConfigField("String", "BUILD_ID", "\"${System.getenv("WIPI_BUILD_ID") ?: "local"}\"")
         // AAB는 ABI별로 자동 분할되므로 실기기(arm64-v8a) 슬라이스만 배포됨.
         // x86_64는 에뮬레이터용이라 Play 배포 AAB엔 불필요하지만, 둘 다 넣어도 무방(APK로 뽑을 때 편함).
         ndk {

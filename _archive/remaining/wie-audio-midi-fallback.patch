@@ -1,0 +1,254 @@
+diff --git a/wie-backend/src/system/audio.rs b/wie-backend/src/system/audio.rs
+index 4f53d51c..0fe073b8 100644
+--- a/wie-backend/src/system/audio.rs
++++ b/wie-backend/src/system/audio.rs
+@@ -31,7 +31,22 @@ impl Audio {
+ 
+     pub fn load_smaf(&mut self, data: &[u8]) -> Result<AudioHandle, AudioError> {
+         let audio_handle = self.last_audio_handle;
+-        let sequence = Arc::new(convert_smaf_events(parse_smaf(data)));
++        let mut events = parse_smaf(data);
++        let mut kind = "smaf";
++        if events.is_empty() {
++            // 游戏有时直接给标准 MIDI（MThd），SMAF 解析器遇到就静默返回空，结果是没声音；这里补一个回退
++            if let Some(midi) = parse_standard_midi(data) {
++                events = midi;
++                kind = "midi";
++            }
++        }
++        let head_len = data.len().min(8);
++        if events.is_empty() {
++            tracing::warn!("audio: unsupported or empty sound data, len={} head={:02x?} (no sound will play)", data.len(), &data[..head_len]);
++        } else {
++            tracing::info!("audio: loaded {kind} len={} head={:02x?} events={}", data.len(), &data[..head_len], events.len());
++        }
++        let sequence = Arc::new(convert_smaf_events(events));
+ 
+         self.last_audio_handle += 1;
+         self.files.insert(audio_handle, sequence);
+@@ -107,6 +122,157 @@ impl Audio {
+     }
+ }
+ 
++/// 最小的标准 MIDI 文件（SMF format 0/1）解析器，输出和 SMAF 解析器同样的事件，时间换算成毫秒。
++/// 只处理音符、音色、控制器、弯音和速度；SysEx 和其他元事件忽略。SMPTE 时间基准不支持。
++fn parse_standard_midi(data: &[u8]) -> Option<Vec<(usize, SmafEvent)>> {
++    const MAX_EVENTS: usize = 400_000;
++
++    // 允许文件头前有少量包装字节
++    let start = data.windows(4).take(64).position(|w| w == b"MThd")?;
++    let d = &data[start..];
++    if d.len() < 14 {
++        return None;
++    }
++    let header_len = u32::from_be_bytes([d[4], d[5], d[6], d[7]]) as usize;
++    let division = u16::from_be_bytes([d[12], d[13]]);
++    if division == 0 || division & 0x8000 != 0 {
++        return None;
++    }
++    let mut pos = 8usize.checked_add(header_len.max(6))?;
++
++    // (tick, 序号, 事件)；tempo 单独记录
++    let mut raw: Vec<(u64, usize, SmafEvent)> = Vec::new();
++    let mut tempos: Vec<(u64, u32)> = Vec::new();
++    let mut last_tick = 0u64;
++
++    while pos + 8 <= d.len() {
++        let id = &d[pos..pos + 4];
++        let len = u32::from_be_bytes([d[pos + 4], d[pos + 5], d[pos + 6], d[pos + 7]]) as usize;
++        let body_start = pos + 8;
++        let body_end = body_start.saturating_add(len).min(d.len());
++        pos = body_start.saturating_add(len);
++        if id != b"MTrk" {
++            continue;
++        }
++
++        let t = &d[body_start..body_end];
++        let mut i = 0usize;
++        let mut tick = 0u64;
++        let mut running = 0u8;
++
++        let read_vlq = |i: &mut usize| -> Option<u32> {
++            let mut v = 0u32;
++            for _ in 0..4 {
++                let b = *t.get(*i)?;
++                *i += 1;
++                v = (v << 7) | (b & 0x7f) as u32;
++                if b & 0x80 == 0 {
++                    return Some(v);
++                }
++            }
++            None
++        };
++
++        while i < t.len() && raw.len() < MAX_EVENTS {
++            let Some(delta) = read_vlq(&mut i) else { break };
++            tick += delta as u64;
++            let Some(&first) = t.get(i) else { break };
++
++            let status = if first & 0x80 != 0 {
++                i += 1;
++                if first < 0xf0 {
++                    running = first;
++                }
++                first
++            } else {
++                if running == 0 {
++                    break;
++                }
++                running
++            };
++
++            match status {
++                0xff => {
++                    let Some(&meta) = t.get(i) else { break };
++                    i += 1;
++                    let Some(mlen) = read_vlq(&mut i) else { break };
++                    let mlen = mlen as usize;
++                    if i + mlen > t.len() {
++                        break;
++                    }
++                    if meta == 0x51 && mlen == 3 {
++                        let us = ((t[i] as u32) << 16) | ((t[i + 1] as u32) << 8) | t[i + 2] as u32;
++                        if us > 0 {
++                            tempos.push((tick, us));
++                        }
++                    }
++                    i += mlen;
++                    if meta == 0x2f {
++                        break;
++                    }
++                }
++                0xf0 | 0xf7 => {
++                    let Some(slen) = read_vlq(&mut i) else { break };
++                    i += slen as usize;
++                }
++                _ => {
++                    let kind = status & 0xf0;
++                    let channel = status & 0x0f;
++                    let need = if kind == 0xc0 || kind == 0xd0 { 1 } else { 2 };
++                    if i + need > t.len() {
++                        break;
++                    }
++                    let a = t[i] & 0x7f;
++                    let b = if need == 2 { t[i + 1] & 0x7f } else { 0 };
++                    i += need;
++                    let event = match kind {
++                        0x80 => Some(SmafEvent::MidiNoteOff { channel, note: a, velocity: b }),
++                        0x90 if b == 0 => Some(SmafEvent::MidiNoteOff { channel, note: a, velocity: 0 }),
++                        0x90 => Some(SmafEvent::MidiNoteOn { channel, note: a, velocity: b }),
++                        0xb0 => Some(SmafEvent::MidiControlChange { channel, control: a, value: b }),
++                        0xc0 => Some(SmafEvent::MidiProgramChange { channel, program: a }),
++                        0xe0 => Some(SmafEvent::MidiPitchBend { channel, value: (a as u16) | ((b as u16) << 7) }),
++                        _ => None,
++                    };
++                    if let Some(event) = event {
++                        let n = raw.len();
++                        raw.push((tick, n, event));
++                    }
++                }
++            }
++        }
++        last_tick = last_tick.max(tick);
++    }
++
++    if raw.is_empty() {
++        return None;
++    }
++
++    tempos.sort_by_key(|x| x.0);
++    raw.sort_by_key(|x| (x.0, x.1));
++
++    // tick -> 毫秒：按速度表分段累加（微秒），默认 120 BPM
++    let ticks_to_ms = |target: u64| -> usize {
++        let mut us: u128 = 0;
++        let mut prev_tick = 0u64;
++        let mut tempo = 500_000u128;
++        for &(t_tick, t_us) in &tempos {
++            if t_tick >= target {
++                break;
++            }
++            us += (t_tick - prev_tick) as u128 * tempo / division as u128;
++            prev_tick = t_tick;
++            tempo = t_us as u128;
++        }
++        us += (target - prev_tick) as u128 * tempo / division as u128;
++        (us / 1000) as usize
++    };
++
++    let mut result: Vec<(usize, SmafEvent)> = raw.into_iter().map(|(tick, _, event)| (ticks_to_ms(tick), event)).collect();
++    result.push((ticks_to_ms(last_tick), SmafEvent::End));
++    Some(result)
++}
++
+ fn convert_smaf_events(events: Vec<(usize, SmafEvent)>) -> AudioSequence {
+     // 길이 = 마지막 이벤트 시각, 단 Wave는 재생이 끝나는 시각까지 (PCM만 있는 효과음의 길이가 0이 되지 않게)
+     let duration = events
+@@ -196,6 +362,35 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn standard_midi_is_a_fallback_when_smaf_fails() {
++        // format 0, 96 ticks/qn, tempo 500000us (=96 ticks per 500ms), program change, note on/off with running status
++        let mut f: Vec<u8> = Vec::new();
++        f.extend_from_slice(b"MThd");
++        f.extend_from_slice(&[0, 0, 0, 6, 0, 0, 0, 1, 0, 96]);
++        let track: Vec<u8> = vec![
++            0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20, // tempo
++            0x00, 0xc0, 0x05, // program change
++            0x00, 0x90, 60, 100, // note on
++            0x60, 60, 0, // running status note on vel 0 = off, after 96 ticks
++            0x00, 0xff, 0x2f, 0x00,
++        ];
++        f.extend_from_slice(b"MTrk");
++        f.extend_from_slice(&(track.len() as u32).to_be_bytes());
++        f.extend_from_slice(&track);
++
++        let mut audio = Audio::new(Box::new(RecordingSink(Arc::new(Mutex::new(Vec::new())))));
++        let handle = audio.load_smaf(&f).unwrap();
++        assert_eq!(audio.duration(handle).unwrap(), 500);
++
++        let events = super::parse_standard_midi(&f).unwrap();
++        assert!(matches!(events[0].1, SmafEvent::MidiProgramChange { channel: 0, program: 5 }));
++        assert!(matches!(events[1].1, SmafEvent::MidiNoteOn { note: 60, velocity: 100, .. }));
++        assert!(matches!(events[2].1, SmafEvent::MidiNoteOff { note: 60, .. }));
++        assert_eq!(events[2].0, 500);
++        assert!(super::parse_standard_midi(b"not midi at all").is_none());
++    }
++
+     #[test]
+     fn replay_stops_previous_playback_before_starting_again() {
+         let commands = Arc::new(Mutex::new(Vec::new()));
+diff --git a/wie-wipi-c/src/api/media.rs b/wie-wipi-c/src/api/media.rs
+index fe8f35f3..40d0da53 100644
+--- a/wie-wipi-c/src/api/media.rs
++++ b/wie-wipi-c/src/api/media.rs
+@@ -129,7 +129,12 @@ pub async fn clip_get_info(
+ }
+ 
+ pub async fn clip_put_data(context: &mut dyn WIPICContext, ptr_clip: WIPICWord, buf: WIPICWord, buf_size: WIPICWord) -> Result<i32> {
+-    tracing::debug!("MC_mdaClipPutData({ptr_clip:#x}, {buf:#x}, {buf_size:#x})");
++    {
++        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 30 {
++            tracing::info!("MC_mdaClipPutData({ptr_clip:#x}, {buf:#x}, {buf_size:#x})");
++        }
++    }
+ 
+     if ptr_clip == 0 {
+         return Ok(-1);
+@@ -210,7 +215,12 @@ pub async fn get_default_volume(context: &mut dyn WIPICContext, category: WIPICW
+ }
+ 
+ pub async fn play(context: &mut dyn WIPICContext, ptr_clip: WIPICWord, repeat: WIPICWord) -> Result<i32> {
+-    tracing::debug!("MC_mdaPlay({ptr_clip:#x}, {repeat})");
++    {
++        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 30 {
++            tracing::info!("MC_mdaPlay({ptr_clip:#x}, {repeat})");
++        }
++    }
+ 
+     if ptr_clip == 0 {
+         return Ok(0);

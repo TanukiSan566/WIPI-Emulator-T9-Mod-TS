@@ -44,8 +44,7 @@ impl FsFilesystem {
     }
 }
 
-#[async_trait::async_trait]
-impl Filesystem for FsFilesystem {
+impl FsFilesystem {
     async fn remove(&self, aid: &str, path: &str) -> bool {
         let Some(disk_path) = self.path_for(aid, path) else {
             return false;
@@ -197,5 +196,62 @@ impl Filesystem for FsFilesystem {
         if let Err(err) = file.set_len(len as u64) {
             tracing::warn!(aid, path, error = %err, "truncate: set_len failed");
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl Filesystem for FsFilesystem {
+    async fn remove(&self, aid: &str, path: &str) -> wie_util::Result<bool> {
+        Ok(self.remove(aid, path).await)
+    }
+    async fn usage(&self, aid: &str) -> wie_util::Result<u64> {
+        Ok(self.usage(aid).await)
+    }
+    async fn exists(&self, aid: &str, path: &str) -> wie_util::Result<bool> {
+        Ok(self.exists(aid, path).await)
+    }
+    async fn size(&self, aid: &str, path: &str) -> wie_util::Result<Option<usize>> {
+        Ok(self.size(aid, path).await)
+    }
+    async fn read(&self, aid: &str, path: &str, offset: usize, count: usize, buf: &mut [u8]) -> wie_util::Result<Option<usize>> {
+        Ok(self.read(aid, path, offset, count, buf).await)
+    }
+    async fn write(&self, aid: &str, path: &str, offset: usize, data: &[u8]) -> wie_util::Result<usize> {
+        Ok(self.write(aid, path, offset, data).await)
+    }
+    async fn truncate(&self, aid: &str, path: &str, len: usize) -> wie_util::Result<bool> {
+        self.truncate(aid, path, len).await;
+        Ok(true)
+    }
+    async fn create_directory(&self, aid: &str, path: &str) -> wie_util::Result<bool> {
+        Ok(self.path_for(aid, path).is_some_and(|p| std::fs::create_dir_all(p).is_ok()))
+    }
+    async fn is_directory(&self, aid: &str, path: &str) -> wie_util::Result<bool> {
+        let dir = if path.trim_matches(['/', '.']).is_empty() {
+            self.path_for(aid, "_").and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        } else {
+            self.path_for(aid, path)
+        };
+        Ok(dir.is_some_and(|p| p.is_dir()))
+    }
+    async fn list(&self, aid: &str, path: &str) -> wie_util::Result<Vec<String>> {
+        let dir = if path.trim_matches(['/', '.']).is_empty() {
+            self.path_for(aid, "_").and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        } else {
+            self.path_for(aid, path)
+        };
+        let Some(Ok(entries)) = dir.map(std::fs::read_dir) else {
+            return Ok(Vec::new());
+        };
+        Ok(entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+    }
+    async fn remove_directory(&self, aid: &str, path: &str) -> wie_util::Result<bool> {
+        Ok(self.path_for(aid, path).is_some_and(|p| std::fs::remove_dir(p).is_ok()))
+    }
+    async fn rename(&self, aid: &str, from: &str, to: &str) -> wie_util::Result<bool> {
+        let (Some(from), Some(to)) = (self.path_for(aid, from), self.path_for(aid, to)) else {
+            return Ok(false);
+        };
+        Ok(std::fs::rename(from, to).is_ok())
     }
 }

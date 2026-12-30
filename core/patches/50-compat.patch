@@ -1,0 +1,398 @@
+diff --git a/wie-core-arm-aot/src/lib.rs b/wie-core-arm-aot/src/lib.rs
+index 9208eb71ff16421cdffad2b972a28dade86411a5..f1b6c8eddad033d11e319d6da551166b13db09f9 100644
+--- a/wie-core-arm-aot/src/lib.rs
++++ b/wie-core-arm-aot/src/lib.rs
+@@ -122,6 +122,9 @@ pub struct RunFrame {
+     pub end: u32,
+     pub fault_address: u32,
+     pub scratch: u32,
++    /// Instructions compiled code may still run through loop back edges before it must return to the
++    /// dispatcher, so a guest thread spinning inside one region is still preempted.
++    pub budget: u32,
+ }
+ 
+ /// The owning guest page directory entry. Generated code reads the nullable page pointer at offset zero.
+@@ -197,7 +200,7 @@ mod tests {
+ 
+     #[test]
+     fn generated_code_frame_has_a_fixed_plain_data_layout() {
+-        assert_eq!(size_of::<RunFrame>(), 80);
++        assert_eq!(size_of::<RunFrame>(), 84);
+         assert_eq!(align_of::<RunFrame>(), 4);
+         assert_eq!(offset_of!(RunFrame, regs), 0);
+         assert_eq!(offset_of!(RunFrame, cpsr), 64);
+diff --git a/wie-core-arm-native/src/codegen.rs b/wie-core-arm-native/src/codegen.rs
+index 413e134c8e8d7f7d4b03b641d9d9ab28ac1197f7..73a93c95bfc036e9bb6bef4f471d87865008206c 100644
+--- a/wie-core-arm-native/src/codegen.rs
++++ b/wie-core-arm-native/src/codegen.rs
+@@ -345,7 +345,12 @@ impl Emitter<'_> {
+                 let value = self.builder.ins().iconst(types::I32, i64::from(pc));
+                 self.store_register(&Reg::PC, value);
+             }
+-            self.builder.ins().jump(target.unwrap_or(self.dispatch), &[]);
++            match target {
++                Some(block) if pc <= self.pc => self.back_edge(pc, block),
++                _ => {
++                    self.builder.ins().jump(target.unwrap_or(self.dispatch), &[]);
++                }
++            }
+         } else {
+             let next = match next {
+                 Some(NextPc::Exchange(value)) => {
+@@ -365,6 +370,29 @@ impl Emitter<'_> {
+         }
+     }
+ 
++    /// A loop iteration costs the loop's length. When the budget runs out, publish the loop head and leave.
++    fn back_edge(&mut self, pc: u32, target: Block) {
++        let size = if self.thumb { 2 } else { 4 };
++        let cost = i64::from((self.pc - pc) / size + 1);
++        let budget = self.load_frame(offset_of!(RunFrame, budget));
++        let exhausted = self.builder.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, budget, cost);
++        let leave = self.builder.create_block();
++        let stay = self.builder.create_block();
++        self.builder.ins().brif(exhausted, leave, &[], stay, &[]);
++
++        self.builder.switch_to_block(leave);
++        let zero = self.builder.ins().iconst(types::I32, 0);
++        self.store_frame(offset_of!(RunFrame, budget), zero);
++        let head = self.builder.ins().iconst(types::I32, i64::from(pc));
++        self.store_register(&Reg::PC, head);
++        self.builder.ins().jump(self.dispatch, &[]);
++
++        self.builder.switch_to_block(stay);
++        let remaining = self.builder.ins().iadd_imm_s(budget, -cost);
++        self.store_frame(offset_of!(RunFrame, budget), remaining);
++        self.builder.ins().jump(target, &[]);
++    }
++
+     fn pc_write(&mut self, value: Value, exchange: bool) -> NextPc {
+         if exchange {
+             NextPc::Exchange(value)
+diff --git a/wie-core-arm/src/engine/arm32_cpu.rs b/wie-core-arm/src/engine/arm32_cpu.rs
+index 691f2301c51658a81fec69029e67b34e804bad1b..036c958e89e344e72c157af424dea69f1abaef86 100644
+--- a/wie-core-arm/src/engine/arm32_cpu.rs
++++ b/wie-core-arm/src/engine/arm32_cpu.rs
+@@ -91,12 +91,17 @@ impl Arm32CpuEngine {
+     }
+ }
+ 
++/// Loop instructions compiled code may run in one `run` call before the thread has to yield. Compiled code
++/// does not count toward `count`, so without this a guest busy-wait never lets another guest thread run.
++const COMPILED_LOOP_BUDGET: u32 = 200_000;
++
+ impl ArmEngine for Arm32CpuEngine {
+     fn run(&mut self, end: u32, count: u32) -> Result<EngineRunResult> {
+         if let Some(aot) = &mut self.aot {
+             aot.poll_recompilations();
+         }
+         let mut budget_consumed = 0;
++        let mut compiled_budget = COMPILED_LOOP_BUDGET;
+         let mut interpret_one = false;
+         let mut lookup_entry = true;
+         let stop_reason = loop {
+@@ -114,6 +119,10 @@ impl ArmEngine for Arm32CpuEngine {
+                 break EngineStopReason::End;
+             }
+ 
++            if compiled_budget == 0 {
++                budget_consumed = count;
++            }
++
+             if budget_consumed == count {
+                 break EngineStopReason::Yield;
+             }
+@@ -134,6 +143,7 @@ impl ArmEngine for Arm32CpuEngine {
+                         regs: core::array::from_fn(|index| self.cpu.reg_get(Mode::User, index as u8)),
+                         cpsr,
+                         end,
++                        budget: compiled_budget,
+                         ..RunFrame::default()
+                     };
+                     let result = {
+@@ -155,6 +165,8 @@ impl ArmEngine for Arm32CpuEngine {
+                         self.cpu.reg_set(Mode::User, index as u8, value);
+                     }
+                     self.cpu.reg_set(Mode::User, reg::CPSR, frame.cpsr);
++                    // Each entry costs at least one, so loops that bounce between regions also run out.
++                    compiled_budget = frame.budget.saturating_sub(1);
+                     if exit == CompiledExit::GuestFault {
+                         return Err(WieError::InvalidMemoryAccess(frame.fault_address));
+                     }
+diff --git a/wie-wipi-c/src/api/graphics/framebuffer.rs b/wie-wipi-c/src/api/graphics/framebuffer.rs
+index 6f171c06981aee9aeddc87206fc13b05a18aff88..e3ed1230c2caada68c80cdf2f757537d6fb6e50d 100644
+--- a/wie-wipi-c/src/api/graphics/framebuffer.rs
++++ b/wie-wipi-c/src/api/graphics/framebuffer.rs
+@@ -125,6 +125,8 @@ impl FrameBuffer {
+                 self.0.height as _,
+                 self.data(context)?,
+             )),
++            // A zeroed record (failed or already destroyed surface): the handset draws nothing.
++            0 => Box::new(VecImageBuffer::<Rgb565Pixel>::from_raw(0, 0, Vec::new())),
+             _ => unimplemented!("Unsupported pixel format: {}", self.0.bpp),
+         })
+     }
+@@ -141,6 +143,7 @@ impl FrameBuffer {
+                 self.0.height as _,
+                 self.data(context)?,
+             ))),
++            0 => Box::new(ImageBufferCanvas::new(VecImageBuffer::<Rgb565Pixel>::from_raw(0, 0, Vec::new()))),
+             _ => unimplemented!("Unsupported pixel format: {}", self.0.bpp),
+         };
+ 
+@@ -158,6 +161,9 @@ impl FrameBuffer {
+         operation: impl Into<PixelOperation>,
+         draw: impl FnOnce(&mut dyn Rasterizer),
+     ) -> Result<()> {
++        if self.0.bpp == 0 {
++            return Ok(());
++        }
+         let operation = operation.into();
+         if matches!(operation, PixelOperation::Alpha(255)) {
+             let mut canvas = self.canvas(context)?;
+@@ -247,6 +253,9 @@ impl FrameBuffer {
+     }
+ 
+     pub fn write(&self, context: &mut dyn WIPICContext, data: &[u8]) -> Result<()> {
++        if self.0.bpp == 0 {
++            return Ok(());
++        }
+         context.write_bytes(context.data_ptr(self.0.buf)?, data)
+     }
+ 
+diff --git a/wie-wipi-c/src/api/media.rs b/wie-wipi-c/src/api/media.rs
+index f9e41a36d8bffc19488ce9191faf96d9a3e33888..0f4a07c20ac8b916871e332c6dc271687be3fb8b 100644
+--- a/wie-wipi-c/src/api/media.rs
++++ b/wie-wipi-c/src/api/media.rs
+@@ -109,14 +109,10 @@ impl MethodBody for ClipNotification {
+         if find_clip_link(context, self.ptr)?.is_none() {
+             return Ok(result);
+         }
+-        let mut clip: MdaClip = read_generic(context, self.ptr)?;
++        let clip: MdaClip = read_generic(context, self.ptr)?;
+         if clip.clip_id != self.id || clip.playback_generation != self.generation {
+             return Ok(result);
+         }
+-        if self.status == MC_MDA_STATUS_END_OF_DATA {
+-            clip.playback_end = 0;
+-            write_generic(context, self.ptr, clip)?;
+-        }
+         tracing::debug!("MEDIACB({:#x}, {}) at {:#x}", self.ptr, self.status, clip.callback);
+         context.call_function(clip.callback, &[self.ptr, self.status]).await?;
+         Ok(result)
+@@ -405,7 +401,6 @@ pub async fn stop(context: &mut dyn WIPICContext, ptr_clip: WIPICWord) -> WIPICM
+ 
+     let mut clip: MdaClip = read_generic(context, ptr_clip)?;
+     let now = context.system().platform().now();
+-    let active = now.raw() < clip.playback_end;
+     context.system().audio().stop(clip.handle);
+     if clip.playback_end == 0 {
+         return Ok(0);
+@@ -413,9 +408,9 @@ pub async fn stop(context: &mut dyn WIPICContext, ptr_clip: WIPICWord) -> WIPICM
+     clip.playback_generation = clip.playback_generation.wrapping_add(1);
+     clip.playback_end = 0;
+     write_generic(context, ptr_clip, clip)?;
+-    if active {
+-        clip.notify(context, ptr_clip, now, MC_MDA_STATUS_STOPPED);
+-    }
++    // Also after a natural end: some games wait for STOPPED before they load the next sound.
++    // playback_end is 0 from here on, so one play gets at most one STOPPED.
++    clip.notify(context, ptr_clip, now, MC_MDA_STATUS_STOPPED);
+ 
+     Ok(0)
+ }
+@@ -427,19 +422,34 @@ pub async fn record(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<
+ }
+ 
+ pub async fn unk7(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<WIPICWord> {
+-    tracing::warn!("stub MC_mdaUnk7({clip:#x})");
++    {
++        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++            tracing::warn!("stub MC_mdaUnk7({clip:#x})");
++        }
++    }
+ 
+     Ok(0)
+ }
+ 
+ pub async fn unk17(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<WIPICWord> {
+-    tracing::warn!("stub MC_mdaUnk17({clip:#x})");
++    {
++        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++            tracing::warn!("stub MC_mdaUnk17({clip:#x})");
++        }
++    }
+ 
+     Ok(0)
+ }
+ 
+ pub async fn unk18(_context: &mut dyn WIPICContext, clip: WIPICWord) -> Result<WIPICWord> {
+-    tracing::warn!("stub MC_mdaUnk18({clip:#x})");
++    {
++        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++            tracing::warn!("stub MC_mdaUnk18({clip:#x})");
++        }
++    }
+ 
+     Ok(0)
+ }
+@@ -505,6 +515,13 @@ mod tests {
+         deliver_due(&mut context).await?;
+         assert_eq!(context.function_calls.as_slice(), [started.clone(), completed.clone()]);
+ 
++        // stop after a natural end still reports STOPPED, exactly once
++        context.function_calls.clear();
++        assert_eq!(guest_result(stop(&mut context, clip).await), Ok(0));
++        assert_eq!(guest_result(stop(&mut context, clip).await), Ok(0));
++        deliver_due(&mut context).await?;
++        assert_eq!(context.function_calls.as_slice(), core::slice::from_ref(&stopped));
++
+         context.function_calls.clear();
+         assert_eq!(guest_result(play(&mut context, clip, 0).await), Ok(0));
+         deliver_due(&mut context).await?;
+diff --git a/wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs b/wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs
+index fc74c738c4faf12ee220c7cde3e80198f82ce44f..a4a268060dcbe486883eebe223f818ce5e6a7bde 100644
+--- a/wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs
++++ b/wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs
+@@ -4,12 +4,10 @@ use jvm_class_proto::{java_class, java_methods};
+ use wie_jvm_support::WieJvmContext;
+ 
+ // class com.ktf.kfc.GProgressBar
+-#[java_class(name = "com/ktf/kfc/GProgressBar", extends = "org/kwis/msp/lwc/Component", public)]
++#[java_class(name = "com/ktf/kfc/GProgressBar", extends = "org/kwis/msp/lwc/ProgressComponent", public)]
+ pub struct GProgressBar {
+-    #[field(private)]
+-    _max: i32,
+-    #[field(private)]
+-    _cur_value: i32,
++    #[field(public, static, final)]
++    SIZE_SMALL: i32,
+ }
+ 
+ #[java_methods]
+@@ -17,27 +15,28 @@ impl GProgressBar {
+     #[method(constructor, public)]
+     async fn init(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<()> {
+         tracing::debug!("com.ktf.kfc.GProgressBar::<init>({this:?})");
+-        jvm.invoke_special(&this, "org/kwis/msp/lwc/Component", "<init>", "()V", ()).await
++        jvm.invoke_special(&this, "org/kwis/msp/lwc/ProgressComponent", "<init>", "(ZI)V", (false, 100))
++            .await
+     }
+ 
+     #[method(public)]
+     async fn set_maximum(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>, max: i32) -> JvmResult<bool> {
+         tracing::debug!("com.ktf.kfc.GProgressBar::setMaximum({this:?}, {max})");
+-        if max < 0 {
++        if max <= 0 {
+             return Ok(false);
+         }
+-        jvm.put_field(&this, "com/ktf/kfc/GProgressBar", "_max", "I", max).await?;
++        let _: () = jvm
++            .invoke_virtual(&this, "org/kwis/msp/lwc/ProgressComponent", "setMaxValue", "(I)V", (max,))
++            .await?;
+         Ok(true)
+     }
+ 
+-    #[method(public)]
+-    async fn set_value(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>, value: i32) -> JvmResult<bool> {
++    #[method(public, name = "setValue")]
++    async fn set_value_bool(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>, value: i32) -> JvmResult<bool> {
+         tracing::debug!("com.ktf.kfc.GProgressBar::setValue({this:?}, {value})");
+-        let max: i32 = jvm.get_field(&this, "com/ktf/kfc/GProgressBar", "_max", "I").await?;
+-        if !(0..=max).contains(&value) {
+-            return Ok(false);
+-        }
+-        jvm.put_field(&this, "com/ktf/kfc/GProgressBar", "_cur_value", "I", value).await?;
++        let _: i32 = jvm
++            .invoke_virtual(&this, "org/kwis/msp/lwc/ProgressComponent", "setValue", "(I)I", (value,))
++            .await?;
+         Ok(true)
+     }
+ }
+diff --git a/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs b/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs
+index 967036ca77952707e1160501bfe0327e25e72d2c..ad53bea6893efadcdbd3897091d39bba5532dc98 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs
+@@ -11,7 +11,12 @@ pub struct BackLight;
+ impl BackLight {
+     #[method(public, static)]
+     async fn always_on(_: &Jvm, _: &mut WieJvmContext) -> JvmResult<()> {
+-        tracing::warn!("stub org.kwis.msp.handset.BackLight::alwaysOn()");
++        {
++            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++                tracing::warn!("stub org.kwis.msp.handset.BackLight::alwaysOn()");
++            }
++        }
+ 
+         Ok(())
+     }
+diff --git a/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs b/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
+index 8ca8460f6c03adde0eae067a6f983a97eee04970..4c8be336d8c90a2c89f38dcfad5d93d4d350f9ec 100644
+--- a/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
++++ b/wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
+@@ -6,6 +6,7 @@ use wie_backend::Event;
+ use wie_jvm_support::{JvmSupport, WieJvmContext};
+ 
+ use wie_midp::classes::{javax::microedition::lcdui::Display as MidpDisplay, net::wie::EventQueue as WieEventQueue};
++use wie_midp::classes::javax::microedition::lcdui::Graphics;
+ 
+ use crate::classes::{
+     net::wie::{CardCanvas, WIPIKeyCode},
+@@ -26,7 +27,7 @@ impl Display {
+     #[method(constructor)]
+     async fn init(
+         jvm: &Jvm,
+-        _context: &mut WieJvmContext,
++        context: &mut WieJvmContext,
+         this: ClassInstanceRef<Self>,
+         jlet: ClassInstanceRef<Jlet>,
+         display_proxy: ClassInstanceRef<DisplayProxy>,
+@@ -63,6 +64,30 @@ impl Display {
+         )
+         .await?;
+ 
++        // MIDP starts the screen image white. WIPI titles that draw only 296 or 300 rows of a 320-row screen
++        // never touch the rest, which then shows as a white strip below the game, so start from black.
++        let (width, height) = {
++            let platform = context.system().platform();
++            let screen = platform.screen();
++            (screen.width() as i32, screen.height() as i32)
++        };
++        let screen_graphics: ClassInstanceRef<Graphics> = jvm
++            .get_static_field(
++                "javax/microedition/lcdui/Display",
++                "screenGraphics",
++                "Ljavax/microedition/lcdui/Graphics;",
++            )
++            .await?;
++        let _: () = jvm
++            .invoke_virtual(&screen_graphics, "javax/microedition/lcdui/Graphics", "setColor", "(I)V", (0,))
++            .await?;
++        let _: () = jvm
++            .invoke_virtual(&screen_graphics, "javax/microedition/lcdui/Graphics", "fillRect", "(IIII)V", (0, 0, width, height))
++            .await?;
++        let _: () = jvm
++            .invoke_virtual(&screen_graphics, "javax/microedition/lcdui/Graphics", "reset", "()V", ())
++            .await?;
++
+         let _: () = jvm
+             .invoke_virtual(
+                 &midp_display,
+@@ -78,7 +103,12 @@ impl Display {
+ 
+     #[method(public, static, final)]
+     async fn get_display(jvm: &Jvm, _: &mut WieJvmContext, str: ClassInstanceRef<String>) -> JvmResult<ClassInstanceRef<Self>> {
+-        tracing::warn!("stub org.kwis.msp.lcdui.Display::getDisplay({str:?})");
++        {
++            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 5 {
++                tracing::warn!("stub org.kwis.msp.lcdui.Display::getDisplay({str:?})");
++            }
++        }
+ 
+         let jlet = jvm
+             .invoke_static("org/kwis/msp/lcdui/Jlet", "getActiveJlet", "()Lorg/kwis/msp/lcdui/Jlet;", [])

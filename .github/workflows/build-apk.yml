@@ -38,38 +38,12 @@ jobs:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
 
-      - name: Clone wie v0.3.8 and apply patches
+      # 内核版本在 core/VERSION，定制在 core/，脚本会生成仓库同级的 ../wie 和 ../jvm
+      - name: Prepare wie core
         run: |
           set -eo pipefail
-          {
-            git clone --depth 1 --branch v0.3.8 https://github.com/dlunch/wie.git wie
-            cd wie
-            git apply --verbose ../wipi-translate/wie-0.3.8.patch
-          } 2>&1 | tee "$LOGDIR/01-wie.log"
-
-      # 只在 CI 里临时改写 App，仓库源码不变，旧的 build-apk 仍可用
-      - name: Adapt app to wie v0.3.8
-        working-directory: wipi-translate/rust
-        run: |
-          set -eo pipefail
-          {
-            # 只在 CI 里临时改写, 不改动仓库
-            sed -i 's/wie_core_arm_portable = { package = "wie-core-arm-portable", path = "..\/..\/wie\/wie-core-arm-portable" }/wie_core_arm_native = { package = "wie-core-arm-native", path = "..\/..\/wie\/wie-core-arm-native" }/' Cargo.toml
-            sed -i 's/wie_core_arm_portable/wie_core_arm_native/g' wipi_core/Cargo.toml
-            sed -i '/^\[patch.crates-io\]/,$d' Cargo.toml
-            awk '/^\[/{f=/^\[patch/} f' ../../wie/Cargo.toml >> Cargo.toml
-            (cd .. && if git apply --reverse --ignore-whitespace --check app035.patch 2>/dev/null; then echo "app035 already applied"; else git apply --ignore-whitespace app035.patch; fi)
-            (cd .. && if git apply --reverse --ignore-whitespace --check app040.patch 2>/dev/null; then echo "app040 already applied"; else git apply --verbose --ignore-whitespace app040.patch; fi)
-            (cd .. && if git apply --reverse --ignore-whitespace --check app041.patch 2>/dev/null; then echo "app041 already applied"; else git apply --verbose --ignore-whitespace app041.patch; fi)
-            (cd .. && if git apply --reverse --ignore-whitespace --check app042.patch 2>/dev/null; then echo "app042 already applied"; else git apply --verbose --ignore-whitespace app042.patch; fi)
-            (cd .. && if git apply --reverse --ignore-whitespace --check app043.patch 2>/dev/null; then echo "app043 already applied"; else git apply --verbose --ignore-whitespace app043.patch; fi)
-            (cd .. && if git apply --reverse --ignore-whitespace --check app044.patch 2>/dev/null; then echo "app044 already applied"; else git apply --verbose --ignore-whitespace app044.patch; fi)
-            (cd .. && if git apply --reverse --ignore-whitespace --check app045.patch 2>/dev/null; then echo "app045 already applied"; else git apply --verbose --ignore-whitespace app045.patch; fi)
-            # jvm 库加两个堆遍历接口（Java 游戏的金手指要用）
-            (cd ../.. && curl -sSfL https://static.crates.io/crates/jvm/jvm-0.8.4.crate | tar xz && mv jvm-0.8.4 jvm && git apply --verbose wipi-translate/jvm-full.patch && grep -q set_call_hook jvm/src/lib.rs)
-            printf '\n[patch.crates-io]\njvm = { path = "../../jvm" }\n' >> Cargo.toml
-            rm -f Cargo.lock
-          } 2>&1 | tee "$LOGDIR/01b-app.log"
+          echo "CORE_VERSION=$(cat wipi-translate/core/VERSION)" >> "$GITHUB_ENV"
+          bash wipi-translate/tools/setup-core.sh 2>&1 | tee "$LOGDIR/01-wie.log"
 
       - uses: actions/setup-java@v5
         with:
@@ -129,7 +103,7 @@ jobs:
         run: |
           set -o pipefail
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          export WIPI_BUILD_ID="run$GITHUB_RUN_NUMBER ${GITHUB_SHA::7} app041 wie038full core038"
+          export WIPI_BUILD_ID="run$GITHUB_RUN_NUMBER ${GITHUB_SHA::7} core-$CORE_VERSION"
           gradle assembleDebug --stacktrace 2>&1 | tee "$LOGDIR/05-gradle.log"
 
       # 成功或失败都会执行：把日志整理成 build.log（前面错误，后面构建信息），打包成 build-logs.zip
@@ -158,6 +132,6 @@ jobs:
           if [ -f "$APK" ]; then cp "$APK" "$GITHUB_WORKSPACE/wipi-translate-035.apk"; files+=("$GITHUB_WORKSPACE/wipi-translate-035.apk"); fi
           gh release delete apk-035 --yes --cleanup-tag -R "${{ github.repository }}" 2>/dev/null || true
           gh release create apk-035 "${files[@]}" -R "${{ github.repository }}" --prerelease \
-            --title "APK wie-0.3.8 (run ${{ github.run_number }}, ${{ job.status }})" \
+            --title "APK wie-$CORE_VERSION (run ${{ github.run_number }}, ${{ job.status }})" \
             --notes "构建结果: ${{ job.status }}。wipi-translate-035.apk 是安装包，build.log 是日志（错误在前）。" \
             --target "${{ github.sha }}"

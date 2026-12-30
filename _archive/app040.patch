@@ -1,0 +1,89 @@
+diff --git a/rust/wipi_translate/src/scan.rs b/rust/wipi_translate/src/scan.rs
+index 60a34d1..fbfb52d 100644
+--- a/rust/wipi_translate/src/scan.rs
++++ b/rust/wipi_translate/src/scan.rs
+@@ -1029,6 +1029,52 @@ pub fn inflated_views(data: &[u8]) -> Vec<Vec<u8>> {
+     views
+ }
+ 
++/// 补漏：原生程序里紧贴着机器码的串、单字节长度前缀和首字粘成生僻字的对白，上面的规则会整句丢掉。
++/// 这里只认「常用韩文 + 标点 + ASCII」连成的完整句子（韩文 6 字以上且带词间空格），已经认出过的不再追加。
++fn scan_missed_sentences(data: &[u8], out: &mut Vec<String>) {
++    let hangul_only = |s: &str| s.chars().filter(|&c| is_hangul(c)).collect::<String>();
++    let mut have: Option<String> = None;
++    let mut at = 0;
++    while at < data.len() {
++        let start = at;
++        while at < data.len() {
++            match (data[at], data.get(at + 1)) {
++                (0x20..=0x7e | b'\n' | b'\t', _) => at += 1,
++                (0xa1..=0xa3 | 0xb0..=0xc8, Some(0xa1..=0xfe)) => at += 2,
++                _ => break,
++            }
++        }
++        if at == start {
++            at += 1;
++            continue;
++        }
++        let mut run = &data[start..at];
++        // 4 字节大端长度的最低位正好是可见字符（`\0\0\0$공격력…`）
++        if start >= 3 && data[start - 3..start] == [0, 0, 0] && run[0] < 0x80 {
++            run = &run[1..];
++        }
++        if run.len() < 13 {
++            continue;
++        }
++        let (text, _, bad) = encoding_rs::EUC_KR.decode(run);
++        let text = text.trim();
++        let chars: Vec<char> = text.chars().collect();
++        let korean = chars.iter().filter(|&&c| is_hangul(c)).count();
++        let visible = chars.iter().filter(|c| !c.is_whitespace()).count();
++        let spaced = chars.windows(5).any(|w| w[2] == ' ' && [w[0], w[1], w[3], w[4]].into_iter().all(is_hangul));
++        if bad || korean < 6 || korean * 2 < visible || !spaced {
++            continue;
++        }
++        let have = have.get_or_insert_with(|| out.iter().map(|s| hangul_only(s)).collect::<Vec<_>>().join("|"));
++        let key = hangul_only(text);
++        if !have.contains(&key) {
++            have.push('|');
++            have.push_str(&key);
++            out.push(text.to_string());
++        }
++    }
++}
++
+ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+     // 有的平台（如 SKT）在 jar 前面加了自己的文件头，所以在开头一小段里找 zip 标志
+     if depth < 3 && data[..data.len().min(512)].windows(4).any(|w| w == b"PK\x03\x04") {
+@@ -1073,6 +1119,7 @@ pub fn scan_entry(data: &[u8], depth: u8, out: &mut Vec<String>) {
+     scan_euckr(&rest, Mode::Static, true, out);
+     scan_utf8(&rest, out);
+     scan_wide(&rest, out);
++    scan_missed_sentences(data, out);
+     if depth < 3 {
+         for view in inflated_views(data) {
+             scan_entry(&view, depth + 1, out);
+@@ -1104,6 +1151,23 @@ mod tests {
+         out
+     }
+ 
++    #[test]
++    fn sentences_glued_to_code_or_length_bytes_are_recovered() {
++        let line = "판매할 물건을 선택하세요.";
++        let mut data = vec![0xe3, 0x8f, 0xe0, 0x94];
++        data.extend(euc(line));
++        data.push(0x9c);
++        let mut out = Vec::new();
++        scan_missed_sentences(&data, &mut out);
++        scan_missed_sentences(&data, &mut out);
++        assert_eq!(out, vec![line.to_string()]);
++        let mut data = vec![0, 0, 0, b'$'];
++        data.extend(euc("공격력 상승 효과(+%d%%)"));
++        out.clear();
++        scan_missed_sentences(&data, &mut out);
++        assert_eq!(out, vec!["공격력 상승 효과(+%d%%)".to_string()]);
++    }
++
+     #[test]
+     fn opcode_byte_after_a_length_prefixed_line_is_dropped() {
+         for line in ["공격한다고 한건가?", "무슨 일이야?!!", "그게 뭐죠?"] {

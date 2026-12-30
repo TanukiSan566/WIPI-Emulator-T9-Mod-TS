@@ -1,0 +1,52 @@
+--- a/rust/wipi_translate/src/hook.rs	2026-12-30 00:38:34.565549758 +0000
++++ b/rust/wipi_translate/src/hook.rs	2026-12-30 00:38:34.711172755 +0000
+@@ -375,6 +375,11 @@
+             self.diag.note("HIT", text);
+             return Some(t);
+         }
++        // 游戏画的字首尾带补位空格（`진행중 `），译文库里的键不带
++        if let Some(t) = padded(text, |k| self.svc.cache.get(k)) {
++            self.diag.note("HIT", text);
++            return Some(t);
++        }
+         // 剧本行：译文库里带控制码，游戏查的是去掉控制码后的文字
+         if let Some(t) = self.scripted.get(text) {
+             self.diag.note("HIT", text);
+@@ -437,3 +442,37 @@
+         }
+     }
+ }
++
++/// 去掉首尾空格后查译文。开头的空格补回去（游戏靠它缩进）；结尾的不补，否则译文会因为这点宽度被折成两行。
++/// 本来就没有首尾空格时返回 None
++fn padded(text: &str, get: impl Fn(&str) -> Option<String>) -> Option<String> {
++    let core = text.trim_matches(' ');
++    if core.len() == text.len() || core.is_empty() {
++        return None;
++    }
++    let found = get(core).filter(|t| !t.is_empty())?;
++    let head = &text[..text.len() - text.trim_start_matches(' ').len()];
++    Some(format!("{head}{found}"))
++}
++
++#[cfg(test)]
++mod padded_tests {
++    use super::padded;
++
++    fn get(key: &str) -> Option<String> {
++        (key == "진행중").then(|| "进行中".to_string())
++    }
++
++    #[test]
++    fn keeps_indent_and_drops_trailing_padding() {
++        assert_eq!(padded("진행중 ", get).as_deref(), Some("进行中"));
++        assert_eq!(padded("  진행중", get).as_deref(), Some("  进行中"));
++    }
++
++    #[test]
++    fn leaves_other_text_alone() {
++        assert_eq!(padded("진행중", get), None);
++        assert_eq!(padded("   ", get), None);
++        assert_eq!(padded("완료 ", get), None);
++    }
++}

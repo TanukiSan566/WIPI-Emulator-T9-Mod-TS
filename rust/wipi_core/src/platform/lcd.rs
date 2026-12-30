@@ -94,6 +94,8 @@ impl Screen for LcdPlatform {
 
 #[async_trait::async_trait]
 impl Platform for LcdPlatform {
+    fn wake(&self) {}
+
     fn font(&self) -> &Font {
         self.inner.font()
     }
@@ -126,9 +128,6 @@ impl Platform for LcdPlatform {
         self.inner.write_stderr(buf)
     }
 
-    fn exit(&self) {
-        self.inner.exit()
-    }
 
     fn vibrate(&self, duration_ms: u64, intensity: u8) {
         self.inner.vibrate(duration_ms, intensity)

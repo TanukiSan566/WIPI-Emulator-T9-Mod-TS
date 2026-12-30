@@ -178,6 +178,15 @@ class Settings(context: Context) {
             prefs.edit { putInt("gameSpeed", value) }
         }
 
+    /** 帧率上限（0 = 不限） */
+    private val frameLimitState = mutableIntStateOf(prefs.getInt("frameLimit", 30))
+    var frameLimit: Int
+        get() = frameLimitState.intValue
+        set(value) {
+            frameLimitState.intValue = value
+            prefs.edit { putInt("frameLimit", value) }
+        }
+
     /** 하드웨어 버튼 → 휴대폰 키 (ButtonMap 형식) */
     private val buttonMapState = mutableStateOf(ButtonMap.decode(prefs.getString("buttonMap", null)))
     var buttonMap: Map<Int, String>
@@ -627,6 +636,18 @@ private fun SettingsPage(
                 label = { speedLabel(it) },
                 onSelect = {
                     settings.gameSpeed = it
+                    onSpeedChanged()
+                },
+            )
+            val noLimit = stringResource(R.string.settings_frame_limit_off)
+            ChoiceItem(
+                title = stringResource(R.string.settings_frame_limit),
+                description = stringResource(R.string.settings_frame_limit_footer),
+                options = listOf(0, 10, 15, 20, 30, 45),
+                selected = settings.frameLimit,
+                label = { if (it == 0) noLimit else it.toString() },
+                onSelect = {
+                    settings.frameLimit = it
                     onSpeedChanged()
                 },
             )

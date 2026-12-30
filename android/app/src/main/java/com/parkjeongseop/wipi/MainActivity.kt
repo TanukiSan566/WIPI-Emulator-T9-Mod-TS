@@ -395,7 +395,7 @@ class MainActivity : ComponentActivity() {
             } else {
                 null
             },
-            openFile = { entry -> openGameLocation(entry, pretrScope) { openingFile = it } },
+            openFile = { entry -> openGameLocation(entry, displayNames, pretrScope) { openingFile = it } },
         )
 
         Box(modifier = Modifier.fillMaxSize()) {
@@ -449,7 +449,10 @@ class MainActivity : ComponentActivity() {
                         val (pcm, midi) = settings.effectiveVolumes()
                         WipiNative.nativeSetVolume(pcm, midi)
                     },
-                    onSpeedChanged = { WipiNative.nativeSetSpeed(settings.gameSpeed) },
+                    onSpeedChanged = {
+                        WipiNative.nativeSetSpeed(settings.gameSpeed)
+                        WipiNative.nativeSetFrameLimit(settings.frameLimit)
+                    },
                     onClose = { showSettings = false },
                 )
             }
@@ -557,6 +560,7 @@ class MainActivity : ComponentActivity() {
         val dataDir = entry.dataDir
 
         AppLog.startSession(entry.name, sessionDetails(entry))
+        noticeGameId = "${entry.id}"
         // 用户在 SD 卡 txt/ 里放的译文，要在翻译库被打开之前导入（失败也不影响游戏）
         share = SharedFiles.begin(this, settings, entry, all)
         // 游戏专属文字替换规则：必须在启动模拟器之前设好
@@ -574,6 +578,7 @@ class MainActivity : ComponentActivity() {
             val (pcm, midi) = settings.effectiveVolumes()
             WipiNative.nativeSetVolume(pcm, midi)
             WipiNative.nativeSetSpeed(settings.gameSpeed)
+            WipiNative.nativeSetFrameLimit(settings.frameLimit)
             WipiNative.nativeSetVnetEnabled(settings.offlineWelfare)
         }
         return ok
@@ -704,6 +709,42 @@ class MainActivity : ComponentActivity() {
 
     // ── 에뮬레이터 화면 (iOS EmulatorScreenView가 명세) ──
 
+    private var noticeGameId = ""
+
+    /** 在线翻译连不上：每个游戏只提醒一次（记在本机，以后不再提醒） */
+    private fun remindEngineTrouble() {
+        val prefs = getSharedPreferences("engine_notice", android.content.Context.MODE_PRIVATE)
+        if (prefs.getBoolean(noticeGameId, false)) return
+        prefs.edit().putBoolean(noticeGameId, true).apply()
+        Toast.makeText(
+            this,
+            tr("在线翻译连不上，请到翻译设置换个引擎（本游戏只提醒一次）", "Online translation is failing. Switch engines in Translation settings (shown once per game)."),
+            Toast.LENGTH_LONG,
+        ).show()
+    }
+
+    /** 还没有画面时的提示：首次启动要编译游戏代码，黑屏久了容易被当成打不开 */
+    @Composable
+    private fun LoadingHint() {
+        var seconds by remember { mutableStateOf(0) }
+        LaunchedEffect(Unit) {
+            while (true) {
+                kotlinx.coroutines.delay(1000)
+                seconds++
+            }
+        }
+        androidx.compose.foundation.layout.Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(stringResource(R.string.emulator_loading), color = Color.White)
+            if (seconds >= 3) {
+                Text(
+                    tr("首次启动要编译游戏代码，可能需要几十秒，请稍等（已 $seconds 秒）", "First launch compiles the game and can take a while ($seconds s)"),
+                    color = Color.White,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+            }
+        }
+    }
+
     @Composable
     private fun EmulatorScreen(onError: (String) -> Unit, onExit: () -> Unit, onSettings: () -> Unit, onCheats: () -> Unit) {
         val bitmap = remember { Bitmap.createBitmap(SCREEN_WIDTH, SCREEN_HEIGHT, Bitmap.Config.ARGB_8888) }
@@ -784,6 +825,7 @@ class MainActivity : ComponentActivity() {
                 if (textRequest == null) {
                     WipiNative.nativePollTextInput()?.let { textRequest = it }
                 }
+                WipiNative.nativePollEngineTrouble()?.let { remindEngineTrouble() }
                 if (WipiNative.nativePollExit()) {
                     onExit()
                     break
@@ -819,7 +861,7 @@ class MainActivity : ComponentActivity() {
                             filterQuality = FilterQuality.None,
                             modifier = with(density) { Modifier.size((SCREEN_WIDTH * pixel).toDp(), (SCREEN_HEIGHT * pixel).toDp()) },
                         )
-                    } ?: Text(stringResource(R.string.emulator_loading), color = Color.White)
+                    } ?: LoadingHint()
                 }
             }
 
@@ -996,7 +1038,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 把游戏文件复制到共享文件夹的 games/ 并打开那个文件夹（应用私有目录别的程序打不开） */
-    private fun openGameLocation(game: GameEntry, scope: kotlinx.coroutines.CoroutineScope, onBusy: (String?) -> Unit) {
+    private fun openGameLocation(game: GameEntry, names: Map<String, String>, scope: kotlinx.coroutines.CoroutineScope, onBusy: (String?) -> Unit) {
         fun toast(text: String) = Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
         if (!SharedFiles.ensureDirs(this@MainActivity)) {
             toast(tr("请先授权访问存储，再操作一次", "Grant storage access, then try again"))
@@ -1006,10 +1048,13 @@ class MainActivity : ComponentActivity() {
         onBusy(game.name)
         scope.launch {
             val dir = File(SharedFiles.root(), "games")
-            val dest = File(dir, game.filename)
+            val dest = File(dir, SharedFiles.exportedGameName(game.filename, game.name, names[game.name]))
             val copied = withContext(Dispatchers.IO) {
                 try {
                     dir.mkdirs()
+                    // 以前按原文件名复制过的那份改成新名字，免得同一个游戏放两个文件
+                    val old = File(dir, game.filename)
+                    if (old != dest && !dest.exists() && old.isFile && old.length() == game.gameFile.length()) old.renameTo(dest)
                     if (!dest.exists() || dest.length() != game.gameFile.length()) game.gameFile.copyTo(dest, overwrite = true)
                     true
                 } catch (e: Exception) {
@@ -1440,7 +1485,7 @@ class MainActivity : ComponentActivity() {
                                     add(GameMenuEntry(tr("导出翻译（译文 + 对照）", "Export translation (numbered + debug)")) { exportDebug(game) })
                                     add(GameMenuEntry(tr("重新编号", "Renumber source text")) { renumberTarget = game })
                                     add(GameMenuEntry(tr("测试声音", "Test sound")) { testSound() })
-                                    add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game, scope) { busy = it } })
+                                    add(GameMenuEntry(tr("打开游戏文件所在位置", "Open game file location")) { openGameLocation(game, names, scope) { busy = it } })
                                     add(GameMenuEntry(stringResource(R.string.action_delete), danger = true, dividerBefore = true) { deleteTarget = game })
                                 }
                                 // 菜单比屏幕高时会滚动：按键移动选中项后要把它滚进可见范围，否则光标跑到屏幕外

@@ -126,4 +126,7 @@
     <string name="storage_dialog_message">为了把日志和游戏原文保存到 SD 卡根目录的「%1$s」文件夹，应用需要「管理所有文件」的权限。不授权也能正常使用，只是不会保存这些文件。</string>
     <string name="storage_dialog_grant">去授权</string>
     <string name="storage_dialog_later">暂不</string>
+    <string name="settings_frame_limit">帧率上限</string>
+    <string name="settings_frame_limit_off">不限</string>
+    <string name="settings_frame_limit_footer">限制每秒帧数。游戏跑得太快时用它，数值越小越慢。游戏速度会按比例影响这个上限。</string>
 </resources>

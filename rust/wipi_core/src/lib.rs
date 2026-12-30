@@ -1,6 +1,7 @@
 //! Platform-agnostic mobile host for the wie emulator core.
 //! Android(JNI)와 iOS(C ABI) 브리지가 공유하는 platform 구현과 세션 로직.
 
+pub mod aot_cache;
 pub mod cheat;
 pub mod platform;
 pub mod session;
@@ -8,7 +9,7 @@ pub mod session;
 use std::collections::BTreeMap;
 
 use wie_backend::{Emulator, Options, Platform, extract_zip};
-use wie_core_arm_portable::PortableExecutor;
+use wie_core_arm_native::NativeExecutor;
 use wie_j2me::J2MEEmulator;
 use wie_ktf::KtfEmulator;
 use wie_lgt::LgtEmulator;
@@ -207,10 +208,10 @@ pub fn extract_metadata(buf: &[u8]) -> GameMetadata {
     // ez-java(JAD+JAR) 패키지: 이름은 JAD의 MIDlet-Name(UTF-8), 아이콘은 JAR 안의 PNG.
     // 호스트는 이름을 EUC-KR로 디코딩하므로 여기서 맞춰 인코딩한다. 판별 순서는 create_emulator와 같다.
     let other_platform = KtfEmulator::loadable_archive(&files) || LgtEmulator::loadable_archive(&files) || SktEmulator::loadable_archive(&files);
-    if !other_platform && J2MEEmulator::loadable_archive(&files) {
+    if !other_platform && wie_j2me::J2MESuite::loadable_archive(&files) {
         return GameMetadata {
-            name_euckr: J2MEEmulator::archive_title(&files).map(|title| encoding_rs::EUC_KR.encode(&title).0.into_owned()),
-            icon_png: J2MEEmulator::archive_icon(&files),
+            name_euckr: wie_j2me::J2MESuite::archive_title(&files).map(|title| encoding_rs::EUC_KR.encode(&title).0.into_owned()),
+            icon_png: wie_j2me::J2MESuite::archive_icon(&files),
         };
     }
 
@@ -271,7 +272,7 @@ fn normalize_layout(files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8
     let recognised = KtfEmulator::loadable_archive(&files)
         || LgtEmulator::loadable_archive(&files)
         || SktEmulator::loadable_archive(&files)
-        || J2MEEmulator::loadable_archive(&files);
+        || wie_j2me::J2MESuite::loadable_archive(&files);
     if recognised {
         return files;
     }
@@ -465,7 +466,7 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8], 
     let options = Options {
         aot: match std::env::var("WIE_AOT").as_deref() {
             Ok("off") => None,
-            _ => Some(Box::new(PortableExecutor::new())),
+            _ => Some(Box::new(NativeExecutor::new(crate::aot_cache::get()))),
         },
         ..Options::default()
     };
@@ -499,10 +500,10 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8], 
                 platform
             };
             Ok(Box::new(SktEmulator::from_archive(platform, files, Vec::new(), options)?))
-        } else if J2MEEmulator::loadable_archive(&files) {
+        } else if wie_j2me::J2MESuite::loadable_archive(&files) {
             // ez-java(JAD+JAR): 디스크립터가 정한 LCD 크기로 돌리고 고정 프레임에 맞춰 보여준다.
             let platform = Box::new(platform::LcdPlatform::new(platform));
-            Ok(Box::new(J2MEEmulator::from_archive(platform, files, options)?))
+            Ok(Box::new(J2MEEmulator::new(platform, wie_j2me::J2MESuite::from_archive(files)?, options)?))
         } else if let [(_, jar)] = files
             .iter()
             .filter(|(name, _)| name.to_ascii_lowercase().ends_with(".jar"))
@@ -550,7 +551,7 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8], 
                 options,
             )?))
         } else {
-            Ok(Box::new(J2MEEmulator::from_jar(platform, filename_without_path, buf.to_vec(), options)?))
+            Ok(Box::new(J2MEEmulator::new(platform, wie_j2me::J2MESuite::from_jar(filename_without_path.to_string(), buf.to_vec())?, options)?))
         }
     } else {
         anyhow::bail!("Unknown file format")

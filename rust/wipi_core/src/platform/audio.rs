@@ -409,6 +409,8 @@ struct Engine {
     pending: VecDeque<Control>,
     pcm_volume: f32,
     midi_volume: f32,
+    /// 游戏自己设置的音量（0.0~1.0），叠加在用户音量上
+    game_volume: f32,
     shut: bool,
     /// 诊断：最近 5 秒输出的最大电平
     peak: f32,
@@ -450,6 +452,7 @@ impl Engine {
             pending: VecDeque::new(),
             pcm_volume: 1.0,
             midi_volume: 1.0,
+            game_volume: 1.0,
             shut: false,
             peak: 0.0,
             peak_frames: 0,
@@ -485,6 +488,9 @@ impl Engine {
 
         while let Some(control) = self.pending.pop_front() {
             match control {
+                Control::Backend(AudioCommand::Volume { volume }) => {
+                    self.game_volume = volume.min(100) as f32 / 100.0;
+                }
                 Control::Backend(AudioCommand::Play { handle, sequence, repeat }) => {
                     if self.record_stats {
                         let midi = sequence.events.iter().filter(|e| matches!(e.data, AudioEventData::Midi(_))).count();
@@ -725,7 +731,7 @@ impl Engine {
         self.mix_left.fill(0.0);
         self.mix_right.fill(0.0);
 
-        let midi_volume = self.midi_volume;
+        let midi_volume = self.midi_volume * self.game_volume;
         for slot in &mut self.slots {
             let (gain_start, gain_end) = match slot.state {
                 SlotState::Free => continue,
@@ -772,7 +778,7 @@ impl Engine {
             };
         }
 
-        let pcm_volume = self.pcm_volume;
+        let pcm_volume = self.pcm_volume * self.game_volume;
         self.voices.retain_mut(|voice| {
             let AudioEventData::Wave { channels, samples, .. } = &voice.sequence.events[voice.event].data else {
                 return false;

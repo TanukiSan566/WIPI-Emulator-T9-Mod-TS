@@ -1,0 +1,56 @@
+name: check-core-update
+# 每周检查上游 wie 有没有新版本；也可以在 Actions 页面手动运行（可指定版本）。
+# 能无冲突合并且测试通过时，推送一个 core-update/<版本> 分支，由你决定要不要合并到 main。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "要升级到的标签（留空 = 最新）"
+        required: false
+  schedule:
+    - cron: "0 0 * * 1"
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: wipi-translate
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Try update
+        id: update
+        working-directory: wipi-translate
+        env:
+          WANT: ${{ inputs.version }}
+        run: |
+          old=$(cat core/VERSION)
+          code=0
+          bash tools/update-core.sh $WANT > ../update.log 2>&1 || code=$?
+          cat ../update.log
+          { echo "## 内核检查"; echo '```'; cat ../update.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [ $code -eq 0 ] || exit $code
+          new=$(cat core/VERSION)
+          [ "$old" = "$new" ] || echo "new=$new" >> "$GITHUB_OUTPUT"
+      - name: Compile and test
+        if: steps.update.outputs.new
+        working-directory: wipi-translate/rust
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev
+          cargo test --release -p wipi_translate -p wipi_core -- --test-threads=1
+          cargo check -p wipi_android
+      - name: Push update branch
+        if: steps.update.outputs.new
+        working-directory: wipi-translate
+        env:
+          NEW: ${{ steps.update.outputs.new }}
+        run: |
+          git checkout -b "core-update/$NEW"
+          git add core rust/Cargo.lock
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "内核升级到 $NEW"
+          git push -f origin "core-update/$NEW"
+          echo "已推送分支 core-update/$NEW。先在 Actions 里对这个分支手动运行 build-apk 实机测试，没问题再合并。" >> "$GITHUB_STEP_SUMMARY"

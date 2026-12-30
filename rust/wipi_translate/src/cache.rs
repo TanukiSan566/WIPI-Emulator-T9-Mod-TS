@@ -99,7 +99,13 @@ impl Cache {
     }
 
     pub fn get(&self, original: &str) -> Option<String> {
-        self.map.lock().unwrap().get(original).filter(|t| self.usable(original, t)).cloned()
+        let found = self.map.lock().unwrap().get(original).filter(|t| self.usable(original, t)).cloned();
+        if found.is_some() || !crate::codes::has_colors(original) {
+            return found;
+        }
+        // 游戏画的句子带颜色码，导出/导入用的键不带
+        let plain = crate::codes::strip_colors(original);
+        self.get(plain.trim())
     }
 
     pub fn contains(&self, original: &str) -> bool {
