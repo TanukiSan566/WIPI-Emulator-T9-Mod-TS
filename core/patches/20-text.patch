@@ -627,10 +627,92 @@ index 29da7d8a16ce59e70231730a0207fe2e4d281367..cc8d950a1ccd6654e8465f15fdc93040
 +    Some(alloc::format!("{}…", head.trim_end()))
 +}
 diff --git a/wie-lgt/src/runtime/wipi_c/graphics.rs b/wie-lgt/src/runtime/wipi_c/graphics.rs
-index aa99cca15847cfad95d2eea77565cd2b6f4af025..98f3e140d2b6553071295aaa0c296a4f052e0a46 100644
+index aa99cca15847cfad95d2eea77565cd2b6f4af025..c6233262769f72a13c34ed8d0ac7b077c3825355 100644
 --- a/wie-lgt/src/runtime/wipi_c/graphics.rs
 +++ b/wie-lgt/src/runtime/wipi_c/graphics.rs
-@@ -1549,3 +1549,74 @@ mod tests {
+@@ -13,7 +13,7 @@ use wie_util::{Result, WieError, read_generic, write_generic};
+ use wie_wipi_c::{
+     WIPICContext, WIPICMethodResult,
+     api::graphics::{
+-        FrameBuffer, PixelOperation, copy_rgb_pixels, decode_image_planes, encode_framebuffer, image_buffer, read_polygon_points, read_rgb_pixels,
++        FrameBuffer, PixelOperation, copy_rgb_pixels, decode_image_planes, encode_framebuffer, image_region, read_polygon_points, read_rgb_pixels,
+         read_text,
+     },
+ };
+@@ -516,7 +516,7 @@ pub async fn put_pixel(context: &mut dyn WIPICContext, dst: WIPICIndirectPtr, x:
+     let color = resolved.framebuffer.pixel_to_color(graphics.foreground);
+     resolved
+         .framebuffer
+-        .draw(context, graphics.operation, move |canvas| {
++        .draw_rows(context, graphics.operation, (y.wrapping_add(graphics.translation_y), 1), graphics.clip, move |canvas| {
+             canvas.put_pixel(
+                 x.wrapping_add(graphics.translation_x),
+                 y.wrapping_add(graphics.translation_y),
+@@ -544,7 +544,7 @@ pub async fn fill_rect(
+     let color = resolved.framebuffer.pixel_to_color(graphics.foreground);
+     resolved
+         .framebuffer
+-        .draw(context, graphics.operation, move |canvas| {
++        .draw_rows(context, graphics.operation, (y.wrapping_add(graphics.translation_y), height as u32), graphics.clip, move |canvas| {
+             canvas.fill_rect(
+                 x.wrapping_add(graphics.translation_x),
+                 y.wrapping_add(graphics.translation_y),
+@@ -571,7 +571,7 @@ pub async fn draw_line(
+     let color = resolved.framebuffer.pixel_to_color(graphics.foreground);
+     resolved
+         .framebuffer
+-        .draw(context, graphics.operation, move |canvas| {
++        .draw_rows(context, graphics.operation, (y1.min(y2).wrapping_add(graphics.translation_y), y1.abs_diff(y2).saturating_add(1)), graphics.clip, move |canvas| {
+             canvas.draw_line(
+                 x1.wrapping_add(graphics.translation_x),
+                 y1.wrapping_add(graphics.translation_y),
+@@ -657,7 +657,7 @@ pub async fn draw_rect(
+     let color = resolved.framebuffer.pixel_to_color(graphics.foreground);
+     resolved
+         .framebuffer
+-        .draw(context, graphics.operation, move |canvas| {
++        .draw_rows(context, graphics.operation, (y.wrapping_add(graphics.translation_y), height as u32), graphics.clip, move |canvas| {
+             canvas.draw_rect(
+                 x.wrapping_add(graphics.translation_x),
+                 y.wrapping_add(graphics.translation_y),
+@@ -762,12 +762,16 @@ pub async fn draw_image(
+         return Ok(());
+     }
+     let image = read_image(context, ptr_image)?;
+-    let source = image_buffer(context, image.img, image.mask)?;
+     let resolved = resolve_framebuffer(context, dst)?;
+     let graphics = resolve_context(context, &resolved, ptr_graphics)?;
++    let area = (width as u32, height as u32);
++    let Some(region) = image_region(context, image.img, image.mask, (source_x, source_y), area, &graphics.operation)? else {
++        return Ok(());
++    };
++    let (source, source_x, source_y) = (region.image, region.x, region.y);
+     resolved
+         .framebuffer
+-        .draw(context, graphics.operation, move |canvas| {
++        .draw_rows(context, graphics.operation, (y.wrapping_add(graphics.translation_y), height as u32), graphics.clip, move |canvas| {
+             canvas.draw(
+                 x.wrapping_add(graphics.translation_x),
+                 y.wrapping_add(graphics.translation_y),
+@@ -803,7 +807,7 @@ pub async fn copy_frame_buffer(
+     let graphics = resolve_context(context, &resolved, ptr_graphics)?;
+     resolved
+         .framebuffer
+-        .draw(context, graphics.operation, move |canvas| {
++        .draw_rows(context, graphics.operation, (y.wrapping_add(graphics.translation_y), height as u32), graphics.clip, move |canvas| {
+             canvas.draw(
+                 x.wrapping_add(graphics.translation_x),
+                 y.wrapping_add(graphics.translation_y),
+@@ -926,7 +930,7 @@ pub async fn set_rgb_pixels(
+     };
+     resolved
+         .framebuffer
+-        .draw(context, graphics.operation, move |canvas| {
++        .draw_rows(context, graphics.operation, (y.wrapping_add(graphics.translation_y), height as u32), graphics.clip, move |canvas| {
+             canvas.draw(
+                 x.wrapping_add(graphics.translation_x),
+                 y.wrapping_add(graphics.translation_y),
+@@ -1549,3 +1553,74 @@ mod tests {
          assert_eq!(normalized.foreground, 0xf800);
      }
  }
@@ -731,10 +813,61 @@ index 280e8c728be684727949b9ea7735891da0fc03a1..de961447499760efb04dc4800d2306c4
          Ok(())
      }
 diff --git a/wie-wipi-c/src/api/graphics.rs b/wie-wipi-c/src/api/graphics.rs
-index 401daf07d8df97651ca860b572c8fbc22df22f34..2a6c581a44b90a5b688b42bc8fa4c232ea5fd466 100644
+index 401daf07d8df97651ca860b572c8fbc22df22f34..387eab44064695ef7df4fa2b68ae6906c7758bff 100644
 --- a/wie-wipi-c/src/api/graphics.rs
 +++ b/wie-wipi-c/src/api/graphics.rs
-@@ -761,6 +761,12 @@ pub async fn draw_string(
+@@ -3,9 +3,11 @@ use alloc::{boxed::Box, string::String, vec, vec::Vec};
+ mod framebuffer;
+ mod grp_context;
+ mod image;
++mod perf;
+ 
+ pub use framebuffer::{FrameBuffer, PixelOperation, PixelOrder};
+ pub use image::{decode_image_planes, image_buffer};
++pub use perf::image_region;
+ 
+ use core::mem::size_of;
+ 
+@@ -221,7 +223,9 @@ pub async fn put_pixel(context: &mut dyn WIPICContext, dst_fb: WIPICIndirectPtr,
+     let color = framebuffer.pixel_to_color(gctx.fgpxl);
+     let [x, y] = context_position(&gctx, x, y);
+     let clip = context_clip(&gctx, &framebuffer);
+-    framebuffer.draw(context, &gctx, move |canvas| canvas.put_pixel(x, y, color, clip)).await
++    framebuffer
++        .draw_rows(context, &gctx, (y, 1), clip, move |canvas| canvas.put_pixel(x, y, color, clip))
++        .await
+ }
+ 
+ pub async fn fill_rect(context: &mut dyn WIPICContext, dst_fb: WIPICIndirectPtr, x: i32, y: i32, w: i32, h: i32, p_gctx: WIPICWord) -> Result<()> {
+@@ -238,7 +242,7 @@ pub async fn fill_rect(context: &mut dyn WIPICContext, dst_fb: WIPICIndirectPtr,
+ 
+     let color = framebuffer.pixel_to_color(gctx.fgpxl);
+     framebuffer
+-        .draw(context, &gctx, move |canvas| canvas.fill_rect(x, y, w as u32, h as u32, color, clip))
++        .draw_rows(context, &gctx, (y, h as u32), clip, move |canvas| canvas.fill_rect(x, y, w as u32, h as u32, color, clip))
+         .await
+ }
+ 
+@@ -459,12 +463,16 @@ pub async fn draw_image(
+     } else {
+         read_generic(context, context.data_ptr(image.mask)?)?
+     };
+-    let src_image = transparent_pixel_image(&gctx, &FrameBuffer(img), image_buffer(context, img, mask)?);
++    let Some(region) = image_region(context, img, mask, (sx, sy), (w as u32, h as u32), &PixelOperation::from(&gctx))? else {
++        return Ok(());
++    };
++    let (sx, sy) = (region.x, region.y);
++    let src_image = transparent_pixel_image(&gctx, &FrameBuffer(img), region.image);
+     let [dx, dy] = context_position(&gctx, dx, dy);
+     let clip = context_clip(&gctx, &framebuffer);
+ 
+     framebuffer
+-        .draw(context, &gctx, move |canvas| {
++        .draw_rows(context, &gctx, (dy, h as u32), clip, move |canvas| {
+             canvas.draw(dx, dy, w as u32, h as u32, &*src_image, sx, sy, clip)
+         })
+         .await
+@@ -761,6 +769,12 @@ pub async fn draw_string(
      let gctx: WIPICGraphicsContext = read_generic(context, pgc)?;
  
      let [x, y] = context_position(&gctx, x, y);
@@ -747,7 +880,7 @@ index 401daf07d8df97651ca860b572c8fbc22df22f34..2a6c581a44b90a5b688b42bc8fa4c232
      let clip = context_clip(&gctx, &framebuffer);
  
      let color = framebuffer.pixel_to_color(gctx.fgpxl);
-@@ -769,7 +775,9 @@ pub async fn draw_string(
+@@ -769,7 +783,9 @@ pub async fn draw_string(
      let y = y.wrapping_sub(FONT_SIZE as i32);
      framebuffer
          .draw(context, &gctx, move |canvas| {
@@ -758,6 +891,37 @@ index 401daf07d8df97651ca860b572c8fbc22df22f34..2a6c581a44b90a5b688b42bc8fa4c232
          })
          .await
  }
+@@ -827,7 +843,7 @@ pub async fn set_rgb_pixels(
+         return Ok(());
+     };
+     framebuffer
+-        .draw(context, &gctx, move |canvas| canvas.draw(x, y, w as u32, h as u32, &pixels, 0, 0, clip))
++        .draw_rows(context, &gctx, (y, h as u32), clip, move |canvas| canvas.draw(x, y, w as u32, h as u32, &pixels, 0, 0, clip))
+         .await
+ }
+ 
+@@ -960,7 +976,9 @@ pub async fn draw_rect(context: &mut dyn WIPICContext, dst: WIPICIndirectPtr, x:
+ 
+     let color = framebuffer.pixel_to_color(gctx.fgpxl);
+     framebuffer
+-        .draw(context, &gctx, move |canvas| canvas.draw_rect(x, y, w as u32, h as u32, color, clip))
++        .draw_rows(context, &gctx, (y, (h as u32).saturating_add(1)), clip, move |canvas| {
++            canvas.draw_rect(x, y, w as u32, h as u32, color, clip)
++        })
+         .await
+ }
+ 
+@@ -975,7 +993,9 @@ pub async fn draw_line(context: &mut dyn WIPICContext, dst: WIPICIndirectPtr, x1
+ 
+     let color = framebuffer.pixel_to_color(gctx.fgpxl);
+     framebuffer
+-        .draw(context, &gctx, move |canvas| canvas.draw_line(x1, y1, x2, y2, color, clip))
++        .draw_rows(context, &gctx, (y1.min(y2), y1.abs_diff(y2).saturating_add(1)), clip, move |canvas| {
++            canvas.draw_line(x1, y1, x2, y2, color, clip)
++        })
+         .await
+ }
+ 
 diff --git a/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs b/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs
 index c3184bd50ebb575b265689be9de2c861697f6844..1bca89a50790eb6c9023ce75c5038145d950436f 100644
 --- a/wie-wipi-java/src/classes/org/kwis/msp/lwc/text_box_component.rs

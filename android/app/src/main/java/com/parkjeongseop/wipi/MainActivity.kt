@@ -567,6 +567,7 @@ class MainActivity : ComponentActivity() {
         val profileDir = GameProfiles.apply(this, settings, entry)
         share?.profileDir = profileDir
 
+        WipiNative.nativeSetLowMemory(settings.lowMemory) // 必须在启动前设好
         val ok = WipiNative.nativeStart(bytes, entry.filename, dataDir.absolutePath, soundfontPath(), SCREEN_MODE_AUTO) // 屏幕尺寸固定自动，以前手动选过的也按自动
         AppLog.i("nativeStart -> $ok")
         if (ok) {
@@ -590,7 +591,7 @@ class MainActivity : ComponentActivity() {
         return listOf(
             "Game: ${entry.name} (${entry.filename}), id ${entry.id}, size ${entry.gameFile.length()} bytes, screenMode ${entry.screenMode}",
             "Translation: enabled=${t.enabled}, target=${t.target}, translator=${t.translator}, engine=${t.engine}, aiProvider=${t.aiProvider}, recordSource=${t.recordSource}",
-            "Display: keypadLayout=${settings.keypadLayout}, keypadSize=${settings.keypadSize}, screenScale=${settings.screenScale}, speed=${settings.gameSpeed}%",
+            "Display: keypadLayout=${settings.keypadLayout}, keypadSize=${settings.keypadSize}, screenScale=${settings.screenScale}, speed=${settings.gameSpeed}%, lowMemory=${settings.lowMemory}",
             "Shared folder: ${SharedFiles.root().path}, access=${SharedFiles.hasAccess(this)}, saveTxt=${settings.saveTxt}, saveLog=${settings.saveLog}",
         )
     }

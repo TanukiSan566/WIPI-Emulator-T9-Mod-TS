@@ -25,6 +25,9 @@ object WipiNative {
      */
     external fun nativeStart(gameData: ByteArray, filename: String, dataDir: String, soundfontPath: String, screenMode: Int): Boolean
 
+    /** 低内存模式（不做即时编译）。在 nativeStart 之前调用。 */
+    external fun nativeSetLowMemory(enabled: Boolean)
+
     /** 최신 프레임을 ARGB int 배열로 복사. 새 프레임이 있었으면 true. */
     external fun nativeGetFrame(out: IntArray): Boolean
 

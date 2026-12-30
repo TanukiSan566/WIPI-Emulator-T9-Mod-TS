@@ -39,3 +39,4 @@
 50-compat    wie-wipi-java/src/classes/com/ktf/kfc/g_progress_bar.rs
 50-compat    wie-wipi-java/src/classes/org/kwis/msp/handset/backlight.rs
 50-compat    wie-wipi-java/src/classes/org/kwis/msp/lcdui/display.rs
+60-perf      wie-midp/src/classes/javax/microedition/lcdui/display.rs

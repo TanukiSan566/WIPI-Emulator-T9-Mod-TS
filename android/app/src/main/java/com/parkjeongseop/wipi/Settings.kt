@@ -178,6 +178,15 @@ class Settings(context: Context) {
             prefs.edit { putInt("gameSpeed", value) }
         }
 
+    /** 低内存模式：不做即时编译，改用解释执行。下次启动游戏时生效 */
+    private val lowMemoryState = mutableStateOf(prefs.getBoolean("lowMemory", false))
+    var lowMemory: Boolean
+        get() = lowMemoryState.value
+        set(value) {
+            lowMemoryState.value = value
+            prefs.edit { putBoolean("lowMemory", value) }
+        }
+
     /** 帧率上限（0 = 不限） */
     private val frameLimitState = mutableIntStateOf(prefs.getInt("frameLimit", 30))
     var frameLimit: Int
@@ -379,6 +388,7 @@ private fun SettingsPage(
     var saveLog by remember { mutableStateOf(settings.saveLog) }
     var translateDiag by remember { mutableStateOf(settings.translateDiag) }
     var offlineWelfare by remember { mutableStateOf(settings.offlineWelfare) }
+    var lowMemory by remember { mutableStateOf(settings.lowMemory) }
 
     // 从系统授权页回来时刷新权限状态
     val context = LocalContext.current
@@ -649,6 +659,23 @@ private fun SettingsPage(
                 onSelect = {
                     settings.frameLimit = it
                     onSpeedChanged()
+                },
+            )
+            ListItem(
+                headlineContent = { Text(tr("低内存模式", "Low memory mode")) },
+                supportingContent = {
+                    Text(
+                        tr(
+                            "关掉即时编译，内存占用更小，适合容易闪退的游戏；运算量大的游戏会变慢。下次启动游戏时生效。",
+                            "Turns off ahead-of-time compilation to use less memory, for games that crash. CPU-heavy games run slower. Applies the next time a game starts.",
+                        ),
+                    )
+                },
+                trailingContent = {
+                    Switch(checked = lowMemory, onCheckedChange = {
+                        lowMemory = it
+                        settings.lowMemory = it
+                    })
                 },
             )
             ListItem(

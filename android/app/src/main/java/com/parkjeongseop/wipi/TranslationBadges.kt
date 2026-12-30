@@ -43,15 +43,20 @@ object TranslationBadges {
         return Locale.forLanguageTag(code).getDisplayLanguage(ui).ifEmpty { code }
     }
 
-    /** 行高放不下两行时用的短标记 */
-    fun shortLabel(languages: List<String>): String = languages.joinToString("/") { code ->
-        if (!LocalizedFiles.chinese()) code.substringBefore('-').uppercase()
-        else when (code) {
-            "zh-CN" -> "中"
-            "zh-TW" -> "繁"
-            "en" -> "英"
-            "ja" -> "日"
-            else -> code.uppercase()
+    /** 游戏列表里的短标记：中文界面用一个汉字，其他界面用两个大写字母 */
+    fun shortLabel(languages: List<String>): String {
+        val chinese = LocalizedFiles.chinese()
+        return languages.joinToString("/") { code ->
+            val language = code.substringBefore('-').lowercase()
+            val traditional = code == "zh-TW"
+            when {
+                traditional -> if (chinese) "繁" else "TW"
+                language == "zh" -> if (chinese) "中" else "CN"
+                language == "en" -> if (chinese) "英" else "EN"
+                language == "ja" -> if (chinese) "日" else "JP"
+                language == "ko" -> if (chinese) "韩" else "KR"
+                else -> language.uppercase()
+            }
         }
     }
 

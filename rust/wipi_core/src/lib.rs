@@ -456,6 +456,13 @@ mod tests {
     }
 }
 
+/// 低内存模式：为 true 时新启动的游戏不做即时编译（解释执行）。
+static LOW_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_low_memory(enabled: bool) {
+    LOW_MEMORY.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Creates the right emulator for the given file, mirroring the
 /// format-detection branch in wie_cli / wie_web.
 pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8], screen_mode: ScreenMode) -> anyhow::Result<Box<dyn Emulator>> {
@@ -466,6 +473,7 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8], 
     let options = Options {
         aot: match std::env::var("WIE_AOT").as_deref() {
             Ok("off") => None,
+            _ if LOW_MEMORY.load(std::sync::atomic::Ordering::Relaxed) => None,
             _ => Some(Box::new(NativeExecutor::new(crate::aot_cache::get()))),
         },
         ..Options::default()

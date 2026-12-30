@@ -54,6 +54,11 @@ pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeStart(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_parkjeongseop_wipi_WipiNative_nativeSetLowMemory(_env: JNIEnv, _class: JClass, enabled: jboolean) {
+    wipi_core::set_low_memory(enabled != 0);
+}
+
 /// Copies the latest frame into `out` as ARGB ints. Returns true when a new
 /// frame was written. `out` must hold at least width*height ints (240*320).
 #[unsafe(no_mangle)]

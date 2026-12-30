@@ -33,7 +33,6 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextRange
@@ -107,7 +106,7 @@ private fun sortKey(name: String): Pair<Char, String> {
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun GameTitle(shown: String, original: String, mark: String, selected: Boolean, modifier: Modifier, lines: Int = 2) {
+private fun GameTitle(shown: String, original: String, selected: Boolean, modifier: Modifier) {
     var scrolling by remember { mutableStateOf(false) }
     LaunchedEffect(selected, shown) {
         scrolling = false
@@ -116,13 +115,13 @@ private fun GameTitle(shown: String, original: String, mark: String, selected: B
             scrolling = true
         }
     }
-    val text = mark + if (scrolling && shown != original) "$shown ($original)" else shown
+    val text = if (scrolling && shown != original) "$shown ($original)" else shown
     Text(
         text,
         fontSize = 14.sp,
         lineHeight = 17.sp,
         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-        maxLines = if (scrolling) 1 else lines,
+        maxLines = if (scrolling) 1 else 2,
         softWrap = !scrolling,
         overflow = if (scrolling) TextOverflow.Clip else TextOverflow.Ellipsis,
         modifier = if (scrolling) modifier.basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = 0) else modifier,
@@ -495,33 +494,24 @@ fun GameGrid(
                                 } ?: Text(sortKey(shown(game)).first.toString())
                             }
                             val languages = badges[game.id]
-                            BoxWithConstraints(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 8.dp), Alignment.CenterStart) {
-                                // 小屏幕的行放不下两行字
-                                val stacked = languages != null && maxHeight >= with(LocalDensity.current) { 31.sp.toDp() }
-                                val title: @Composable (Modifier) -> Unit = {
+                            Box(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 8.dp), Alignment.CenterStart) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     GameTitle(
                                         shown = shown(game),
                                         original = game.name,
-                                        mark = if (languages != null) "* " else "",
                                         selected = isSelected,
-                                        modifier = it,
-                                        lines = if (languages != null) 1 else 2,
+                                        modifier = Modifier.weight(1f),
                                     )
-                                }
-                                val tag: @Composable (String, Modifier) -> Unit = { text, m ->
-                                    Text(text, fontSize = 11.sp, lineHeight = 13.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = m)
-                                }
-                                if (languages == null) {
-                                    title(Modifier.fillMaxWidth())
-                                } else if (stacked) {
-                                    Column {
-                                        title(Modifier.fillMaxWidth())
-                                        tag(TranslationBadges.label(languages), Modifier)
-                                    }
-                                } else {
-                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                        title(Modifier.weight(1f))
-                                        tag(TranslationBadges.shortLabel(languages), Modifier.padding(start = 4.dp))
+                                    // 已有译文的语言：中/英/日…（其他界面语言为 CN/EN/JP…）
+                                    if (languages != null) {
+                                        Text(
+                                            TranslationBadges.shortLabel(languages),
+                                            fontSize = 11.sp,
+                                            lineHeight = 13.sp,
+                                            color = accent,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(start = 4.dp),
+                                        )
                                     }
                                 }
                             }
