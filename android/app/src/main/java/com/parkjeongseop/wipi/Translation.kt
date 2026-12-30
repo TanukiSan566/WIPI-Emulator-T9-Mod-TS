@@ -3,6 +3,9 @@
 
 package com.parkjeongseop.wipi
 
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.RadioButton
+import androidx.compose.ui.Alignment
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Surface
@@ -152,6 +155,10 @@ class TranslationPrefs(private val prefs: SharedPreferences) {
 
     /** 游戏库里显示「* + 译文语言」标记 */
     var showBadge by mutableStateOf0(flag("showBadge", true)) { putFlag("showBadge", it) }
+
+    /** 清空过译文缓存的游戏：标记只看缓存，重新导入/启动游戏后缓存里有译文了才再显示 */
+    fun cacheCleared(gameId: String): Boolean = str("cleared_$gameId", "") == "1"
+    fun setCacheCleared(gameId: String, cleared: Boolean) = put("cleared_$gameId", if (cleared) "1" else "")
 
     /** 单个游戏手动指定的标记语言；"auto" = 按已有的译文文件判断 */
     fun badgeLanguage(gameId: String): String = str("badge_$gameId", "auto")
@@ -499,6 +506,8 @@ private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, actions: Source
                 TextButton(onClick = {
                     confirmClear = false
                     val n = WipiNative.nativeTranslateClear(dir)
+                    p.setCacheCleared(game.id, true)
+                    p.setBadgeLanguage(game.id, "auto")
                     message = tr("已清除译文缓存（$n 个文件），原文保留", "Cleared $n cache files; source kept")
                     tick++
                 }) { Text(tr("清除", "Clear")) }
@@ -518,16 +527,44 @@ private fun GameSourcePage(p: TranslationPrefs, game: GameEntry, actions: Source
                     }
                 },
             )
-            var badge by remember(game.id) { mutableStateOf(p.badgeLanguage(game.id)) }
-            ChoiceItem(
-                tr("列表里的译文语言", "Translation language label"),
-                tr("自动：按这个游戏已有的译文判断。如果导入的译文语言和目标语言不一样，在这里手动指定。只影响列表里的标记。",
-                    "Automatic: detected from this game's translation files. Choose a language if an imported file is in a different language from the target. Only changes the label in the list."),
-                listOf("auto") + TARGET_LANGUAGES.filter { it != "ko" }, badge,
-                { if (it == "auto") tr("自动", "Automatic") else TranslationBadges.languageName(it) },
-            ) {
-                badge = it
-                p.setBadgeLanguage(game.id, it)
+            var badge by remember(game.id, tick) { mutableStateOf(p.badgeLanguage(game.id)) }
+            var choosing by remember { mutableStateOf(false) }
+            val detected = remember(tick, badge) { TranslationBadges.current(ctx, game) }
+            val choiceName: @Composable (String) -> String =
+                { if (it == "auto") tr("自动", "Automatic") else TranslationBadges.languageName(it) }
+            ListItem(
+                modifier = Modifier.clickable { choosing = true },
+                headlineContent = { Text(tr("列表里的译文语言", "Translation language label")) },
+                supportingContent = {
+                    Text(
+                        if (detected.isEmpty()) tr("无（还没有译文）", "None (no translation yet)")
+                        else choiceName(badge) + "  →  " + TranslationBadges.label(detected),
+                    )
+                },
+            )
+            if (choosing) {
+                AlertDialog(
+                    onDismissRequest = { choosing = false },
+                    title = { Text(tr("列表里的译文语言", "Translation language label")) },
+                    text = {
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                            for (option in listOf("auto") + TARGET_LANGUAGES.filter { it != "ko" }) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth().clickable {
+                                        badge = option
+                                        p.setBadgeLanguage(game.id, option)
+                                        choosing = false
+                                    },
+                                ) {
+                                    RadioButton(selected = option == badge, onClick = null, modifier = Modifier.padding(8.dp))
+                                    Text(choiceName(option))
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = { TextButton(onClick = { choosing = false }) { Text(tr("取消", "Cancel")) } },
+                )
             }
             if (running) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
             if (message.isNotEmpty()) Text(message, Modifier.padding(16.dp, 8.dp))
