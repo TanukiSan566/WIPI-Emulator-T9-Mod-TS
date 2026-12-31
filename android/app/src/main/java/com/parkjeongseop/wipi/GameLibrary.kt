@@ -21,6 +21,9 @@ data class GameEntry(
     val filename: String, // 포맷 감지용 원본 파일명(.zip/.jar 확장자 유지)
     val dataDir: File, // 게임별 세이브 경로 (games/<id>/data) — 삭제 시 함께 제거
     val screenMode: Int, // 화면 크기 설정 (SCREEN_MODE_*)
+    // 扫描时读一次：排序和显示不用反复访问文件；游戏包更新后值会变，排序缓存随之失效
+    val modified: Long = gameFile.lastModified(),
+    val size: Long = gameFile.length(),
 )
 
 // 화면 크기 설정 — WipiNative.nativeStart의 screenMode와 같은 값
@@ -58,6 +61,18 @@ data class PendingImport(
 )
 
 class GameLibrary(context: Context) {
+    private companion object {
+        /** 封面缓存：文件路径 → (修改时间, 图)。刷新列表时不再重新解码几百张图 */
+        val covers = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Bitmap>>()
+    }
+
+    private fun loadCover(file: File): Bitmap? {
+        if (!file.exists()) return null
+        val stamp = file.lastModified()
+        covers[file.path]?.let { if (it.first == stamp) return it.second }
+        return BitmapFactory.decodeFile(file.path)?.also { covers[file.path] = stamp to it }
+    }
+
     private val root = File(context.filesDir, "games").apply { mkdirs() }
     private val contentResolver = context.contentResolver
     private val identities = HashMap<String, GameIdentity>() // 游戏 id → 查重信息
@@ -78,7 +93,7 @@ class GameLibrary(context: Context) {
             val gameFile = File(dir, filename)
             if (!gameFile.exists()) return null
 
-            val cover = File(dir, "cover.png").takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }
+            val cover = loadCover(File(dir, "cover.png"))
             GameEntry(
                 id = dir.name,
                 name = meta.getString("name"),

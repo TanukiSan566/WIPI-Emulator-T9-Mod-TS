@@ -3,6 +3,9 @@ package com.parkjeongseop.wipi
 
 import androidx.compose.ui.text.style.TextDecoration
 import android.content.Context
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.draw.drawBehind
 import android.icu.text.Transliterator
 import android.net.Uri
 import android.os.Build
@@ -85,9 +88,34 @@ private fun typedChar(e: KeyEvent): Char? = when {
     else -> e.unicodeChar.toChar().takeIf { it.isLetter() }
 }
 
+private val TAG_PREFIX = Regex("^(\\s*[\\(\\[][^\\)\\]]*[\\)\\]])+")
+private val sortKeys = java.util.concurrent.ConcurrentHashMap<String, Pair<Char, String>>()
+
+/** 排序用的键，每个名字只算一次（拼音转换很慢，排序时会反复用到） */
+private fun sortKey(name: String): Pair<Char, String> = sortKeys.getOrPut(name) { makeSortKey(name) }
+
+/** 排好序的列表缓存：切换排序、玩完游戏回到列表时直接用。只在界面线程访问 */
+private object SortedCache {
+    private var games: List<GameEntry>? = null
+    private var names: Map<String, String>? = null
+    private val lists = HashMap<String, List<GameEntry>>()
+
+    fun get(games: List<GameEntry>, names: Map<String, String>, mode: String, build: () -> List<GameEntry>): List<GameEntry> {
+        if (games != this.games || names != this.names) {
+            lists.clear()
+            this.games = games
+            this.names = names
+        }
+        return lists.getOrPut(mode, build)
+    }
+}
+
+/** 搜索索引缓存：同一个游戏只建一次 */
+private val searchEntries = HashMap<List<String>, GameSearch.Entry>()
+
 /** 去掉 (KTF) 这类前缀后取首字母；韩文按罗马音，中文按拼音 */
-private fun sortKey(name: String): Pair<Char, String> {
-    val s = name.replace(Regex("^(\\s*[\\(\\[][^\\)\\]]*[\\)\\]])+"), "").trim().ifEmpty { name }
+private fun makeSortKey(name: String): Pair<Char, String> {
+    val s = name.replace(TAG_PREFIX, "").trim().ifEmpty { name }
     val c = s.firstOrNull() ?: '#'
     val initial = when {
         c in '가'..'힣' -> {
@@ -133,6 +161,24 @@ private fun formatSize(bytes: Long): String =
     if (bytes >= 1024 * 1024) String.format("%.1f MB", bytes / 1048576.0) else "${(bytes + 1023) / 1024} KB"
 
 private val WHEEL_CURRENT = Color(0xFFFFD600)
+
+/** 画一颗尽量大的五角星。内圈比标准星形胖一些，三位数字放得下 */
+private fun DrawScope.drawStar(color: Color) {
+    val outer = minOf(size.width / 1.902f, size.height / 1.809f)
+    val inner = outer * 0.55f
+    val cx = size.width / 2
+    val cy = size.height / 2 + outer * 0.095f
+    val path = Path()
+    for (k in 0 until 10) {
+        val r = if (k % 2 == 0) outer else inner
+        val angle = Math.toRadians(k * 36.0 - 90)
+        val x = cx + r * kotlin.math.cos(angle).toFloat()
+        val y = cy + r * kotlin.math.sin(angle).toFloat()
+        if (k == 0) path.moveTo(x, y) else path.lineTo(x, y)
+    }
+    path.close()
+    drawPath(path, color)
+}
 private const val WHEEL_SLOTS = 5
 
 /**
@@ -170,14 +216,24 @@ fun GameGrid(
     remember { Favorites.load(context) }
     val favorites = Favorites.ids
     var sort by remember { mutableStateOf(prefs.getString("librarySort", "abc") ?: "abc") }
-    val sorted = remember(games, sort, names, favorites) {
-        val byName = compareBy<GameEntry>({ LETTERS.indexOf(sortKey(shown(it)).first) }, { sortKey(shown(it)).second })
-        when (sort) {
-            "fav" -> games.sortedWith(compareBy<GameEntry> { it.id !in favorites }.then(byName)) // 收藏的排最前，其余按 ABC
-            "date" -> games.sortedByDescending { it.gameFile.lastModified() }
-            "size" -> games.sortedByDescending { it.gameFile.length() }
-            else -> games.sortedWith(byName)
+    // 收藏夹（sort == "fav"）按 ABC 排，只显示收藏的游戏
+    val ordered = remember(games, sort, names) {
+        val mode = if (sort == "fav") "abc" else sort
+        SortedCache.get(games, names, mode) {
+            when (mode) {
+                "date" -> games.sortedByDescending { it.modified }
+                "size" -> games.sortedByDescending { it.size }
+                else -> games.sortedWith(compareBy({ LETTERS.indexOf(sortKey(shown(it)).first) }, { sortKey(shown(it)).second }))
+            }
         }
+    }
+    // 不在收藏夹时，收藏变化不会换列表对象，后面的东西都不用重算
+    val sorted = remember(ordered, sort, favorites) {
+        if (sort == "fav") ordered.filter { it.id in favorites } else ordered
+    }
+    fun changeSort(id: String) {
+        sort = id
+        prefs.edit().putString("librarySort", id).apply()
     }
     var startPos by remember { mutableStateOf(prefs.getString("libraryStartPos", "last") ?: "last") } // "last" | "first"
     // 记住上次玩的/打开菜单的游戏（用 id，增删游戏或换排序后仍能找到）
@@ -208,8 +264,12 @@ fun GameGrid(
     val fieldFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val entries = remember(sorted, names) {
-        sorted.map { g -> GameSearch.Entry(listOf(shown(g), g.name, g.filename.substringBeforeLast('.')), ::pinyinOf) }
+    // 只有搜索时才建索引
+    val entries = remember(sorted, names, searching) {
+        if (!searching) emptyList() else sorted.map { g ->
+            val keys = listOf(shown(g), g.name, g.filename.substringBeforeLast('.'))
+            searchEntries.getOrPut(keys) { GameSearch.Entry(keys, ::pinyinOf) }
+        }
     }
     val query = if (searching) field.text else ""
     val filtering = GameSearch.normalize(query).isNotEmpty()
@@ -243,8 +303,13 @@ fun GameGrid(
         searching = true
         focusRequest = true
     }
-    LaunchedEffect(locateId) {
+    LaunchedEffect(locateId, sort) {
         val id = locateId ?: return@LaunchedEffect
+        // 要定位的游戏不在收藏夹里：先切回 ABC，下一轮再定位
+        if (sort == "fav" && sorted.none { it.id == id }) {
+            changeSort("abc")
+            return@LaunchedEffect
+        }
         val at = sorted.indexOfFirst { it.id == id }
         if (at >= 0) {
             closeSearch() // 搜索结果里可能没有这个游戏
@@ -261,8 +326,9 @@ fun GameGrid(
     val page = index / PAGE_SIZE
     val currentLetter = list.getOrNull(index)?.let { sortKey(shown(it)).first }
     // 轮盘上只放有游戏的字母（没有死停靠点）
+    val byLetter = sort == "abc" || sort == "fav"
     val activeLetters = remember(sorted, sort, names) {
-        if (sort != "abc") emptyList() else LETTERS.filter { l -> sorted.any { sortKey(shown(it)).first == l } }
+        if (!byLetter) emptyList() else sorted.mapTo(HashSet()) { sortKey(shown(it)).first }.let { used -> LETTERS.filter { it in used } }
     }
 
     fun movePage(delta: Int) {
@@ -276,7 +342,8 @@ fun GameGrid(
     val centerDown = remember { longArrayOf(-1L) } // 当前这次确认键按压的 downTime
     val overlayOpen = mainMenu || jumpDialog
 
-    DisposableEffect(keysEnabled, sorted, list, filtering, overlayOpen) {
+    // sort 必须在这里：换排序会换掉光标状态，按键处理要跟着换
+    DisposableEffect(keysEnabled, sort, sorted, list, filtering, overlayOpen) {
         val handler: (KeyEvent) -> Boolean = { e ->
             val down = e.action == KeyEvent.ACTION_DOWN
             val current = currentIndex()
@@ -379,7 +446,8 @@ fun GameGrid(
                         if (e.repeatCount == 0) { softKey[0] = true; softKey[1] = false }
                         else if (softKey[0] && !softKey[1]) { softKey[1] = true; mainMenu = true } // 长按 = 主菜单
                     } else {
-                        if (softKey[0] && !softKey[1]) openMenu(list[current]) // 轻按 = 游戏菜单
+                        // 轻按 = 游戏菜单；收藏夹是空的时候打开主菜单
+                        if (softKey[0] && !softKey[1]) list.getOrNull(current)?.let(openMenu) ?: run { mainMenu = true }
                         softKey[0] = false; softKey[1] = false
                     }
                     true
@@ -387,28 +455,33 @@ fun GameGrid(
                 else -> false
             }
         }
-        LibraryKeys.listener = if (!keysEnabled || sorted.isEmpty() || overlayOpen) null else handler
+        LibraryKeys.listener = if (!keysEnabled || games.isEmpty() || overlayOpen) null else handler
         onDispose { LibraryKeys.listener = null }
     }
 
     val accent = MaterialTheme.colorScheme.primary
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-            listOf("date" to tr("日期", "Date"), "abc" to "ABC", "size" to tr("大小", "Size"), "fav" to "★").forEach { (id, label) ->
-                TextButton(modifier = Modifier.weight(1f), contentPadding = PaddingValues(0.dp), onClick = {
-                    sort = id
-                    prefs.edit().putString("librarySort", id).apply()
-                }) {
-                    // 小屏幕上放四个按钮：不换行，用加粗下划线表示当前排序
+            listOf("date" to tr("日期", "Date"), "abc" to "ABC", "size" to tr("大小", "Size")).forEach { (id, label) ->
+                TextButton(modifier = Modifier.weight(1f), contentPadding = PaddingValues(0.dp), onClick = { changeSort(id) }) {
+                    // 小屏幕上按钮不换行，用加粗下划线表示当前排序
                     Text(
                         label,
                         maxLines = 1,
                         softWrap = false,
                         fontWeight = if (sort == id) FontWeight.ExtraBold else FontWeight.Normal,
                         textDecoration = if (sort == id) TextDecoration.Underline else TextDecoration.None,
-                        color = if (id == "fav") WHEEL_CURRENT else accent,
                     )
                 }
+            }
+            // 收藏夹开关：亮黄星 = 只看收藏，熄灭 = 回到 ABC
+            TextButton(modifier = Modifier.weight(1f), contentPadding = PaddingValues(0.dp), onClick = { changeSort(if (sort == "fav") "abc" else "fav") }) {
+                Text(
+                    if (sort == "fav") "★" else "☆",
+                    fontSize = 20.sp,
+                    maxLines = 1,
+                    color = if (sort == "fav") WHEEL_CURRENT else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             IconButton(modifier = Modifier.size(36.dp), onClick = { if (searching) closeSearch() else openTextInput() }) {
                 Icon(Icons.Filled.Search, tr("搜索", "Search"), tint = accent)
@@ -416,9 +489,9 @@ fun GameGrid(
             Box {
                 IconButton(modifier = Modifier.size(36.dp), onClick = { mainMenu = true }) { Text("⋮", fontSize = 18.sp) }
                 DropdownMenu(expanded = mainMenu, onDismissRequest = { mainMenu = false }) {
-                    listOf("date" to tr("按日期排序", "Sort by date"), "abc" to tr("按 ABC 排序", "Sort by ABC"), "size" to tr("按大小排序", "Sort by size"), "fav" to tr("按收藏排序", "Favorites first")).forEach { (id, label) ->
+                    listOf("date" to tr("按日期排序", "Sort by date"), "abc" to tr("按 ABC 排序", "Sort by ABC"), "size" to tr("按大小排序", "Sort by size"), "fav" to tr("收藏夹", "Favorites")).forEach { (id, label) ->
                         DropdownMenuItem(text = { Text(if (sort == id) "● $label" else label) }, onClick = {
-                            sort = id; prefs.edit().putString("librarySort", id).apply(); mainMenu = false
+                            changeSort(id); mainMenu = false
                         })
                     }
                     HorizontalDivider()
@@ -477,7 +550,15 @@ fun GameGrid(
                 Modifier.weight(1f).fillMaxHeight().padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                for (slot in 0 until PAGE_SIZE) {
+                if (sort == "fav" && !filtering && list.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), Alignment.Center) {
+                        Text(
+                            tr("还没有收藏\n长按游戏可以添加", "No favorites yet\nLong-press a game to add one"),
+                            textAlign = TextAlign.Center,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else for (slot in 0 until PAGE_SIZE) {
                     val i = page * PAGE_SIZE + slot
                     val game = list.getOrNull(i)
                     if (game == null) {
@@ -500,14 +581,26 @@ fun GameGrid(
                                 .combinedClickable(onClick = { select(i); play(game) }, onLongClick = { select(i); openMenu(game) })
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                         ) {
-                            // 序号，收藏的游戏上面加一颗黄色五角星
-                            Column(Modifier.width(34.dp)) {
-                                if (game.id in favorites) Text("★", fontSize = 14.sp, lineHeight = 15.sp, color = WHEEL_CURRENT, maxLines = 1)
+                            // 序号；收藏的游戏把序号写在黄色五角星里面
+                            if (game.id in favorites) {
+                                Box(Modifier.width(34.dp).fillMaxHeight().drawBehind { drawStar(WHEEL_CURRENT) }, Alignment.Center) {
+                                    Text(
+                                        "${i + 1}",
+                                        fontSize = 10.sp,
+                                        lineHeight = 11.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color.Black,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.offset(y = 2.dp), // 五角星的中心比方框中心略低
+                                    )
+                                }
+                            } else {
                                 Text(
                                     "${i + 1}.",
                                     fontSize = 11.sp,
-                                    lineHeight = 13.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.width(34.dp),
                                     maxLines = 1,
                                 )
                             }
@@ -542,13 +635,13 @@ fun GameGrid(
                                     }
                                 }
                             }
-                            Text(formatSize(game.gameFile.length()), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                            Text(formatSize(game.size), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                         }
                         menu(game)
                     }
                 }
             }
-            if (!filtering && sort == "abc" && activeLetters.isNotEmpty()) {
+            if (!filtering && byLetter && activeLetters.isNotEmpty()) {
                 // 右侧字母轮盘：5 个字母，当前字母黄色放大；上下拖动逐个切换，点按直接跳
                 val n = activeLetters.size
                 val cur = activeLetters.indexOf(currentLetter).coerceAtLeast(0)
