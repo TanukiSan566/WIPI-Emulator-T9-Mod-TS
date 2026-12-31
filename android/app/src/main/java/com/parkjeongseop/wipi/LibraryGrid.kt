@@ -1,6 +1,7 @@
 // Doja 风格分页游戏列表（每页 5 行）：排序（日期/ABC/大小）、实体方向键、A-Z 触摸定位、搜索（含 T9 数字）、文件夹批量导入
 package com.parkjeongseop.wipi
 
+import androidx.compose.ui.text.style.TextDecoration
 import android.content.Context
 import android.icu.text.Transliterator
 import android.net.Uri
@@ -164,13 +165,18 @@ fun GameGrid(
     menu: @Composable (GameEntry) -> Unit,
 ) {
     fun shown(g: GameEntry): String = names[g.name] ?: g.name
-    val prefs = LocalContext.current.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    val context = LocalContext.current
+    val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    remember { Favorites.load(context) }
+    val favorites = Favorites.ids
     var sort by remember { mutableStateOf(prefs.getString("librarySort", "abc") ?: "abc") }
-    val sorted = remember(games, sort, names) {
+    val sorted = remember(games, sort, names, favorites) {
+        val byName = compareBy<GameEntry>({ LETTERS.indexOf(sortKey(shown(it)).first) }, { sortKey(shown(it)).second })
         when (sort) {
+            "fav" -> games.sortedWith(compareBy<GameEntry> { it.id !in favorites }.then(byName)) // 收藏的排最前，其余按 ABC
             "date" -> games.sortedByDescending { it.gameFile.lastModified() }
             "size" -> games.sortedByDescending { it.gameFile.length() }
-            else -> games.sortedWith(compareBy({ LETTERS.indexOf(sortKey(shown(it)).first) }, { sortKey(shown(it)).second }))
+            else -> games.sortedWith(byName)
         }
     }
     var startPos by remember { mutableStateOf(prefs.getString("libraryStartPos", "last") ?: "last") } // "last" | "first"
@@ -185,6 +191,13 @@ fun GameGrid(
     fun mainIndex(): Int {
         val i = sorted.indexOfFirst { it.id == selectedId }
         return if (i >= 0) i else fallback.coerceIn(0, (sorted.size - 1).coerceAtLeast(0))
+    }
+    // 收藏排序里取消收藏时，光标留在原来的位置，不跟着游戏跳到后面
+    val previousFavorites = remember { arrayOf(favorites) }
+    LaunchedEffect(favorites) {
+        val removed = previousFavorites[0] - favorites
+        previousFavorites[0] = favorites
+        if (sort == "fav" && selectedId in removed) selectedId = null
     }
     // 搜索状态
     var searching by remember { mutableStateOf(false) }
@@ -381,19 +394,29 @@ fun GameGrid(
     val accent = MaterialTheme.colorScheme.primary
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-            listOf("date" to tr("日期", "Date"), "abc" to "ABC", "size" to tr("大小", "Size")).forEach { (id, label) ->
-                TextButton(modifier = Modifier.weight(1f), onClick = {
+            listOf("date" to tr("日期", "Date"), "abc" to "ABC", "size" to tr("大小", "Size"), "fav" to "★").forEach { (id, label) ->
+                TextButton(modifier = Modifier.weight(1f), contentPadding = PaddingValues(0.dp), onClick = {
                     sort = id
                     prefs.edit().putString("librarySort", id).apply()
-                }) { Text(if (sort == id) "● $label" else label) }
+                }) {
+                    // 小屏幕上放四个按钮：不换行，用加粗下划线表示当前排序
+                    Text(
+                        label,
+                        maxLines = 1,
+                        softWrap = false,
+                        fontWeight = if (sort == id) FontWeight.ExtraBold else FontWeight.Normal,
+                        textDecoration = if (sort == id) TextDecoration.Underline else TextDecoration.None,
+                        color = if (id == "fav") WHEEL_CURRENT else accent,
+                    )
+                }
             }
-            IconButton(onClick = { if (searching) closeSearch() else openTextInput() }) {
+            IconButton(modifier = Modifier.size(36.dp), onClick = { if (searching) closeSearch() else openTextInput() }) {
                 Icon(Icons.Filled.Search, tr("搜索", "Search"), tint = accent)
             }
             Box {
-                TextButton(onClick = { mainMenu = true }) { Text("⋮", fontSize = 18.sp) }
+                IconButton(modifier = Modifier.size(36.dp), onClick = { mainMenu = true }) { Text("⋮", fontSize = 18.sp) }
                 DropdownMenu(expanded = mainMenu, onDismissRequest = { mainMenu = false }) {
-                    listOf("date" to tr("按日期排序", "Sort by date"), "abc" to tr("按 ABC 排序", "Sort by ABC"), "size" to tr("按大小排序", "Sort by size")).forEach { (id, label) ->
+                    listOf("date" to tr("按日期排序", "Sort by date"), "abc" to tr("按 ABC 排序", "Sort by ABC"), "size" to tr("按大小排序", "Sort by size"), "fav" to tr("按收藏排序", "Favorites first")).forEach { (id, label) ->
                         DropdownMenuItem(text = { Text(if (sort == id) "● $label" else label) }, onClick = {
                             sort = id; prefs.edit().putString("librarySort", id).apply(); mainMenu = false
                         })
@@ -477,13 +500,17 @@ fun GameGrid(
                                 .combinedClickable(onClick = { select(i); play(game) }, onLongClick = { select(i); openMenu(game) })
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                         ) {
-                            Text(
-                                "${i + 1}.",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.width(34.dp),
-                                maxLines = 1,
-                            )
+                            // 序号，收藏的游戏上面加一颗黄色五角星
+                            Column(Modifier.width(34.dp)) {
+                                if (game.id in favorites) Text("★", fontSize = 14.sp, lineHeight = 15.sp, color = WHEEL_CURRENT, maxLines = 1)
+                                Text(
+                                    "${i + 1}.",
+                                    fontSize = 11.sp,
+                                    lineHeight = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
                             Box(
                                 Modifier.fillMaxHeight().aspectRatio(1f).padding(vertical = 2.dp)
                                     .clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant),

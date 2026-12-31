@@ -97,6 +97,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextAlign
@@ -411,6 +412,7 @@ class MainActivity : ComponentActivity() {
                     onDelete = { entry ->
                         library.delete(entry)
                         CheatState.forget(this@MainActivity, entry.id)
+                        Favorites.set(this@MainActivity, entry.id, false)
                         games = library.list()
                     },
                     declaredScreen = { entry -> library.declaredScreen(entry) },
@@ -1474,7 +1476,12 @@ class MainActivity : ComponentActivity() {
                         onLocated = onLocated,
                     ) { game ->
                                 // 菜单项（实体键和触摸共用）：上下键选择、确认键执行
+                                val context = LocalContext.current
+                                val favorite = game.id in Favorites.ids
                                 val entries = buildList {
+                                    add(GameMenuEntry(if (favorite) tr("取消收藏", "Remove from favorites") else tr("★ 添加收藏", "★ Add to favorites")) {
+                                        Favorites.set(context, game.id, !favorite)
+                                    })
                                     add(GameMenuEntry(tr("翻译设置", "Translation settings")) { onTranslateSettings(game) })
                                     add(GameMenuEntry(tr("翻译全文（翻完再玩）", "Translate all text, then play")) { onTranslateFull(game) })
                                     add(GameMenuEntry(tr("导出原文", "Export source text")) { exportText(game) })
