@@ -12,6 +12,7 @@ wie_skt = { package = "wie-skt", path = "../../wie/wie-skt" }
 wie_j2me = { package = "wie-j2me", path = "../../wie/wie-j2me" }
 wie_util = { package = "wie-util", path = "../../wie/wie-util" }
 wie_core_arm_native = { package = "wie-core-arm-native", path = "../../wie/wie-core-arm-native" }
+wie_core_arm_portable = { package = "wie-core-arm-portable", path = "../../wie/wie-core-arm-portable" }
 
 [profile.release]
 lto = true

@@ -473,7 +473,7 @@ pub fn create_emulator(platform: Box<dyn Platform>, filename: &str, buf: &[u8], 
     let options = Options {
         aot: match std::env::var("WIE_AOT").as_deref() {
             Ok("off") => None,
-            _ if LOW_MEMORY.load(std::sync::atomic::Ordering::Relaxed) => None,
+            _ if LOW_MEMORY.load(std::sync::atomic::Ordering::Relaxed) => Some(Box::new(wie_core_arm_portable::PortableExecutor::new())),
             _ => Some(Box::new(NativeExecutor::new(crate::aot_cache::get()))),
         },
         ..Options::default()

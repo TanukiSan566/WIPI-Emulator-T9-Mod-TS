@@ -19,3 +19,4 @@ wie_j2me = { workspace = true }
 wie_util = { workspace = true }
 wipi_translate = { path = "../wipi_translate" }
 wie_core_arm_native = { workspace = true }
+wie_core_arm_portable = { workspace = true }
